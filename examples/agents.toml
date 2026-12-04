@@ -1,0 +1,44 @@
+# AgentHome példakonfig. Másold ide: ~/.config/agenthome/agents.toml
+
+[settings]
+editor = "nvim"            # bármilyen parancs, pl. "code", "hx"
+editor_mode = "window"     # "window" = új tmux ablak, "split" = új pane az agent mellett
+tmux_prefix = "agenthome"  # a tmux sessionök nevének előtagja
+claude_bin = "claude"      # a Claude Code parancs
+# editor_gui = true        # grafikus editor (tmux nélkül indul); alapból a név alapján tippel
+
+[[agent]]
+name = "backend"
+workdir = "~/projects/shop/backend"
+role = """
+Te egy tapasztalt Rust backend fejlesztő vagy. Csak a backend mappában dolgozz,
+minden változtatás után futtasd a teszteket.
+"""
+mcp = ["postgres", "github"]
+skills = ["rust-review"]
+model = "opus"
+permission_mode = "acceptEdits"
+extra_args = []
+# strict_mcp = false       # true (alap): csak az itt felsorolt MCP-k töltődnek be
+
+[[agent]]
+name = "frontend"
+workdir = "~/projects/shop/web"
+role_file = "~/.config/agenthome/roles/frontend.md"
+mcp = ["playwright"]
+editor = "code"            # agentenként felülírható
+
+[mcp.postgres]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-postgres", "postgresql://localhost/shop"]
+
+[mcp.github]
+type = "http"
+url = "https://api.githubcopilot.com/mcp/"
+
+[mcp.playwright]
+command = "npx"
+args = ["@playwright/mcp@latest"]
+
+[skills]
+rust-review = "~/.config/agenthome/skills/rust-review"
