@@ -731,7 +731,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 "a",
                 "on the Tasks header: new task; on a task: new subtask (then pick an agent, Esc to skip)",
             ),
-            ("Enter", "edit the task's title and description"),
+            ("Enter", "edit the task (in review: open its result)"),
             ("t", "top-level task: move it to today"),
             (
                 "m",

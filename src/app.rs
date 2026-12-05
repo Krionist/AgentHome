@@ -1886,6 +1886,11 @@ impl App {
             }
             KeyCode::Enter if matches!(node, Some(Node::Task(..))) => {
                 if let Some(Node::Task(pi, id)) = node {
+                    // In review, Enter opens the result (like `o`); edit otherwise.
+                    if tasks::get(&self.tasks, id).is_some_and(|t| t.status == Status::Review) {
+                        self.open_result(id);
+                        return;
+                    }
                     self.edit_task(pi, id);
                 }
             }
