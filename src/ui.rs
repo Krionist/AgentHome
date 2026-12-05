@@ -346,23 +346,11 @@ pub fn draw(f: &mut Frame, app: &App) {
         );
     }
 
-    let keys = [
-        ("Tab", "next project"),
-        ("?", "help"),
-        ("h/l/Space", "collapse/expand"),
-        ("s", "start"),
-        ("x", "stop"),
-        ("r", "restart"),
-        ("⏎", "project/repo: editor / agent: start+attach"),
-        ("n", "new instance"),
-        ("a", "new agent / task"),
-        ("g", "assign task"),
-        ("d", "delete"),
-        ("E", "types"),
-        ("R", "reload config"),
-        ("S", "settings"),
-        ("q", "quit"),
-    ];
+    let task_has_children = match app.selected_node() {
+        Some(Node::Task(_, id)) => !tasks::children(&app.tasks, id).is_empty(),
+        _ => false,
+    };
+    let keys = footer_keys(app.selected_node(), task_has_children);
     let mut spans = vec![Span::raw(" ")];
     for (k, d) in keys {
         spans.push(Span::styled(k, Style::new().bold().fg(Color::Cyan)));
@@ -812,6 +800,50 @@ fn info_line(app: &App, a: &Agent, n: u32, st: State) -> Cell<'static> {
     Cell::from(Line::from(spans))
 }
 
+/// The keys that make sense for the selected row (the footer shows only these), plus the global ones.
+fn footer_keys(node: Option<Node>, task_has_children: bool) -> Vec<(&'static str, &'static str)> {
+    let mut keys: Vec<(&'static str, &'static str)> = match node {
+        Some(Node::Project(_)) => vec![("a", "new project agent"), ("⏎", "editor")],
+        Some(Node::Repo(..)) => vec![
+            ("⏎", "editor"),
+            ("a", "new agent"),
+            ("h/l/Space", "collapse/expand"),
+        ],
+        Some(Node::Agent(..) | Node::ProjectAgent(..)) => vec![
+            ("⏎", "start+attach"),
+            ("s", "start"),
+            ("x", "stop"),
+            ("r", "restart"),
+            ("n", "new instance"),
+            ("a", "new agent"),
+            ("d", "delete"),
+        ],
+        Some(Node::Instance(..) | Node::ProjectInstance(..)) => vec![
+            ("⏎", "attach"),
+            ("x", "stop"),
+            ("r", "restart"),
+            ("d", "stop"),
+        ],
+        Some(Node::TasksHeader(_)) => vec![("a", "new task")],
+        Some(Node::Task(..)) => {
+            let mut v = vec![
+                ("a", "new subtask"),
+                ("⏎", "edit"),
+                ("Space", "done/undone"),
+                ("g", "assign"),
+                ("d", "delete"),
+            ];
+            if task_has_children {
+                v.push(("h/l", "collapse/expand"));
+            }
+            v
+        }
+        Some(Node::ReposHeader(_)) | None => vec![],
+    };
+    keys.extend([("Tab", "project"), ("?", "help"), ("q", "quit")]);
+    keys
+}
+
 /// Number of running instances (including additional ones).
 fn running(app: &App, agents: &[&Agent]) -> usize {
     agents
@@ -842,4 +874,36 @@ fn mark(s: State) -> Span<'static> {
         State::Blocked => "!",
     };
     Span::styled(m, style(s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has(keys: &[(&str, &str)], k: &str) -> bool {
+        keys.iter().any(|(key, _)| *key == k)
+    }
+
+    #[test]
+    fn footer_shows_only_relevant_keys() {
+        let task = footer_keys(Some(Node::Task(0, 1)), false);
+        assert!(has(&task, "g") && has(&task, "Space"));
+        assert!(
+            !task.iter().any(|(_, d)| d.contains("agent")),
+            "no agent keys on a task"
+        );
+        assert!(!has(&task, "h/l"), "no collapse on a leaf task");
+        assert!(has(&footer_keys(Some(Node::Task(0, 1)), true), "h/l"));
+
+        let repo = footer_keys(Some(Node::Repo(0, 0)), false);
+        assert!(has(&repo, "a") && !has(&repo, "g") && !has(&repo, "s"));
+
+        let agent = footer_keys(Some(Node::Agent(0, 0, 0)), false);
+        assert!(has(&agent, "s") && has(&agent, "x") && !has(&agent, "g"));
+
+        for n in [None, Some(Node::Task(0, 1)), Some(Node::Repo(0, 0))] {
+            let k = footer_keys(n, false);
+            assert!(has(&k, "?") && has(&k, "q"), "global keys always shown");
+        }
+    }
 }
