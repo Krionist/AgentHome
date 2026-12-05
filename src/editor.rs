@@ -1,6 +1,6 @@
 //! Opens an editor in the agent's working directory, or on `agents.toml`.
 
-use crate::config::{Agent, Config, EditorMode, Settings};
+use crate::config::{Agent, Config, EditorMode, Repo, Settings};
 use crate::tmux;
 use anyhow::{Context, Result, bail};
 use std::path::Path;
@@ -70,6 +70,29 @@ pub fn open(cfg: &Config, agent: &Agent) -> Result<Option<String>> {
         tmux::new_session(&edit_session, workdir, &cmd)?;
     }
     Ok(Some(edit_session))
+}
+
+/// Opens the editor in a repo's directory (no agent needed): uses the global editor settings.
+/// Outside GUI mode it runs in its own `<prefix>-<project>-<repo>-edit` tmux session.
+pub fn open_repo(cfg: &Config, repo: &Repo) -> Result<Option<String>> {
+    let mut cmd = editor_cmd(&cfg.settings.editor)?;
+    cmd.push(".".into());
+    if !repo.path.is_dir() {
+        bail!("the repo directory does not exist: {}", repo.path.display());
+    }
+    if is_gui(&cmd[0], cfg.settings.editor_gui) {
+        spawn_gui(&cmd, &repo.path)?;
+        return Ok(None);
+    }
+    let session = format!(
+        "{}-{}-edit",
+        cfg.settings.tmux_prefix,
+        repo.id.replace('/', "-")
+    );
+    if !tmux::has_session(&session) {
+        tmux::new_session(&session, &repo.path, &cmd)?;
+    }
+    Ok(Some(session))
 }
 
 /// Opens a single file (`agents.toml`); `Settings` is passed separately so it works with a broken config too.

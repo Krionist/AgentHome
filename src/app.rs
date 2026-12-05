@@ -288,6 +288,22 @@ impl App {
         }
     }
 
+    /// Editor for the selected repo (global editor setting) or agent (its own override, if any).
+    fn open_editor(&mut self) {
+        let r = match (&self.config, self.selected_node()) {
+            (Some(c), Some(Node::Repo(pi, ri))) => editor::open_repo(c, &c.projects[pi].repos[ri]),
+            _ => self.with_selected(|c, a, _| editor::open(c, a)),
+        };
+        match r {
+            Ok(Some(s)) => {
+                self.pending_attach = Some(s);
+                self.refresh();
+            }
+            Ok(None) => self.info("Editor started"),
+            Err(e) => self.message = Some((format!("{e:#}"), true)),
+        }
+    }
+
     fn on_create_key(&mut self, mut c: Create, k: KeyEvent) {
         let len = c.types.len();
         match (c.step, k.code) {
@@ -528,13 +544,8 @@ impl App {
                 Some(n) => self.collapsed.extend(self.group_key(n)),
                 None => {}
             },
-            KeyCode::Enter if !matches!(node, Some(Node::Agent(..) | Node::Instance(..))) => {
-                if let Some(k) = node.and_then(|n| self.group_key(n))
-                    && !self.collapsed.remove(&k)
-                {
-                    self.collapsed.insert(k);
-                }
-            }
+            // On a repo, Enter opens the editor; on an agent it starts/attaches Claude Code (below).
+            KeyCode::Enter if matches!(node, Some(Node::Repo(..))) => self.open_editor(),
             KeyCode::Char('R') => {
                 self.reload();
                 self.refresh();
@@ -607,17 +618,7 @@ impl App {
                     Err(e) => self.message = Some((format!("{e:#}"), true)),
                 }
             }
-            KeyCode::Char('e') => {
-                let r = self.with_selected(|c, a, _| editor::open(c, a));
-                match r {
-                    Ok(Some(s)) => {
-                        self.pending_attach = Some(s);
-                        self.refresh();
-                    }
-                    Ok(None) => self.info("Editor started"),
-                    Err(e) => self.message = Some((format!("{e:#}"), true)),
-                }
-            }
+            KeyCode::Char('e') => self.open_editor(),
             KeyCode::Char('a') => {
                 let (
                     Some(c),

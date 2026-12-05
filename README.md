@@ -52,8 +52,8 @@ agenthome --config <projects.toml> ...  # another config
 ```
 
 TUI keys: `j`/`k` or arrows move, `Tab`/`Shift+Tab` switch project tab, `h`/`l` (←/→) collapse/expand, `Enter` on a
-repo collapses/expands, on an agent attaches (starting it first if not running), `s` start, `x` stop (y/n), `n` new instance of the selected agent, `r` restart
-(re-reading the config), `e` editor, `a` new agent for the repo, `d` delete agent (y/n), `E` edit agents.toml, `R` reload config, `S` settings, `q` quit.
+repo opens the editor (`[settings] editor` in `projects.toml`), on an agent attaches (starting it first if not running), `s` start, `x` stop (y/n), `n` new instance of the selected agent, `r` restart
+(re-reading the config), `e` editor (repo or agent), `a` new agent for the repo, `d` delete agent (y/n), `E` edit agents.toml, `R` reload config, `S` settings, `q` quit.
 Agents keep running on quit; the TUI finds them again when restarted.
 
 Attaching:

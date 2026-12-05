@@ -283,7 +283,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         ("s", "start"),
         ("x", "stop"),
         ("r", "restart"),
-        ("⏎", "start+attach"),
+        ("⏎", "repo: editor / agent: start+attach"),
         ("n", "new instance"),
         ("e", "editor"),
         ("a", "new agent"),
