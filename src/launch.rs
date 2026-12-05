@@ -49,6 +49,9 @@ impl State {
     }
 }
 
+// ponytail: a project-level id `p/x` gives the dir `p/x/`, which is also the parent of the repo-level
+// `p/x/<agent>/` dirs when a repo is named `x`. The files here (status, info.json, settings.json,
+// mcp.json, plugin) only clash with an agent of one of those names; not guarded on purpose.
 fn agent_dir(agent: &Agent, n: u32) -> PathBuf {
     state_dir().join(agent.instance_id(n))
 }
@@ -196,6 +199,10 @@ pub fn prepare_in(cfg: &Config, agent: &Agent, n: u32, dir: &Path) -> Result<Vec
     if let Some(p) = &agent.permission_mode {
         cmd.push("--permission-mode".into());
         cmd.push(p.clone());
+    }
+    for d in &agent.extra_dirs {
+        cmd.push("--add-dir".into());
+        cmd.push(d.display().to_string());
     }
     cmd.push("-n".into());
     cmd.push(agent.instance_id(n));

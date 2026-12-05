@@ -14,6 +14,12 @@ const REFRESH: Duration = Duration::from_secs(2);
 /// A visible row of the tree (indexes into the config).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Node {
+    /// The project row (first in the tab); its agents are the project-level ones.
+    Project(usize),
+    /// Project-level agent (no repo).
+    ProjectAgent(usize, usize),
+    /// Additional running instance of a project-level agent.
+    ProjectInstance(usize, usize, u32),
     Repo(usize, usize),
     Agent(usize, usize, usize),
     /// An additional (2nd, 3rd, …) running instance of the agent.
@@ -29,7 +35,8 @@ pub enum Step {
 }
 
 pub struct Create {
-    pub repo: String,
+    /// `project` or `project/repo`.
+    pub scope: String,
     pub types: Vec<String>,
     pub sel: usize,
     pub step: Step,
@@ -120,6 +127,15 @@ impl App {
         let Some(p) = c.projects.get(pi) else {
             return v;
         };
+        v.push(Node::Project(pi));
+        for (ai, a) in p.agents.iter().enumerate() {
+            v.push(Node::ProjectAgent(pi, ai));
+            v.extend(
+                launch::extra_instances(c, a, &self.running)
+                    .into_iter()
+                    .map(|n| Node::ProjectInstance(pi, ai, n)),
+            );
+        }
         for (ri, r) in p.repos.iter().enumerate() {
             v.push(Node::Repo(pi, ri));
             if self.collapsed.contains(&r.id) {
@@ -144,10 +160,17 @@ impl App {
     /// The selected agent and instance (the agent's row is instance 1).
     pub fn selected_instance(&self) -> Option<(&Agent, u32)> {
         let c = self.config.as_ref()?;
-        match self.selected_node()? {
+        Self::node_instance(c, self.selected_node()?)
+    }
+
+    /// The agent and instance of an agent/instance row (of either level).
+    fn node_instance(c: &Config, node: Node) -> Option<(&Agent, u32)> {
+        match node {
+            Node::ProjectAgent(pi, ai) => Some((&c.projects[pi].agents[ai], 1)),
+            Node::ProjectInstance(pi, ai, n) => Some((&c.projects[pi].agents[ai], n)),
             Node::Agent(pi, ri, ai) => Some((&c.projects[pi].repos[ri].agents[ai], 1)),
             Node::Instance(pi, ri, ai, n) => Some((&c.projects[pi].repos[ri].agents[ai], n)),
-            _ => None,
+            Node::Project(_) | Node::Repo(..) => None,
         }
     }
 
@@ -156,7 +179,7 @@ impl App {
         let c = self.config.as_ref()?;
         match n {
             Node::Repo(pi, ri) => Some(c.projects[pi].repos[ri].id.clone()),
-            Node::Agent(..) | Node::Instance(..) => None,
+            _ => None,
         }
     }
 
@@ -308,10 +331,11 @@ impl App {
         }
     }
 
-    /// Editor for the selected repo (global editor setting).
+    /// Editor for the selected project or repo (global editor setting).
     fn open_editor(&mut self) {
         let r = match (&self.config, self.selected_node()) {
             (Some(c), Some(Node::Repo(pi, ri))) => editor::open_repo(c, &c.projects[pi].repos[ri]),
+            (Some(c), Some(Node::Project(pi))) => editor::open_project(c, &c.projects[pi]),
             _ => return,
         };
         match r {
@@ -346,7 +370,7 @@ impl App {
             (Step::Prompt, KeyCode::Enter) => {
                 let r = match &self.config {
                     Some(cfg) => cfg.add_agent(
-                        &c.repo,
+                        &c.scope,
                         &c.types[c.sel],
                         Some(c.name.trim()),
                         Some(&c.prompt),
@@ -596,7 +620,9 @@ impl App {
                     self.collapsed.extend(self.group_key(parent));
                     self.select(parent);
                 }
-                None => {}
+                // The project is not collapsible; its agents have no collapsible parent.
+                Some(Node::Project(_) | Node::ProjectAgent(..) | Node::ProjectInstance(..))
+                | None => {}
             },
             KeyCode::Char('h') | KeyCode::Left => match node {
                 Some(Node::Agent(pi, ri, _) | Node::Instance(pi, ri, ..)) => {
@@ -607,8 +633,10 @@ impl App {
                 Some(n) => self.collapsed.extend(self.group_key(n)),
                 None => {}
             },
-            // On a repo, Enter opens the editor; on an agent it starts/attaches Claude Code (below).
-            KeyCode::Enter if matches!(node, Some(Node::Repo(..))) => self.open_editor(),
+            // On a project or repo, Enter opens the editor; on an agent it starts/attaches Claude Code (below).
+            KeyCode::Enter if matches!(node, Some(Node::Project(_) | Node::Repo(..))) => {
+                self.open_editor()
+            }
             KeyCode::Char('R') => {
                 self.reload();
                 self.refresh();
@@ -682,24 +710,33 @@ impl App {
                 }
             }
             KeyCode::Char('a') => {
-                let (
-                    Some(c),
-                    Some(Node::Repo(pi, ri) | Node::Agent(pi, ri, _) | Node::Instance(pi, ri, ..)),
-                ) = (&self.config, node)
-                else {
-                    self.message = Some(("Select a repo".into(), true));
+                let (Some(c), Some(node)) = (&self.config, node) else {
+                    self.message = Some(("Select a project or repo".into(), true));
                     return;
                 };
-                let r = &c.projects[pi].repos[ri];
-                if r.error.is_some() || c.types.is_empty() {
+                // (scope id, error) of the project (project-level agent) or of the repo.
+                let (scope, err) = match node {
+                    Node::Project(pi)
+                    | Node::ProjectAgent(pi, _)
+                    | Node::ProjectInstance(pi, ..) => {
+                        let p = &c.projects[pi];
+                        (p.name.clone(), p.error.is_some())
+                    }
+                    Node::Repo(pi, ri) | Node::Agent(pi, ri, _) | Node::Instance(pi, ri, ..) => {
+                        let r = &c.projects[pi].repos[ri];
+                        (r.id.clone(), r.error.is_some())
+                    }
+                };
+                if err || c.types.is_empty() {
                     self.message = Some((
-                        "The repo is invalid, or there are no types in agents.toml".into(),
+                        "The project or repo is invalid, or there are no types in agents.toml"
+                            .into(),
                         true,
                     ));
                     return;
                 }
                 self.creating = Some(Create {
-                    repo: r.id.clone(),
+                    scope,
                     types: c.types.iter().map(|t| t.name.clone()).collect(),
                     sel: 0,
                     step: Step::Type,
@@ -708,7 +745,7 @@ impl App {
                 });
             }
             KeyCode::Char('d') => match (node, self.selected_instance()) {
-                (Some(Node::Agent(..)), Some((a, _))) => {
+                (Some(Node::Agent(..) | Node::ProjectAgent(..)), Some((a, _))) => {
                     let id = a.id.clone();
                     self.message = Some((format!("Delete '{id}' (and stop it)? (y/n)"), true));
                     self.confirm_delete = Some(id);
@@ -745,16 +782,10 @@ impl App {
         }
     }
 
-    /// Id of an agent/instance row (`p/r/dev`, `p/r/dev~2`).
+    /// Id of an agent/instance row (`p/r/dev`, `p/r/dev~2`, `p/dev`).
     fn node_instance_id(&self, node: Node) -> Option<String> {
-        let c = self.config.as_ref()?;
-        match node {
-            Node::Agent(pi, ri, ai) => Some(c.projects[pi].repos[ri].agents[ai].instance_id(1)),
-            Node::Instance(pi, ri, ai, n) => {
-                Some(c.projects[pi].repos[ri].agents[ai].instance_id(n))
-            }
-            _ => None,
-        }
+        let (a, n) = Self::node_instance(self.config.as_ref()?, node)?;
+        Some(a.instance_id(n))
     }
 
     fn with_selected<T>(&self, f: impl FnOnce(&Config, &Agent, u32) -> Result<T>) -> Result<T> {

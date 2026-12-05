@@ -36,7 +36,7 @@ enum Cmd {
     List,
     /// Start an agent
     Start {
-        /// project/repo/agent (or instance: project/repo/agent~2)
+        /// project/repo/agent or project/agent (or instance: …~2)
         name: String,
         /// Only prints the command (generates the files), does not start
         #[arg(long)]
@@ -44,28 +44,28 @@ enum Cmd {
     },
     /// Stop an agent
     Stop {
-        /// project/repo/agent (or instance: project/repo/agent~2)
+        /// project/repo/agent or project/agent (or instance: …~2)
         name: String,
     },
     /// Attach to the agent's tmux session
     Attach {
-        /// project/repo/agent (or instance: project/repo/agent~2)
+        /// project/repo/agent or project/agent (or instance: …~2)
         name: String,
     },
     /// Start a new instance of the agent (agent~2, ~3, …)
     Spawn {
-        /// project/repo/agent
+        /// project/repo/agent or project/agent
         name: String,
     },
     /// Open an editor in the agent's working directory
     Edit {
-        /// project/repo/agent
+        /// project/repo/agent or project/agent
         name: String,
     },
-    /// New agent for a repo, from a type (types: agents.toml)
+    /// New agent for a project or a repo, from a type (types: agents.toml)
     Add {
-        /// project/repo
-        repo: String,
+        /// project (project-level agent) or project/repo
+        scope: String,
         /// Name of the type in agents.toml
         #[arg(long = "type")]
         kind: String,
@@ -78,7 +78,7 @@ enum Cmd {
     },
     /// Delete an agent (stops running instances)
     Rm {
-        /// project/repo/agent
+        /// project/repo/agent or project/agent
         name: String,
     },
     /// MCP server on stdio (lets a Claude Code agent manage AgentHome agents)
@@ -135,28 +135,39 @@ fn run_cmd(path: &Path, prefs: &prefs::Prefs, cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::List => {
             let running = tmux::sessions();
+            let print_agents = |agents: &[config::Agent], indent: &str| {
+                for a in agents {
+                    let state = launch::State::of(&cfg, a, 1, &running).label();
+                    println!(
+                        "{indent}{:<24} {:<8} {:<36} mcp: {:<20} skills: {}",
+                        a.id,
+                        state,
+                        config::pretty(&a.dir),
+                        a.mcp.join(","),
+                        a.skills.join(",")
+                    );
+                    a.errors
+                        .iter()
+                        .for_each(|e| println!("{indent}  error: {e}"));
+                    for n in launch::extra_instances(&cfg, a, &running) {
+                        let state = launch::State::of(&cfg, a, n, &running).label();
+                        println!("{indent}{:<24} {state}", a.instance_id(n));
+                    }
+                }
+            };
             for p in &cfg.projects {
-                println!("{}  {}", p.name, config::pretty(&p.file));
+                println!(
+                    "{}  {}  dir: {}",
+                    p.name,
+                    config::pretty(&p.file),
+                    config::pretty(&p.dir)
+                );
                 p.error.iter().for_each(|e| println!("  error: {e}"));
+                print_agents(&p.agents, "  ");
                 for r in &p.repos {
                     println!("  {}  {}", r.name, config::pretty(&r.path));
                     r.error.iter().for_each(|e| println!("    error: {e}"));
-                    for a in &r.agents {
-                        let state = launch::State::of(&cfg, a, 1, &running).label();
-                        println!(
-                            "    {:<24} {:<8} {:<36} mcp: {:<20} skills: {}",
-                            a.id,
-                            state,
-                            config::pretty(&a.dir),
-                            a.mcp.join(","),
-                            a.skills.join(",")
-                        );
-                        a.errors.iter().for_each(|e| println!("      error: {e}"));
-                        for n in launch::extra_instances(&cfg, a, &running) {
-                            let state = launch::State::of(&cfg, a, n, &running).label();
-                            println!("    {:<24} {state}", a.instance_id(n));
-                        }
-                    }
+                    print_agents(&r.agents, "    ");
                 }
             }
         }
@@ -196,12 +207,12 @@ fn run_cmd(path: &Path, prefs: &prefs::Prefs, cmd: Cmd) -> Result<()> {
             }
         }
         Cmd::Add {
-            repo,
+            scope,
             kind,
             name,
             prompt,
         } => {
-            let id = cfg.add_agent(&repo, &kind, name.as_deref(), prompt.as_deref())?;
+            let id = cfg.add_agent(&scope, &kind, name.as_deref(), prompt.as_deref())?;
             println!("'{id}' created (start: agenthome start {id})");
         }
         Cmd::Rm { name } => {

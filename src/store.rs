@@ -11,7 +11,9 @@ pub struct Entry {
     #[serde(rename = "type")]
     pub kind: String,
     pub project: String,
-    pub repo: String,
+    /// Missing: a project-level agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     /// First prompt passed at launch (like `claude "prompt"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
@@ -50,11 +52,23 @@ mod tests {
             name: "dev".into(),
             kind: "dev".into(),
             project: "shop".into(),
-            repo: "be".into(),
+            repo: Some("be".into()),
             prompt: Some("asd".into()),
         };
-        save(&f, std::slice::from_ref(&e)).unwrap();
-        assert_eq!(load(&f).unwrap(), vec![e]);
+        let p = Entry {
+            repo: None,
+            ..e.clone()
+        };
+        save(&f, &[e.clone(), p.clone()]).unwrap();
+        assert_eq!(load(&f).unwrap(), vec![e, p]);
+        assert_eq!(
+            std::fs::read_to_string(&f)
+                .unwrap()
+                .matches("\"repo\"")
+                .count(),
+            1,
+            "project-level entry has no repo field"
+        );
         assert!(std::fs::read_to_string(&f).unwrap().contains("\"type\""));
         std::fs::write(&f, "not json").unwrap();
         assert!(load(&f).is_err());

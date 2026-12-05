@@ -1,4 +1,7 @@
 # Project file: the project's repos. Relative paths are relative to this file.
+# Optional: working directory of the project-level agents (default: the repos' common parent
+# directory, or the repo itself if there is only one).
+# path = "~/code"
 # Agent types live in agents.toml (see examples/agents.toml)
 
 [[repo]]

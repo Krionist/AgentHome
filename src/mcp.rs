@@ -84,7 +84,7 @@ fn tools() -> Value {
     json!([
         tool(
             "list_repos",
-            "List the repos AgentHome knows, as `project/repo  <path>` lines. Use these ids for create_agent's `repo`.",
+            "List the projects (with their working directory) and their repos AgentHome knows, as `project  <dir>` lines followed by `project/repo  <path>` lines. Use these ids for create_agent's `repo`.",
             json!({}),
             &[]
         ),
@@ -103,17 +103,17 @@ fn tools() -> Value {
         tool(
             "agent_status",
             "Detailed status of one agent or instance: state, task, activity, working directory, tmux session, config errors.",
-            id("Agent id `project/repo/agent`, or instance id `project/repo/agent~N`."),
+            id("Agent id `project/repo/agent` or `project/agent`, or instance id with `~N`."),
             &["id"]
         ),
         tool(
             "create_agent",
-            "Create a new agent for a repo from an agent type and (by default) start it in its own tmux session. \
+            "Create a new agent for a repo (`project/repo`) or for a project (`project`, a project-level agent) from an agent type and (by default) start it in its own tmux session. \
              It runs autonomously with the type's permission_mode and the given prompt.",
             json!({
-                "repo": {"type": "string", "description": "Repo id `project/repo` (see list_repos)."},
+                "repo": {"type": "string", "description": "Repo id `project/repo`, or project id `project` for a project-level agent (see list_repos)."},
                 "type": {"type": "string", "description": "Agent type name (see list_agent_types)."},
-                "name": {"type": "string", "description": "Agent name (letters, digits, '-', '_'); defaults to the type name and must be unique within the repo."},
+                "name": {"type": "string", "description": "Agent name (letters, digits, '-', '_'); defaults to the type name and must be unique within the repo (or project)."},
                 "prompt": {"type": "string", "description": "First prompt for the agent; also shown as its task."},
                 "start": {"type": "boolean", "description": "Start the agent right away (default true)."}
             }),
@@ -123,14 +123,14 @@ fn tools() -> Value {
             "stop_agent",
             "Stop a running agent. With an instance id (`~N`) only that instance, with a plain agent id all running instances. The agent stays defined.",
             id(
-                "Agent id `project/repo/agent` (all instances) or instance id `project/repo/agent~N`."
+                "Agent id `project/repo/agent` or `project/agent` (all instances), or instance id with `~N`."
             ),
             &["id"]
         ),
         tool(
             "delete_agent",
             "Stop all instances of an agent and delete its definition. Irreversible.",
-            id("Agent id `project/repo/agent` (not an instance id)."),
+            id("Agent id `project/repo/agent` or `project/agent` (not an instance id)."),
             &["id"]
         ),
     ])
@@ -182,8 +182,9 @@ fn call(name: &str, args: &Value, load: Loader) -> Result<String> {
 fn list_repos(cfg: &Config) -> String {
     let mut v = Vec::new();
     for p in &cfg.projects {
+        v.push(format!("{}  {}", p.name, config::pretty(&p.dir)));
         if let Some(e) = &p.error {
-            v.push(format!("{}  error: {e}", p.name));
+            v.push(format!("  error: {e}"));
         }
         for r in &p.repos {
             v.push(format!("{}  {}", r.id, config::pretty(&r.path)));
@@ -433,7 +434,10 @@ mod tests {
     fn lists_repos_and_types() {
         let fx = Fx::new("list");
         let (t, e) = fx.call("list_repos", json!({}));
-        assert!(!e && t.starts_with("shop/be  "), "{t}");
+        assert!(
+            !e && t.starts_with("shop  ") && t.contains("\nshop/be  "),
+            "{t}"
+        );
         assert_eq!(
             fx.call("list_agent_types", json!({})),
             ("dev  First line.".into(), false)
@@ -463,6 +467,37 @@ mod tests {
         assert!(!e, "{t}");
         let (t, _) = fx.call("list_agents", json!({}));
         assert_eq!(t, "no agents");
+    }
+
+    #[test]
+    fn project_level_create_list_delete() {
+        let fx = Fx::new("proj");
+        let (t, e) = fx.call(
+            "create_agent",
+            json!({"repo":"shop","type":"dev","name":"pm","start":false}),
+        );
+        assert!(!e && t.contains("'shop/pm'"), "{t}");
+        let (t, e) = fx.call(
+            "create_agent",
+            json!({"repo":"shop","type":"dev","name":"pm"}),
+        );
+        assert!(e, "duplicate in scope: {t}");
+        let (t, e) = fx.call(
+            "create_agent",
+            json!({"repo":"shop/be","type":"dev","name":"pm","start":false}),
+        );
+        assert!(!e, "same name in the repo scope is fine: {t}");
+        let (t, _) = fx.call("list_agents", json!({}));
+        assert!(
+            t.contains("shop/pm  stopped") && t.contains("shop/be/pm  stopped"),
+            "{t}"
+        );
+        let (t, e) = fx.call("agent_status", json!({"id":"shop/pm"}));
+        assert!(!e && t.contains("mcptest-shop-pm"), "{t}");
+        let (t, e) = fx.call("delete_agent", json!({"id":"shop/pm"}));
+        assert!(!e, "{t}");
+        let (t, _) = fx.call("list_agents", json!({}));
+        assert!(!t.contains("shop/pm") && t.contains("shop/be/pm"), "{t}");
     }
 
     #[test]

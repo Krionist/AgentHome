@@ -32,7 +32,11 @@ pub fn draw(f: &mut Frame, app: &App) {
             .projects
             .iter()
             .map(|p| {
-                let agents: Vec<&Agent> = p.repos.iter().flat_map(|r| &r.agents).collect();
+                let agents: Vec<&Agent> = p
+                    .agents
+                    .iter()
+                    .chain(p.repos.iter().flat_map(|r| &r.agents))
+                    .collect();
                 let run = running(app, &agents);
                 let t = if run > 0 {
                     format!(" {} ({run}) ", p.name)
@@ -102,6 +106,29 @@ pub fn draw(f: &mut Frame, app: &App) {
             .rows()
             .into_iter()
             .map(|n| match n {
+                Node::Project(pi) => {
+                    let p = &c.projects[pi];
+                    let agents: Vec<&Agent> = p.agents.iter().collect();
+                    let run = running(app, &agents);
+                    Row::new(vec![
+                        group_mark(p.error.is_some(), &agents),
+                        Span::raw(format!("  {}", p.name)).bold(),
+                        Span::raw(
+                            p.dir
+                                .file_name()
+                                .map_or_else(String::new, |f| f.to_string_lossy().into_owned()),
+                        )
+                        .dark_gray(),
+                        Span::raw(""),
+                        Span::raw(""),
+                        Span::raw(""),
+                        Span::raw(format!("{run} running")),
+                    ])
+                }
+                Node::ProjectAgent(pi, ai) => agent_row(app, &c.projects[pi].agents[ai], 1, "    "),
+                Node::ProjectInstance(pi, ai, n) => {
+                    agent_row(app, &c.projects[pi].agents[ai], n, "    ")
+                }
                 Node::Repo(pi, ri) => {
                     let r = &c.projects[pi].repos[ri];
                     let agents: Vec<&Agent> = r.agents.iter().collect();
@@ -122,30 +149,10 @@ pub fn draw(f: &mut Frame, app: &App) {
                     ])
                 }
                 Node::Agent(pi, ri, ai) => {
-                    let a = &c.projects[pi].repos[ri].agents[ai];
-                    let st = app.state(a, 1);
-                    Row::new::<Vec<Cell>>(vec![
-                        mark(st).into(),
-                        Span::raw(format!("      {}", a.name)).bold().into(),
-                        info_line(a, 1, st),
-                        Span::raw(a.model.clone().unwrap_or_else(|| "-".into())).into(),
-                        Span::raw(format!("{} MCP", a.mcp.len())).into(),
-                        Span::raw(format!("{} skill", a.skills.len())).into(),
-                        Span::styled(st.label(), style(st)).into(),
-                    ])
+                    agent_row(app, &c.projects[pi].repos[ri].agents[ai], 1, "      ")
                 }
                 Node::Instance(pi, ri, ai, n) => {
-                    let a = &c.projects[pi].repos[ri].agents[ai];
-                    let st = app.state(a, n);
-                    Row::new::<Vec<Cell>>(vec![
-                        mark(st).into(),
-                        Span::raw(format!("        {}~{n}", a.name)).into(),
-                        info_line(a, n, st),
-                        Span::raw("").into(),
-                        Span::raw("").into(),
-                        Span::raw("").into(),
-                        Span::styled(st.label(), style(st)).into(),
-                    ])
+                    agent_row(app, &c.projects[pi].repos[ri].agents[ai], n, "      ")
                 }
             })
             .collect();
@@ -171,16 +178,29 @@ pub fn draw(f: &mut Frame, app: &App) {
     // Details
     let err_line = |e: &str| Line::from(vec!["Error: ".red().bold(), Span::raw(e.to_string())]);
     let details = match (app.selected_node(), app.config.as_ref()) {
-        (None, Some(c)) if c.projects.get(app.tab).is_some() => {
-            let p = &c.projects[app.tab];
+        (Some(Node::Project(pi)), Some(c)) => {
+            let p = &c.projects[pi];
             let mut lines: Vec<Line> = p.error.iter().map(|e| err_line(e)).collect();
+            lines.push(Line::from(vec![
+                "Project: ".bold(),
+                Span::raw(p.name.clone()),
+            ]));
             lines.push(Line::from(vec![
                 "File: ".bold(),
                 Span::raw(pretty(&p.file)),
             ]));
-            if p.repos.is_empty() {
-                lines.push(Line::from("No repos in this project.".dark_gray()));
-            }
+            lines.push(Line::from(vec![
+                "Directory: ".bold(),
+                Span::raw(pretty(&p.dir)),
+            ]));
+            lines.push(Line::from(vec![
+                "Repos: ".bold(),
+                Span::raw(p.repos.len().to_string()),
+            ]));
+            lines.push(Line::from(vec![
+                "Project agents: ".bold(),
+                Span::raw(p.agents.len().to_string()),
+            ]));
             lines
         }
         (None, _) | (_, None) => vec![Line::from(
@@ -200,11 +220,19 @@ pub fn draw(f: &mut Frame, app: &App) {
             ]));
             lines
         }
-        (Some(Node::Agent(..) | Node::Instance(..)), Some(_)) => {
+        (Some(node), Some(_)) => {
             let (a, n) = app.selected_instance().expect("agent row");
             let mut lines = Vec::new();
             if !a.is_valid() {
                 lines.extend(a.errors.iter().map(|e| err_line(e)));
+            }
+            if let Node::ProjectAgent(pi, _) | Node::ProjectInstance(pi, ..) = node
+                && let Some(c) = &app.config
+            {
+                lines.push(Line::from(vec![
+                    "Project: ".bold(),
+                    Span::raw(c.projects[pi].name.clone()),
+                ]));
             }
             lines.push(Line::from(vec![
                 "Agent: ".bold(),
@@ -283,9 +311,9 @@ pub fn draw(f: &mut Frame, app: &App) {
         ("s", "start"),
         ("x", "stop"),
         ("r", "restart"),
-        ("⏎", "repo: editor / agent: start+attach"),
+        ("⏎", "project/repo: editor / agent: start+attach"),
         ("n", "new instance"),
-        ("a", "new agent"),
+        ("a", "new agent (project/repo)"),
         ("d", "delete"),
         ("E", "types"),
         ("R", "reload config"),
@@ -312,7 +340,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         f.render_widget(Clear, r);
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(format!(" New agent: {} ", c.repo));
+            .title(format!(" New agent: {} ", c.scope));
         match c.step {
             Step::Type => {
                 let items: Vec<ListItem> =
@@ -417,6 +445,35 @@ pub fn draw(f: &mut Frame, app: &App) {
             r,
         );
     }
+}
+
+/// Table row of an agent (`n` = 1) or an additional instance; `indent` shifts the name.
+fn agent_row<'a>(app: &App, a: &Agent, n: u32, indent: &str) -> Row<'a> {
+    let st = app.state(a, n);
+    let (name, model, mcp, skills): (Cell, Cell, Cell, Cell) = if n == 1 {
+        (
+            Span::raw(format!("{indent}{}", a.name)).bold().into(),
+            Span::raw(a.model.clone().unwrap_or_else(|| "-".into())).into(),
+            Span::raw(format!("{} MCP", a.mcp.len())).into(),
+            Span::raw(format!("{} skill", a.skills.len())).into(),
+        )
+    } else {
+        (
+            Span::raw(format!("{indent}  {}~{n}", a.name)).into(),
+            Cell::default(),
+            Cell::default(),
+            Cell::default(),
+        )
+    };
+    Row::new::<Vec<Cell>>(vec![
+        mark(st).into(),
+        name,
+        info_line(a, n, st),
+        model,
+        mcp,
+        skills,
+        Span::styled(st.label(), style(st)).into(),
+    ])
 }
 
 /// Table cell with the agent's task and current activity (empty when not running).

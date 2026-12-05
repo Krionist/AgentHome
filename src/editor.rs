@@ -1,6 +1,6 @@
 //! Opens an editor in the agent's working directory, or on `agents.toml`.
 
-use crate::config::{Agent, Config, EditorMode, Repo, Settings};
+use crate::config::{Agent, Config, EditorMode, Project, Repo, Settings};
 use crate::tmux;
 use anyhow::{Context, Result, bail};
 use std::path::Path;
@@ -75,22 +75,27 @@ pub fn open(cfg: &Config, agent: &Agent) -> Result<Option<String>> {
 /// Opens the editor in a repo's directory (no agent needed): uses the global editor settings.
 /// Outside GUI mode it runs in its own `<prefix>-<project>-<repo>-edit` tmux session.
 pub fn open_repo(cfg: &Config, repo: &Repo) -> Result<Option<String>> {
+    open_dir(cfg, &repo.path, &repo.id)
+}
+
+/// Same for a project's working directory (`<prefix>-<project>-edit` session).
+pub fn open_project(cfg: &Config, project: &Project) -> Result<Option<String>> {
+    open_dir(cfg, &project.dir, &project.name)
+}
+
+fn open_dir(cfg: &Config, dir: &Path, id: &str) -> Result<Option<String>> {
     let mut cmd = editor_cmd(&cfg.settings.editor)?;
     cmd.push(".".into());
-    if !repo.path.is_dir() {
-        bail!("the repo directory does not exist: {}", repo.path.display());
+    if !dir.is_dir() {
+        bail!("the directory does not exist: {}", dir.display());
     }
     if is_gui(&cmd[0], cfg.settings.editor_gui) {
-        spawn_gui(&cmd, &repo.path)?;
+        spawn_gui(&cmd, dir)?;
         return Ok(None);
     }
-    let session = format!(
-        "{}-{}-edit",
-        cfg.settings.tmux_prefix,
-        repo.id.replace('/', "-")
-    );
+    let session = format!("{}-{}-edit", cfg.settings.tmux_prefix, id.replace('/', "-"));
     if !tmux::has_session(&session) {
-        tmux::new_session(&session, &repo.path, &cmd)?;
+        tmux::new_session(&session, dir, &cmd)?;
     }
     Ok(Some(session))
 }

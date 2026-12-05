@@ -7,18 +7,26 @@ role, MCP servers, skills and working directory, and runs in its own tmux sessio
 
 ```
 ~/.config/agenthome/projects.toml     [settings], [[project]]
-  └─ <project>.toml                   [[repo]] list (name + path)
+  └─ <project>.toml                   optional `path`, [[repo]] list (name + path)
 ~/.config/agenthome/agents.toml       [[type]] agent types, [mcp.*], [skills]
-~/.local/state/agenthome/agents.json  created agents (type + repo + name), managed by the program
+~/.local/state/agenthome/agents.json  created agents (type + project [+ repo] + name), managed by the program
 ```
 
 Create an agent in the TUI (`a` on a repo: type, name, first prompt like `claude "prompt"`; the prompt may be empty), or from the CLI:
 `agenthome add shop/backend --type dev [--name x]`; delete: `d` / `agenthome rm shop/backend/dev`.
 `E` opens `agents.toml` in the editor (press `R` after saving).
 
+**Project-level agents** belong to a project, not to a repo (e.g. a coordinator or reviewer across repos).
+Create one with `a` on the project row (or on a project-level agent) in the TUI, or `agenthome add shop --type dev`;
+the id is `project/agent` (repo-level: `project/repo/agent`), the tmux session `agenthome-project-agent`.
+Their working directory is the project's `path` (optional top-level key of the project file, relative to it, `~` allowed).
+Without `path`: the repo's directory for one repo, the nearest common parent directory of the repos for several, the
+project file's directory without repos. Every existing repo directory outside the working directory is passed with `--add-dir`.
+Agent names are unique within their scope (project or repo).
+
 Relative paths: the project file is relative to `projects.toml`, repos to the project file, and `role_file` and
 skills to `agents.toml`. The agent id is `project/repo/agent`, the tmux session
-name is `agenthome-project-repo-agent`; the working directory is the repo path.
+name is `agenthome-project-repo-agent`; the working directory is the repo path (project-level agents: see above).
 Examples: `examples/projects.toml`, `examples/project.toml`, `examples/agents.toml`.
 
 ## Requirements
@@ -40,6 +48,7 @@ cp examples/projects.toml examples/agents.toml ~/.config/agenthome/   # then edi
 ```
 agenthome                       # TUI
 agenthome add shop/backend --type dev [--name x] [--prompt "..."]   # new agent for the repo
+agenthome add shop --type dev          # project-level agent (id shop/dev)
 agenthome rm shop/backend/dev           # delete an agent (stops it)
 agenthome list                          # projects, repos, agents with state and errors
 agenthome start shop/backend/dev        # start in tmux
@@ -52,8 +61,10 @@ agenthome --config <projects.toml> ...  # another config
 ```
 
 TUI keys: `j`/`k` or arrows move, `Tab`/`Shift+Tab` switch project tab, `h`/`l` (←/→) collapse/expand (`Space` toggles), `Enter` on a
-repo opens the editor (`[settings] editor` in `projects.toml`), on an agent attaches (starting it first if not running), `s` start, `x` stop (y/n), `n` new instance of the selected agent, `r` restart
-(re-reading the config), `a` new agent for the repo, `d` delete agent (y/n), `E` edit agents.toml, `R` reload config, `S` settings, `q` quit.
+project or repo opens the editor (`[settings] editor` in `projects.toml`), on an agent attaches (starting it first if not running), `s` start, `x` stop (y/n), `n` new instance of the selected agent, `r` restart
+(re-reading the config), `a` new agent for the project (on the project row or a project-level agent) or the repo, `d` delete agent (y/n), `E` edit agents.toml, `R` reload config, `S` settings, `q` quit.
+Each tab starts with the project row (name, working directory folder, running count of its project-level agents),
+followed by the project-level agents, then the repos with their agents. The project row cannot be collapsed.
 Agents keep running on quit; the TUI finds them again when restarted.
 
 Attaching:
@@ -98,11 +109,11 @@ automatically.
 
 | Tool | What it does |
 |---|---|
-| `list_repos` | Repos as `project/repo  <path>` |
+| `list_repos` | Projects as `project  <working dir>`, then their repos as `project/repo  <path>` |
 | `list_agent_types` | Agent types with the first line of their role |
 | `list_agents` | All agents/instances with state, task, activity |
-| `agent_status` | Details of one agent or instance (`p/r/agent[~N]`) |
-| `create_agent` | New agent: `repo`, `type`, optional `name`, `prompt`, `start` (default true) |
+| `agent_status` | Details of one agent or instance (`p/r/agent[~N]` or `p/agent[~N]`) |
+| `create_agent` | New agent: `repo` (`project/repo`, or just `project` for a project-level agent), `type`, optional `name`, `prompt`, `start` (default true) |
 | `stop_agent` | Stops an instance (`~N`) or all running instances of an agent |
 | `delete_agent` | Stops all instances and deletes the agent |
 
@@ -143,7 +154,7 @@ row shows its task (first line of the last prompt) and, dimmed after ` · `, its
 the activity clears on `Stop`. Both also appear in the Details panel. The file is deleted when the
 agent is (re)started. Repo rows show only the repo's folder name; the full path is in Details.
 
-Generated files live in `~/.local/state/agenthome/<project>/<repo>/<agent>/` (`$XDG_STATE_HOME`), regenerated on
+Generated files live in `~/.local/state/agenthome/<project>/<repo>/<agent>/` (`<project>/<agent>/` for project-level agents) (`$XDG_STATE_HOME`), regenerated on
 every launch. The skill plugin is named `agenthome-<agent>`, so skills
 appear in Claude Code as `agenthome-<agent>:<skill>`.
 

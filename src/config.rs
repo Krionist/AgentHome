@@ -85,12 +85,15 @@ pub struct Agent {
     #[serde(default = "default_true")]
     pub strict_mcp: bool,
 
-    /// `project/repo/agent`
+    /// `project/repo/agent`, or `project/agent` for a project-level agent.
     #[serde(skip)]
     pub id: String,
-    /// Feloldott munkamappa.
+    /// Resolved working directory.
     #[serde(skip)]
     pub dir: PathBuf,
+    /// Project-level agents only: repo directories outside `dir`, passed as `--add-dir`.
+    #[serde(skip)]
+    pub extra_dirs: Vec<PathBuf>,
     #[serde(skip)]
     role_path: Option<PathBuf>,
     /// The agent's MCP servers (global + repo, repo wins).
@@ -136,7 +139,11 @@ pub struct Project {
     pub name: String,
     pub file: PathBuf,
     pub repos: Vec<Repo>,
-    /// Set if the project file cannot be loaded (its repos are empty then).
+    /// Project-level agents (no repo).
+    pub agents: Vec<Agent>,
+    /// Working directory of the project-level agents.
+    pub dir: PathBuf,
+    /// Set if the project file cannot be loaded (its repos and agents are empty then).
     pub error: Option<String>,
 }
 
@@ -179,6 +186,8 @@ struct ProjectEntry {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectFile {
+    /// Working directory of the project-level agents (relative to the project file).
+    path: Option<String>,
     #[serde(default, rename = "repo")]
     repos: Vec<RepoEntry>,
 }
@@ -283,8 +292,11 @@ impl Config {
                     file: resolve(base, &e.file),
                     name: e.name,
                     repos: Vec::new(),
+                    agents: Vec::new(),
+                    dir: PathBuf::new(),
                     error: None,
                 };
+                p.dir = parent(&p.file).to_path_buf();
                 p.error = name_error("project", &p.name, &mut seen);
                 if p.error.is_none() {
                     load_project(&mut p, &ctx);
@@ -301,21 +313,24 @@ impl Config {
         })
     }
 
+    /// All agents: per project the project-level ones, then the repos' ones.
     pub fn agents(&self) -> impl Iterator<Item = &Agent> {
-        self.projects
-            .iter()
-            .flat_map(|p| &p.repos)
-            .flat_map(|r| &r.agents)
+        self.projects.iter().flat_map(|p| {
+            p.agents
+                .iter()
+                .chain(p.repos.iter().flat_map(|r| &r.agents))
+        })
     }
 
+    /// Id format decides the level: `project/agent` (2 parts) or `project/repo/agent` (3 parts).
     pub fn agent(&self, id: &str) -> Result<&Agent> {
         match self.agents().find(|a| a.id == id) {
             Some(a) => Ok(a),
-            None => bail!("no such agent: {id} (format: project/repo/agent)"),
+            None => bail!("no such agent: {id} (format: project/agent or project/repo/agent)"),
         }
     }
 
-    /// `project/repo/agent` or `project/repo/agent~N` → (agent, instance).
+    /// `project/repo/agent[~N]` or `project/agent[~N]` → (agent, instance).
     pub fn instance(&self, id: &str) -> Result<(&Agent, u32)> {
         match id.split_once('~') {
             None => Ok((self.agent(id)?, 1)),
@@ -326,26 +341,29 @@ impl Config {
         }
     }
 
-    /// New agent for a repo (`project/repo`), from the given type; the name defaults to the type name.
+    /// New agent from the given type; the name defaults to the type name. `scope` is a project
+    /// (`project`: project-level agent) or a repo (`project/repo`). Names are unique within the scope.
     /// Writes `agents.json`; `Config` is not updated (must be reloaded). Returns the id.
     pub fn add_agent(
         &self,
-        repo_id: &str,
+        scope: &str,
         kind: &str,
         name: Option<&str>,
         prompt: Option<&str>,
     ) -> Result<String> {
-        let Some((project, repo)) = repo_id.split_once('/') else {
-            bail!("invalid repo: {repo_id} (format: project/repo)");
+        let (project, repo) = match scope.split_once('/') {
+            Some((p, r)) => (p, Some(r)),
+            None => (scope, None),
         };
-        let repo_ok = self
-            .projects
-            .iter()
-            .filter(|p| p.name == project)
-            .flat_map(|p| &p.repos)
-            .any(|r| r.name == repo && r.error.is_none());
-        if !repo_ok {
-            bail!("no such (valid) repo: {repo_id}");
+        let ok = self.projects.iter().any(|p| {
+            p.name == project
+                && match repo {
+                    None => p.error.is_none(),
+                    Some(r) => p.repos.iter().any(|x| x.name == r && x.error.is_none()),
+                }
+        });
+        if !ok {
+            bail!("no such (valid) project or repo: {scope} (format: project or project/repo)");
         }
         if !self.types.iter().any(|t| t.name == kind) {
             bail!("no such type: {kind} (see agents.toml)");
@@ -354,7 +372,7 @@ impl Config {
         let mut entries = store::load(&self.state_file)?;
         let mut seen: HashSet<String> = entries
             .iter()
-            .filter(|e| e.project == project && e.repo == repo)
+            .filter(|e| e.project == project && e.repo.as_deref() == repo)
             .map(|e| e.name.clone())
             .collect();
         if let Some(e) = name_error("agent", name, &mut seen) {
@@ -364,24 +382,28 @@ impl Config {
             name: name.into(),
             kind: kind.into(),
             project: project.into(),
-            repo: repo.into(),
+            repo: repo.map(String::from),
             prompt: prompt
                 .map(str::trim)
                 .filter(|p| !p.is_empty())
                 .map(String::from),
         });
         store::save(&self.state_file, &entries)?;
-        Ok(format!("{repo_id}/{name}"))
+        Ok(format!("{scope}/{name}"))
     }
 
-    /// Deletes the agent (`project/repo/agent`) from `agents.json`. Does not stop running instances.
+    /// Deletes the agent (`project/repo/agent` or `project/agent`) from `agents.json`.
+    /// Does not stop running instances.
     pub fn remove_agent(&self, id: &str) -> Result<()> {
-        let Some((repo_id, name)) = id.rsplit_once('/') else {
-            bail!("invalid agent: {id} (format: project/repo/agent)");
+        let parts: Vec<&str> = id.split('/').collect();
+        let (project, repo, name) = match parts[..] {
+            [p, n] => (p, None, n),
+            [p, r, n] => (p, Some(r), n),
+            _ => bail!("invalid agent: {id} (format: project/agent or project/repo/agent)"),
         };
         let mut entries = store::load(&self.state_file)?;
         let before = entries.len();
-        entries.retain(|e| !(format!("{}/{}", e.project, e.repo) == repo_id && e.name == name));
+        entries.retain(|e| !(e.project == project && e.repo.as_deref() == repo && e.name == name));
         if entries.len() == before {
             bail!("no such agent: {id}");
         }
@@ -429,6 +451,45 @@ fn load_project(p: &mut Project, ctx: &Ctx) {
         }
         p.repos.push(r);
     }
+    let paths: Vec<PathBuf> = p.repos.iter().map(|r| r.path.clone()).collect();
+    p.dir = match &pf.path {
+        Some(d) => resolve(base, d),
+        None => common_parent(&paths).unwrap_or_else(|| base.to_path_buf()),
+    };
+    let extra: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|d| d.is_dir() && *d != p.dir)
+        .collect();
+    let mut seen = HashSet::new();
+    for e in ctx
+        .entries
+        .iter()
+        .filter(|e| e.project == p.name && e.repo.is_none())
+    {
+        let mut a = build_agent(e, &format!("{}/{}", p.name, e.name), &p.dir, &mut seen, ctx);
+        a.extra_dirs = extra.clone();
+        p.agents.push(a);
+    }
+}
+
+/// Working directory of a project without a `path`: the repo path itself for one repo, otherwise
+/// the nearest common parent directory (by path components). `None`: no repos, or only `/` in common.
+fn common_parent(paths: &[PathBuf]) -> Option<PathBuf> {
+    let (first, rest) = paths.split_first()?;
+    if rest.is_empty() {
+        return Some(first.clone());
+    }
+    let mut common: Vec<_> = first.parent()?.components().collect();
+    for p in rest {
+        let n = common
+            .iter()
+            .zip(p.parent()?.components())
+            .take_while(|(a, b)| *a == b)
+            .count();
+        common.truncate(n);
+    }
+    let dir: PathBuf = common.into_iter().collect();
+    (dir.components().count() > 1).then_some(dir)
 }
 
 /// A repo's agents are built from the `agents.json` entries: clone of the type + name + repo path.
@@ -440,25 +501,31 @@ fn load_repo(r: &mut Repo, project: &str, ctx: &Ctx) -> Result<()> {
     for e in ctx
         .entries
         .iter()
-        .filter(|e| e.project == project && e.repo == r.name)
+        .filter(|e| e.project == project && e.repo.as_deref() == Some(r.name.as_str()))
     {
-        let mut a = match ctx.types.iter().find(|t| t.name == e.kind) {
-            Some(t) => t.clone(),
-            None => {
-                // ponytail: empty type for an invalid agent, so it shows up in the tree.
-                let mut a: Agent = toml::from_str("name = \"?\"").expect("minimal agent");
-                a.errors = vec![format!("unknown type: '{}' (not in agents.toml)", e.kind)];
-                a
-            }
-        };
-        a.name = e.name.clone();
-        a.id = format!("{}/{}", r.id, a.name);
-        a.dir = r.path.clone();
-        a.prompt = e.prompt.clone();
-        validate(&mut a, &mut seen, ctx.mcp, ctx.skills);
+        let a = build_agent(e, &format!("{}/{}", r.id, e.name), &r.path, &mut seen, ctx);
         r.agents.push(a);
     }
     Ok(())
+}
+
+/// Agent from an `agents.json` entry: clone of the type + name + id + working directory.
+fn build_agent(e: &Entry, id: &str, dir: &Path, seen: &mut HashSet<String>, ctx: &Ctx) -> Agent {
+    let mut a = match ctx.types.iter().find(|t| t.name == e.kind) {
+        Some(t) => t.clone(),
+        None => {
+            // ponytail: empty type for an invalid agent, so it shows up in the tree.
+            let mut a: Agent = toml::from_str("name = \"?\"").expect("minimal agent");
+            a.errors = vec![format!("unknown type: '{}' (not in agents.toml)", e.kind)];
+            a
+        }
+    };
+    a.name = e.name.clone();
+    a.id = id.to_string();
+    a.dir = dir.to_path_buf();
+    a.prompt = e.prompt.clone();
+    validate(&mut a, seen, ctx.mcp, ctx.skills);
+    a
 }
 
 fn validate(a: &mut Agent, seen: &mut HashSet<String>, mcp: &McpMap, skills: &SkillMap) {
@@ -723,6 +790,110 @@ path = "missing"
         let cfg = load();
         assert_eq!(cfg.agents().count(), 1);
         assert!(cfg.remove_agent("shop/be/dev").is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn pb(v: &[&str]) -> Vec<PathBuf> {
+        v.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn common_parent_cases() {
+        assert_eq!(common_parent(&[]), None);
+        assert_eq!(
+            common_parent(&pb(&["/code/shop-be"])),
+            Some("/code/shop-be".into()),
+            "one repo: its own directory"
+        );
+        assert_eq!(
+            common_parent(&pb(&["/code/shop/be", "/code/shop/web"])),
+            Some("/code/shop".into())
+        );
+        assert_eq!(
+            common_parent(&pb(&["/code/a/x", "/code/b/y", "/code/b/z"])),
+            Some("/code".into())
+        );
+        assert_eq!(
+            common_parent(&pb(&["/code/shop/be", "/code/shop/be/sub"])),
+            Some("/code/shop".into())
+        );
+        assert_eq!(
+            common_parent(&pb(&["/a/x", "/b/y"])),
+            None,
+            "only `/` in common"
+        );
+        assert_eq!(common_parent(&pb(&["/a", "/b"])), None);
+    }
+
+    #[test]
+    fn project_level_agents() {
+        let base = tmp("proj");
+        write(
+            &base.join("projects.toml"),
+            "[[project]]\nname = \"p\"\nfile = \"p.toml\"\n\n[[project]]\nname = \"q\"\nfile = \"q.toml\"\n\n[[project]]\nname = \"e\"\nfile = \"e.toml\"\n",
+        );
+        write(&base.join("agents.toml"), "[[type]]\nname = \"dev\"\n");
+        write(
+            &base.join("p.toml"),
+            "[[repo]]\nname = \"r\"\npath = \"./code/r\"\n\n[[repo]]\nname = \"s\"\npath = \"./code/s\"\n",
+        );
+        write(
+            &base.join("q.toml"),
+            "path = \"work\"\n[[repo]]\nname = \"r\"\npath = \"./code/r\"\n",
+        );
+        write(&base.join("e.toml"), "");
+        for d in ["code/r", "code/s", "work"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let (p, s) = (base.join("projects.toml"), base.join("state/agents.json"));
+        // old format (repo field) + a project-level entry (no repo field)
+        write(
+            &s,
+            r#"[
+ {"name":"a","type":"dev","project":"p","repo":"r"},
+ {"name":"a","type":"dev","project":"p"},
+ {"name":"b","type":"dev","project":"q"}
+]"#,
+        );
+        let cfg = Config::load_with(&p, &s).unwrap();
+        assert_eq!(cfg.agents().count(), 3);
+        let pa = cfg.agent("p/a").unwrap();
+        assert_eq!(pa.dir, base.join("code"), "common parent of the repos");
+        assert_eq!(
+            pa.extra_dirs,
+            vec![base.join("code/r"), base.join("code/s")]
+        );
+        assert_eq!(cfg.projects[0].dir, base.join("code"));
+        let ra = cfg.agent("p/r/a").unwrap();
+        assert_eq!(ra.dir, base.join("code/r"));
+        assert!(ra.extra_dirs.is_empty());
+        let qb = cfg.agent("q/b").unwrap();
+        assert_eq!(qb.dir, base.join("work"), "explicit path");
+        assert_eq!(qb.extra_dirs, vec![base.join("code/r")]);
+        assert_eq!(
+            cfg.projects[2].dir, base,
+            "no repos: project file directory"
+        );
+        assert_eq!(cfg.session_name(pa), "agenthome-p-a");
+        let (a, n) = cfg.instance("p/a~2").unwrap();
+        assert_eq!((a.id.as_str(), n), ("p/a", 2));
+
+        assert_eq!(cfg.add_agent("p", "dev", Some("c"), None).unwrap(), "p/c");
+        assert!(
+            cfg.add_agent("p", "dev", Some("a"), None).is_err(),
+            "dup in scope"
+        );
+        cfg.add_agent("p/r", "dev", Some("c"), None).unwrap();
+        assert!(cfg.add_agent("zz", "dev", None, None).is_err());
+        assert!(cfg.add_agent("p/zz", "dev", None, None).is_err());
+        let cfg = Config::load_with(&p, &s).unwrap();
+        assert_eq!(cfg.agents().count(), 5);
+        cfg.remove_agent("p/a").unwrap();
+        let cfg = Config::load_with(&p, &s).unwrap();
+        assert!(cfg.agent("p/a").is_err());
+        assert!(cfg.agent("p/r/a").is_ok(), "repo-level one stays");
+        assert!(cfg.remove_agent("p/a").is_err());
+        assert!(cfg.remove_agent("a/b/c/d").is_err());
         std::fs::remove_dir_all(&base).unwrap();
     }
 }
