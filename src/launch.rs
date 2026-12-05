@@ -223,7 +223,11 @@ fn hook_state(input: &serde_json::Value) -> Option<&'static str> {
 pub fn hook(file: &Path) {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
-    if let Some(state) = serde_json::from_str(&input).ok().as_ref().and_then(hook_state) {
+    if let Some(state) = serde_json::from_str(&input)
+        .ok()
+        .as_ref()
+        .and_then(hook_state)
+    {
         let _ = fs::write(file, state);
     }
 }
@@ -290,7 +294,10 @@ mod tests {
             &base.join("projects.toml"),
             "[[project]]\nname = \"p\"\nfile = \"p.toml\"\n",
         );
-        write(&base.join("p.toml"), "[[repo]]\nname = \"r\"\npath = \".\"\n");
+        write(
+            &base.join("p.toml"),
+            "[[repo]]\nname = \"r\"\npath = \".\"\n",
+        );
         write(
             &base.join("agents.toml"),
             r#"
@@ -345,9 +352,14 @@ rev = "skills/rev"
         // újragenerálás is működik (a régi symlinkek törlődnek)
         let cmd2 = prepare_in(&cfg, a, 2, &state).unwrap();
         assert!(cmd2.contains(&"p/r/be~2".to_string()));
-        let running: HashSet<String> = ["agenthome-p-r-be", "agenthome-p-r-be~3", "agenthome-p-r-be~2", "agenthome-p-r-bex~4"]
-            .map(String::from)
-            .into();
+        let running: HashSet<String> = [
+            "agenthome-p-r-be",
+            "agenthome-p-r-be~3",
+            "agenthome-p-r-be~2",
+            "agenthome-p-r-bex~4",
+        ]
+        .map(String::from)
+        .into();
         assert_eq!(extra_instances(&cfg, a, &running), vec![2, 3]);
         fs::remove_dir_all(&base).unwrap();
     }
@@ -356,7 +368,10 @@ rev = "skills/rev"
     fn maps_hook_events() {
         let st = |v: serde_json::Value| hook_state(&v);
         assert_eq!(st(json!({"hook_event_name": "SessionStart"})), Some("idle"));
-        assert_eq!(st(json!({"hook_event_name": "UserPromptSubmit"})), Some("working"));
+        assert_eq!(
+            st(json!({"hook_event_name": "UserPromptSubmit"})),
+            Some("working")
+        );
         assert_eq!(
             st(json!({"hook_event_name": "PreToolUse", "tool_name": "Bash"})),
             Some("working")
@@ -366,7 +381,9 @@ rev = "skills/rev"
             Some("blocked")
         );
         assert_eq!(
-            st(json!({"hook_event_name": "Notification", "notification_type": "permission_prompt"})),
+            st(
+                json!({"hook_event_name": "Notification", "notification_type": "permission_prompt"})
+            ),
             Some("blocked")
         );
         assert_eq!(
@@ -374,7 +391,9 @@ rev = "skills/rev"
             None
         );
         assert_eq!(
-            st(json!({"hook_event_name": "Notification", "message": "Claude needs your permission to use Bash"})),
+            st(
+                json!({"hook_event_name": "Notification", "message": "Claude needs your permission to use Bash"})
+            ),
             Some("blocked")
         );
         assert_eq!(st(json!({"hook_event_name": "Stop"})), Some("done"));

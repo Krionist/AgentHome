@@ -57,15 +57,20 @@ pub fn draw(f: &mut Frame, app: &App) {
                 )
             }
         };
-        let arrow = |key: &str| if app.collapsed.contains(key) { "▸ " } else { "▾ " };
+        let arrow = |key: &str| {
+            if app.collapsed.contains(key) {
+                "▸ "
+            } else {
+                "▾ "
+            }
+        };
         let rows: Vec<Row> = app
             .rows()
             .into_iter()
             .map(|n| match n {
                 Node::Project(pi) => {
                     let p = &c.projects[pi];
-                    let agents: Vec<&Agent> =
-                        p.repos.iter().flat_map(|r| &r.agents).collect();
+                    let agents: Vec<&Agent> = p.repos.iter().flat_map(|r| &r.agents).collect();
                     let run = running(app, &agents);
                     Row::new(vec![
                         group_mark(p.error.is_some(), &agents),
@@ -147,8 +152,14 @@ pub fn draw(f: &mut Frame, app: &App) {
         (Some(Node::Project(pi)), Some(c)) => {
             let p = &c.projects[pi];
             let mut lines: Vec<Line> = p.error.iter().map(|e| err_line(e)).collect();
-            lines.push(Line::from(vec!["Projekt: ".bold(), Span::raw(p.name.clone())]));
-            lines.push(Line::from(vec!["Fájl: ".bold(), Span::raw(pretty(&p.file))]));
+            lines.push(Line::from(vec![
+                "Projekt: ".bold(),
+                Span::raw(p.name.clone()),
+            ]));
+            lines.push(Line::from(vec![
+                "Fájl: ".bold(),
+                Span::raw(pretty(&p.file)),
+            ]));
             lines.push(Line::from(vec![
                 "Repók: ".bold(),
                 Span::raw(p.repos.len().to_string()),
@@ -159,7 +170,10 @@ pub fn draw(f: &mut Frame, app: &App) {
             let r = &c.projects[pi].repos[ri];
             let mut lines: Vec<Line> = r.error.iter().map(|e| err_line(e)).collect();
             lines.push(Line::from(vec!["Repó: ".bold(), Span::raw(r.id.clone())]));
-            lines.push(Line::from(vec!["Mappa: ".bold(), Span::raw(pretty(&r.path))]));
+            lines.push(Line::from(vec![
+                "Mappa: ".bold(),
+                Span::raw(pretty(&r.path)),
+            ]));
             lines.push(Line::from(vec![
                 "Agentek: ".bold(),
                 Span::raw(r.agents.len().to_string()),
@@ -172,7 +186,10 @@ pub fn draw(f: &mut Frame, app: &App) {
             if !a.is_valid() {
                 lines.extend(a.errors.iter().map(|e| err_line(e)));
             }
-            lines.push(Line::from(vec!["Agent: ".bold(), Span::raw(a.instance_id(n))]));
+            lines.push(Line::from(vec![
+                "Agent: ".bold(),
+                Span::raw(a.instance_id(n)),
+            ]));
             let st = app.state(a, n);
             lines.push(Line::from(vec![
                 "Állapot: ".bold(),

@@ -634,7 +634,11 @@ path = "nincs"
         let agents = &shop.repos[0].agents;
         assert_eq!(agents.len(), 4);
         assert_eq!(agents[1].errors.len(), 1, "{:?}", agents[1].errors);
-        assert!(agents[2].errors[0].contains("típus"), "{:?}", agents[2].errors);
+        assert!(
+            agents[2].errors[0].contains("típus"),
+            "{:?}",
+            agents[2].errors
+        );
         assert!(!agents[3].is_valid(), "duplikált agentnév");
         assert_eq!(cfg.session_name(dev), "agenthome-shop-be-dev");
         assert_eq!(cfg.instance_session(dev, 3), "agenthome-shop-be-dev~3");
@@ -671,10 +675,22 @@ path = "nincs"
         let load = || Config::load_with(&p, &s).unwrap();
 
         let cfg = load();
-        assert_eq!(cfg.add_agent("shop/be", "dev", None).unwrap(), "shop/be/dev");
-        assert!(cfg.add_agent("shop/be", "dev", None).is_err(), "duplikált név");
-        assert!(cfg.add_agent("shop/be", "nincs", None).is_err(), "ismeretlen típus");
-        assert!(cfg.add_agent("shop/xx", "dev", None).is_err(), "ismeretlen repó");
+        assert_eq!(
+            cfg.add_agent("shop/be", "dev", None).unwrap(),
+            "shop/be/dev"
+        );
+        assert!(
+            cfg.add_agent("shop/be", "dev", None).is_err(),
+            "duplikált név"
+        );
+        assert!(
+            cfg.add_agent("shop/be", "nincs", None).is_err(),
+            "ismeretlen típus"
+        );
+        assert!(
+            cfg.add_agent("shop/xx", "dev", None).is_err(),
+            "ismeretlen repó"
+        );
         assert!(cfg.add_agent("shop/be", "dev", Some("bad name")).is_err());
         cfg.add_agent("shop/be", "dev", Some("dev2")).unwrap();
 

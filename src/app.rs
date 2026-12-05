@@ -174,7 +174,10 @@ impl App {
                         true,
                     )
                 } else {
-                    (format!("Konfig betöltve: {} agent", c.agents().count()), false)
+                    (
+                        format!("Konfig betöltve: {} agent", c.agents().count()),
+                        false,
+                    )
                 });
                 self.config = Some(c);
                 self.load_error = None;
@@ -389,9 +392,11 @@ impl App {
                 match r {
                     Ok((id, s)) => {
                         self.refresh();
-                        if let Some(i) = self.rows().iter().position(|&r| {
-                            self.node_instance_id(r).as_deref() == Some(id.as_str())
-                        }) {
+                        if let Some(i) = self
+                            .rows()
+                            .iter()
+                            .position(|&r| self.node_instance_id(r).as_deref() == Some(id.as_str()))
+                        {
                             self.selected = i;
                         }
                         self.info(format!("'{id}' elindítva"));
@@ -451,8 +456,10 @@ impl App {
                 }
             }
             KeyCode::Char('a') => {
-                let (Some(c), Some(Node::Repo(pi, ri) | Node::Agent(pi, ri, _) | Node::Instance(pi, ri, ..))) =
-                    (&self.config, node)
+                let (
+                    Some(c),
+                    Some(Node::Repo(pi, ri) | Node::Agent(pi, ri, _) | Node::Instance(pi, ri, ..)),
+                ) = (&self.config, node)
                 else {
                     self.message = Some(("Válassz ki egy repót".into(), true));
                     return;
@@ -478,10 +485,19 @@ impl App {
                     self.message = Some((format!("Törlöd '{id}'-t (és leállítod)? (y/n)"), true));
                     self.confirm_delete = Some(id);
                 }
-                _ => self.message = Some(("Válassz ki egy agentet (példány nem törölhető)".into(), true)),
+                _ => {
+                    self.message = Some((
+                        "Válassz ki egy agentet (példány nem törölhető)".into(),
+                        true,
+                    ))
+                }
             },
             KeyCode::Char('E') => {
-                let settings = self.config.as_ref().map(|c| c.settings.clone()).unwrap_or_default();
+                let settings = self
+                    .config
+                    .as_ref()
+                    .map(|c| c.settings.clone())
+                    .unwrap_or_default();
                 match editor::open_file(&settings, &types_path(&self.config_path)) {
                     Ok(Some(s)) => {
                         self.pending_attach = Some(s);

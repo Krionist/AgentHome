@@ -70,6 +70,53 @@ pub fn inside_tmux() -> bool {
     std::env::var_os("TMUX").is_some_and(|v| !v.is_empty())
 }
 
+/// Oldalsó nézet: a `pane` mellé jobbra nyitott panel, benne egy beágyazott kliens a sessionnel.
+/// A fókusz a hívó panelen marad. Visszaadja az új panel azonosítóját.
+// ponytail: fix 65% szélesség; ha kell, settingsbe kerülhet.
+pub fn open_viewer(pane: &str, session: &str) -> Result<String> {
+    let target = exact(session);
+    let out = run(&[
+        "split-window",
+        "-h",
+        "-d",
+        "-l",
+        "65%",
+        "-t",
+        pane,
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "env",
+        "-u",
+        "TMUX",
+        "tmux",
+        "attach-session",
+        "-t",
+        &target,
+    ])?;
+    Ok(out.trim().to_string())
+}
+
+/// Az oldalsó nézet beágyazott kliensét átváltja másik sessionre (a kliens neve a panel tty-ja).
+pub fn viewer_switch(pane: &str, session: &str) -> Result<()> {
+    let tty = run(&["display-message", "-p", "-t", pane, "#{pane_tty}"])?;
+    run(&["switch-client", "-c", tty.trim(), "-t", &exact(session)]).map(|_| ())
+}
+
+/// A panel létezik-e még.
+pub fn pane_alive(pane: &str) -> bool {
+    run(&["display-message", "-p", "-t", pane, "#{pane_id}"]).is_ok_and(|s| s.trim() == pane)
+}
+
+pub fn select_pane(pane: &str) -> Result<()> {
+    run(&["select-pane", "-t", pane]).map(|_| ())
+}
+
+/// A saját panelünk azonosítója (tmuxon belül).
+pub fn own_pane() -> Option<String> {
+    std::env::var("TMUX_PANE").ok().filter(|s| !s.is_empty())
+}
+
 /// tmuxon belül átvált a sessionre (azonnal visszatér).
 pub fn switch_client(session: &str) -> Result<()> {
     run(&["switch-client", "-t", &exact(session)]).map(|_| ())
