@@ -276,7 +276,11 @@ impl App {
                             self.select_id(&id);
                             self.info(format!("'{id}' létrehozva, Enter: indítás"));
                         }
-                        Err(e) => self.message = Some((format!("{e:#}"), true)),
+                        Err(e) => {
+                            // A popup nyitva marad, hogy a nevet ki lehessen javítani.
+                            self.message = Some((format!("{e:#}"), true));
+                            self.creating = Some(c);
+                        }
                     }
                     return;
                 }

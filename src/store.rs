@@ -23,12 +23,14 @@ pub fn load(path: &Path) -> Result<Vec<Entry>> {
     }
 }
 
-// ponytail: nem atomi írás; egy felhasználó, egy TUI. Ha párhuzamos írás lesz, tmp fájl + rename.
+/// Tmp fájlba ír, majd átnevez, hogy összeomlás közben se csonkuljon az agents.json.
 pub fn save(path: &Path, entries: &[Entry]) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, serde_json::to_string_pretty(entries)?)
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(entries)?)
+        .and_then(|_| std::fs::rename(&tmp, path))
         .with_context(|| format!("nem írható: {}", path.display()))
 }
 
