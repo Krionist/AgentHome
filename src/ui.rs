@@ -8,11 +8,13 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap,
+    Block, Borders, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Tabs, Wrap,
 };
 
 pub fn draw(f: &mut Frame, app: &App) {
-    let [list_area, detail_area, msg_area, help_area] = Layout::vertical([
+    let tabs_h = u16::from(app.config.is_some());
+    let [tabs_area, list_area, detail_area, msg_area, help_area] = Layout::vertical([
+        Constraint::Length(tabs_h),
         Constraint::Min(5),
         Constraint::Length(9),
         Constraint::Length(1),
@@ -20,7 +22,34 @@ pub fn draw(f: &mut Frame, app: &App) {
     ])
     .areas(f.area());
 
-    // Agent lista
+    if let Some(c) = &app.config {
+        let titles: Vec<Line> = c
+            .projects
+            .iter()
+            .map(|p| {
+                let agents: Vec<&Agent> = p.repos.iter().flat_map(|r| &r.agents).collect();
+                let run = running(app, &agents);
+                let t = if run > 0 {
+                    format!(" {} ({run}) ", p.name)
+                } else {
+                    format!(" {} ", p.name)
+                };
+                if p.error.is_some() {
+                    Line::from(t.red())
+                } else {
+                    Line::from(t)
+                }
+            })
+            .collect();
+        f.render_widget(
+            Tabs::new(titles)
+                .select(app.tab)
+                .highlight_style(Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)),
+            tabs_area,
+        );
+    }
+
+    // Agent list
     let block = Block::default()
         .borders(Borders::ALL)
         .title(Span::styled(" AgentHome ", Style::new().bold()))
@@ -68,20 +97,6 @@ pub fn draw(f: &mut Frame, app: &App) {
             .rows()
             .into_iter()
             .map(|n| match n {
-                Node::Project(pi) => {
-                    let p = &c.projects[pi];
-                    let agents: Vec<&Agent> = p.repos.iter().flat_map(|r| &r.agents).collect();
-                    let run = running(app, &agents);
-                    Row::new(vec![
-                        group_mark(p.error.is_some(), &agents),
-                        Span::raw(format!("{}{}", arrow(&p.name), p.name)).bold(),
-                        Span::raw(pretty(&p.file)).dark_gray(),
-                        Span::raw(""),
-                        Span::raw(""),
-                        Span::raw(""),
-                        Span::raw(format!("{run} running")),
-                    ])
-                }
                 Node::Repo(pi, ri) => {
                     let r = &c.projects[pi].repos[ri];
                     let agents: Vec<&Agent> = r.agents.iter().collect();
@@ -146,26 +161,21 @@ pub fn draw(f: &mut Frame, app: &App) {
     // Details
     let err_line = |e: &str| Line::from(vec!["Error: ".red().bold(), Span::raw(e.to_string())]);
     let details = match (app.selected_node(), app.config.as_ref()) {
-        (None, _) | (_, None) => vec![Line::from(
-            "No projects in the config ([[project]] in projects.toml).".dark_gray(),
-        )],
-        (Some(Node::Project(pi)), Some(c)) => {
-            let p = &c.projects[pi];
+        (None, Some(c)) if c.projects.get(app.tab).is_some() => {
+            let p = &c.projects[app.tab];
             let mut lines: Vec<Line> = p.error.iter().map(|e| err_line(e)).collect();
-            lines.push(Line::from(vec![
-                "Project: ".bold(),
-                Span::raw(p.name.clone()),
-            ]));
             lines.push(Line::from(vec![
                 "File: ".bold(),
                 Span::raw(pretty(&p.file)),
             ]));
-            lines.push(Line::from(vec![
-                "Repos: ".bold(),
-                Span::raw(p.repos.len().to_string()),
-            ]));
+            if p.repos.is_empty() {
+                lines.push(Line::from("No repos in this project.".dark_gray()));
+            }
             lines
         }
+        (None, _) | (_, None) => vec![Line::from(
+            "No projects in the config ([[project]] in projects.toml).".dark_gray(),
+        )],
         (Some(Node::Repo(pi, ri)), Some(c)) => {
             let r = &c.projects[pi].repos[ri];
             let mut lines: Vec<Line> = r.error.iter().map(|e| err_line(e)).collect();
@@ -250,6 +260,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
 
     let keys = [
+        ("Tab", "next project"),
         ("h/l", "collapse/expand"),
         ("s", "start"),
         ("x", "stop"),

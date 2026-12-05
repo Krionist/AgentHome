@@ -51,8 +51,8 @@ agenthome edit shop/backend/dev         # editor in the agent's directory
 agenthome --config <projects.toml> ...  # another config
 ```
 
-TUI keys: `j`/`k` or arrows move, `h`/`l` (←/→) collapse/expand, `Enter` on a project
-or repo collapses/expands, on an agent attaches (starting it first if not running), `s` start, `x` stop (y/n), `n` new instance of the selected agent, `r` restart
+TUI keys: `j`/`k` or arrows move, `Tab`/`Shift+Tab` switch project tab, `h`/`l` (←/→) collapse/expand, `Enter` on a
+repo collapses/expands, on an agent attaches (starting it first if not running), `s` start, `x` stop (y/n), `n` new instance of the selected agent, `r` restart
 (re-reading the config), `e` editor, `a` new agent for the repo, `d` delete agent (y/n), `E` edit agents.toml, `R` reload config, `q` quit.
 Agents keep running on quit; the TUI finds them again when restarted.
 
@@ -78,7 +78,7 @@ Attaching:
 
 An agent can have several instances running (`n` in the TUI, or `agenthome spawn`). Instances
 share the same role/MCP/skill setup and run in their own tmux session (`…-dev~2`) with their own
-status file; they appear under the agent in the tree, and you can attach to, stop or
+status file; they appear under the agent in the project tab, and you can attach to, stop or
 restart them the same way. The config does not change; instances are read from the running tmux sessions.
 
 ## Status indicators

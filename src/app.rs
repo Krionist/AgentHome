@@ -13,7 +13,6 @@ const REFRESH: Duration = Duration::from_secs(2);
 /// A visible row of the tree (indexes into the config).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Node {
-    Project(usize),
     Repo(usize, usize),
     Agent(usize, usize, usize),
     /// An additional (2nd, 3rd, …) running instance of the agent.
@@ -42,6 +41,8 @@ pub struct App {
     pub config_path: PathBuf,
     pub config: Option<Config>,
     pub load_error: Option<String>,
+    /// Index of the selected project tab.
+    pub tab: usize,
     pub selected: usize,
     pub running: HashSet<String>,
     pub message: Option<(String, bool)>, // (text, is_error)
@@ -51,7 +52,7 @@ pub struct App {
     pub creating: Option<Create>,
     /// Id of the agent to delete, awaiting confirmation.
     pub confirm_delete: Option<String>,
-    /// Collapsed projects (name) and repos (`project/repo`).
+    /// Collapsed repos (`project/repo`).
     pub collapsed: HashSet<String>,
     pub quit: bool,
     /// Set when a tmux session must be entered (outside tmux the main loop handles it).
@@ -67,6 +68,7 @@ impl App {
             config_path,
             config: None,
             load_error: None,
+            tab: 0,
             selected: 0,
             running: HashSet::new(),
             message: None,
@@ -84,28 +86,26 @@ impl App {
         app
     }
 
-    /// Visible rows of the tree (without children of collapsed branches).
+    /// Visible rows of the selected project's tree (without children of collapsed repos).
     pub fn rows(&self) -> Vec<Node> {
         let mut v = Vec::new();
         let Some(c) = &self.config else { return v };
-        for (pi, p) in c.projects.iter().enumerate() {
-            v.push(Node::Project(pi));
-            if self.collapsed.contains(&p.name) {
+        let pi = self.tab;
+        let Some(p) = c.projects.get(pi) else {
+            return v;
+        };
+        for (ri, r) in p.repos.iter().enumerate() {
+            v.push(Node::Repo(pi, ri));
+            if self.collapsed.contains(&r.id) {
                 continue;
             }
-            for (ri, r) in p.repos.iter().enumerate() {
-                v.push(Node::Repo(pi, ri));
-                if self.collapsed.contains(&r.id) {
-                    continue;
-                }
-                for (ai, a) in r.agents.iter().enumerate() {
-                    v.push(Node::Agent(pi, ri, ai));
-                    v.extend(
-                        launch::extra_instances(c, a, &self.running)
-                            .into_iter()
-                            .map(|n| Node::Instance(pi, ri, ai, n)),
-                    );
-                }
+            for (ai, a) in r.agents.iter().enumerate() {
+                v.push(Node::Agent(pi, ri, ai));
+                v.extend(
+                    launch::extra_instances(c, a, &self.running)
+                        .into_iter()
+                        .map(|n| Node::Instance(pi, ri, ai, n)),
+                );
             }
         }
         v
@@ -125,11 +125,10 @@ impl App {
         }
     }
 
-    /// The collapse key (for a project/repo row).
+    /// The collapse key (for a repo row).
     fn group_key(&self, n: Node) -> Option<String> {
         let c = self.config.as_ref()?;
         match n {
-            Node::Project(pi) => Some(c.projects[pi].name.clone()),
             Node::Repo(pi, ri) => Some(c.projects[pi].repos[ri].id.clone()),
             Node::Agent(..) | Node::Instance(..) => None,
         }
@@ -196,6 +195,8 @@ impl App {
                 self.load_error = Some(format!("{e:#}"));
             }
         }
+        let np = self.config.as_ref().map_or(0, |c| c.projects.len());
+        self.tab = self.tab.min(np.saturating_sub(1));
         self.selected = self.selected.min(self.rows().len().saturating_sub(1));
     }
 
@@ -387,6 +388,18 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up if n > 0 => {
                 self.selected = (self.selected + n - 1) % n;
                 self.follow();
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                let np = self.config.as_ref().map_or(0, |c| c.projects.len());
+                if np > 0 {
+                    self.tab = if k.code == KeyCode::Tab {
+                        (self.tab + 1) % np
+                    } else {
+                        (self.tab + np - 1) % np
+                    };
+                    self.selected = 0;
+                    self.follow();
+                }
             }
             KeyCode::Char('l') | KeyCode::Right => {
                 if let Some(k) = node.and_then(|n| self.group_key(n)) {
