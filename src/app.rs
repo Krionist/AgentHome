@@ -361,6 +361,22 @@ impl App {
             })
     }
 
+    /// ` ⏱ 1h20m`: the active time of the group's non-archived tasks (empty when 0).
+    pub fn day_group_badge(&self, pi: usize, g: DayGroup) -> String {
+        let Some(p) = self.project_name(pi) else {
+            return String::new();
+        };
+        let now = tasks::now();
+        let secs = self
+            .day_groups(&p)
+            .iter()
+            .filter(|(k, _)| *k == g)
+            .flat_map(|(_, m)| m.iter().filter(|t| !t.archived))
+            .map(|t| tasks::time_totals(&self.tasks, t.id, now).active)
+            .sum();
+        tasks::clock_badge(secs)
+    }
+
     fn set_day_collapsed(&mut self, project: &str, g: DayGroup, collapse: bool) {
         let key = day_key(project, g);
         if collapse {
@@ -1092,7 +1108,7 @@ impl App {
             a.prompt = Some(text);
             launch::start(cfg, &a, 1)?;
         }
-        self.change_tasks(|t| tasks::assign(t, task, agent, !running))?;
+        self.change_tasks(|t| tasks::assign(t, task, agent, !running, tasks::now()))?;
         self.refresh();
         Ok(match (state, wake) {
             (None, _) => format!("Task #{task} assigned to {agent} and started"),
@@ -1123,7 +1139,7 @@ impl App {
         )?;
         self.reload();
         let started = self.with_instance(&id, launch::start);
-        self.change_tasks(|t| tasks::assign(t, a.task, &id, true))?;
+        self.change_tasks(|t| tasks::assign(t, a.task, &id, true, tasks::now()))?;
         self.refresh();
         Ok(match started {
             Ok(_) => (
@@ -1391,7 +1407,7 @@ impl App {
                     }
                 }
                 Some(Node::Task(pi, id)) => {
-                    match self.change_tasks(|t| tasks::toggle_done(t, id)) {
+                    match self.change_tasks(|t| tasks::toggle_done(t, id, tasks::now())) {
                         Ok(()) => self.follow_task(pi, id),
                         Err(e) => self.message = Some((format!("{e:#}"), true)),
                     }
@@ -1797,8 +1813,8 @@ mod task_tests {
         let solo = tasks::add(&mut t, "shop", "Solo", "", None).unwrap(); // 3
         let open = tasks::add(&mut t, "shop", "Open", "", None).unwrap(); // 4
         tasks::add(&mut t, "shop", "S2", "", Some(p)).unwrap(); // 5
-        tasks::set_status(&mut t, s, tasks::Status::Done).unwrap();
-        tasks::set_status(&mut t, solo, tasks::Status::Done).unwrap();
+        tasks::set_status(&mut t, s, tasks::Status::Done, 0).unwrap();
+        tasks::set_status(&mut t, solo, tasks::Status::Done, 0).unwrap();
         tasks::save(&app.tasks_path, &t).unwrap();
         app.tasks = t;
         let ids = |a: &App| {
@@ -1990,7 +2006,7 @@ mod task_tests {
         let tom = put(&mut app, "tom", Some(day(2026, 12, 6)), Priority::None); // 5
         let nod = put(&mut app, "nod", None, Priority::None); // 6
         let sub = tasks::add(&mut app.tasks, "shop", "sub", "", Some(high)).unwrap(); // 7
-        tasks::set_status(&mut app.tasks, past, tasks::Status::Done).unwrap();
+        tasks::set_status(&mut app.tasks, past, tasks::Status::Done, 0).unwrap();
         let g = |d| Node::DayGroup(0, d);
         let task = |id| Node::Task(0, id);
         let mut tail = vec![

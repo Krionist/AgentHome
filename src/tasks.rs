@@ -117,6 +117,22 @@ pub struct Task {
     /// Priority (top-level tasks only; a subtask follows its parent).
     #[serde(default, skip_serializing_if = "Priority::is_none")]
     pub priority: Priority,
+    /// When the task was first assigned (unix seconds); a reassignment keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_at: Option<i64>,
+    /// When the task became done (unix seconds); cleared when it is reopened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_at: Option<i64>,
+    /// Seconds the assignee(s) spent `working` on the task (several agents add up).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub active_secs: u64,
+    /// Seconds the assignee(s) spent `blocked` (waiting for the user) on the task.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub waiting_secs: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 fn is_false(b: &bool) -> bool {
@@ -228,6 +244,10 @@ pub fn add_planned(
         } else {
             Priority::None
         },
+        assigned_at: None,
+        done_at: None,
+        active_secs: 0,
+        waiting_secs: 0,
     });
     Ok(id)
 }
@@ -254,12 +274,28 @@ pub fn edit(tasks: &mut [Task], id: u32, title: &str, description: &str) -> Resu
 }
 
 /// Sets a leaf task's status. A parent's status follows its subtasks.
-pub fn set_status(tasks: &mut [Task], id: u32, status: Status) -> Result<()> {
+pub fn set_status(tasks: &mut [Task], id: u32, status: Status, now: i64) -> Result<()> {
     if !children(tasks, id).is_empty() {
         bail!("status follows its subtasks");
     }
-    get_mut(tasks, id)?.status = status;
+    let t = get_mut(tasks, id)?;
+    t.status = status;
+    sync_done_at(t, now);
     Ok(())
+}
+
+/// Current unix time in seconds.
+pub fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// `done_at` follows the status: set when it becomes done (the first time), cleared otherwise.
+fn sync_done_at(t: &mut Task, now: i64) {
+    if t.status == Status::Done {
+        t.done_at.get_or_insert(now);
+    } else {
+        t.done_at = None;
+    }
 }
 
 /// The project's top-level tasks, in id order.
@@ -276,7 +312,7 @@ pub fn children(tasks: &[Task], id: u32) -> Vec<&Task> {
 
 /// Assigns a leaf task to an agent; a todo task becomes doing. `notified`: the agent starts with the
 /// task text as its first prompt; false: it is already running and the hook must deliver the task.
-pub fn assign(tasks: &mut [Task], id: u32, agent: &str, notified: bool) -> Result<()> {
+pub fn assign(tasks: &mut [Task], id: u32, agent: &str, notified: bool, now: i64) -> Result<()> {
     if !children(tasks, id).is_empty() {
         bail!("task #{id} has subtasks: assign a subtask");
     }
@@ -286,6 +322,7 @@ pub fn assign(tasks: &mut [Task], id: u32, agent: &str, notified: bool) -> Resul
     }
     t.assignee = Some(agent.into());
     t.notified = notified;
+    t.assigned_at.get_or_insert(now);
     if t.status == Status::Todo {
         t.status = Status::Doing;
     }
@@ -379,7 +416,7 @@ pub fn archived_count(tasks: &[Task], project: &str) -> usize {
 
 /// Leaf: done <-> todo. A parent's status follows its subtasks.
 /// Reopening a task of an archived group unarchives the whole group (parent and all subtasks).
-pub fn toggle_done(tasks: &mut [Task], id: u32) -> Result<()> {
+pub fn toggle_done(tasks: &mut [Task], id: u32, now: i64) -> Result<()> {
     if !children(tasks, id).is_empty() {
         if get(tasks, id).is_some_and(|t| t.archived) {
             bail!("archived: reopen one of its subtasks, or press A to unarchive");
@@ -392,6 +429,7 @@ pub fn toggle_done(tasks: &mut [Task], id: u32) -> Result<()> {
     } else {
         Status::Done
     };
+    sync_done_at(t, now);
     if t.archived && t.status != Status::Done {
         let root = t.parent.unwrap_or(t.id);
         set_archived(tasks, root, false);
@@ -581,6 +619,116 @@ pub fn default_collapsed(
             .all(|t| effective_status(tasks, t) == Status::Done)
 }
 
+/// Longest stretch between two hook events that still counts as work.
+// ponytail: a crashed/closed agent leaves its last state behind; without a cap the next event would
+// credit all the time in between.
+pub const MAX_GAP_SECS: i64 = 1800;
+
+/// Credits the time since the agent's previous hook event (`prev_state` at `prev_ts`) to its open
+/// tasks: `working` -> `active_secs`, `blocked` -> `waiting_secs`. Other previous states and the
+/// `~N` instances add nothing. The time before a task's assignment is not counted. Returns whether
+/// anything changed.
+// ponytail: the TUI/CLI and the hook may write tasks.json at the same time and lose one update
+// (one user); add locking if that ever bites.
+pub fn accrue(
+    tasks: &mut [Task],
+    agent_id: &str,
+    prev_state: &str,
+    prev_ts: i64,
+    now: i64,
+) -> bool {
+    if agent_id.contains('~') || !matches!(prev_state, "working" | "blocked") {
+        return false;
+    }
+    let mut changed = false;
+    for t in tasks.iter_mut().filter(|t| {
+        t.assignee.as_deref() == Some(agent_id) && t.status != Status::Done && !t.archived
+    }) {
+        let from = prev_ts.max(t.assigned_at.unwrap_or(i64::MIN));
+        let delta = (now - from).clamp(0, MAX_GAP_SECS) as u64;
+        if delta == 0 {
+            continue;
+        }
+        if prev_state == "working" {
+            t.active_secs += delta;
+        } else {
+            t.waiting_secs += delta;
+        }
+        changed = true;
+    }
+    changed
+}
+
+/// Hook side: `accrue` on the tasks.json at `path`; saved only when something changed. Errors are ignored.
+pub fn accrue_file(path: &Path, agent_id: &str, prev_state: &str, prev_ts: i64, now: i64) -> bool {
+    let Ok(mut all) = load(path) else {
+        return false;
+    };
+    accrue(&mut all, agent_id, prev_state, prev_ts, now) && save(path, &all).is_ok()
+}
+
+/// Time numbers of a task (a top-level task: with its subtasks).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Totals {
+    pub active: u64,
+    pub waiting: u64,
+    /// Seconds from the first assignment to done (or to now); `None`: never assigned.
+    pub elapsed: Option<i64>,
+}
+
+pub fn time_totals(tasks: &[Task], id: u32, now: i64) -> Totals {
+    let Some(t) = get(tasks, id) else {
+        return Totals::default();
+    };
+    let mut members = children(tasks, id);
+    members.push(t);
+    let start = members.iter().filter_map(|m| m.assigned_at).min();
+    let end = if effective_status(tasks, t) == Status::Done {
+        members.iter().filter_map(|m| m.done_at).max()
+    } else {
+        Some(now)
+    };
+    Totals {
+        active: members.iter().map(|m| m.active_secs).sum(),
+        waiting: members.iter().map(|m| m.waiting_secs).sum(),
+        elapsed: start.zip(end).map(|(s, e)| (e - s).max(0)),
+    }
+}
+
+/// `45s`, `12m`, `1h05m`, `2d3h`.
+pub fn fmt_dur(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86400 => format!("{}h{:02}m", secs / 3600, secs % 3600 / 60),
+        _ => format!("{}d{}h", secs / 86400, secs % 86400 / 3600),
+    }
+}
+
+/// ` ⏱ 12m`, or nothing for 0.
+pub fn clock_badge(active: u64) -> String {
+    if active == 0 {
+        String::new()
+    } else {
+        format!(" ⏱ {}", fmt_dur(active))
+    }
+}
+
+/// `Time: active 12m · waiting 3m · elapsed 1h20m` (zero/missing parts left out; `None` if empty).
+pub fn time_line(t: &Totals) -> Option<String> {
+    let mut parts = Vec::new();
+    if t.active > 0 {
+        parts.push(format!("active {}", fmt_dur(t.active)));
+    }
+    if t.waiting > 0 {
+        parts.push(format!("waiting {}", fmt_dur(t.waiting)));
+    }
+    if let Some(e) = t.elapsed {
+        parts.push(format!("elapsed {}", fmt_dur(e.max(0) as u64)));
+    }
+    (!parts.is_empty()).then(|| format!("Time: {}", parts.join(" · ")))
+}
+
 /// The first prompt an agent gets for the task.
 pub fn prompt_for(tasks: &[Task], t: &Task) -> String {
     let mut s = format!("Task #{}: {}\n", t.id, t.title);
@@ -643,16 +791,20 @@ pub fn deliver(path: &Path, agent_id: &str, event: &str) -> Option<String> {
 }
 
 /// `agenthome task show <id>`: the task text an agent gets.
-pub fn cli_show(path: &Path, id: u32) -> Result<String> {
+pub fn cli_show(path: &Path, id: u32, now: i64) -> Result<String> {
     let v = load(path)?;
     let t = get(&v, id).with_context(|| format!("no such task: #{id}"))?;
-    Ok(prompt_for(&v, t))
+    let mut s = prompt_for(&v, t);
+    if let Some(line) = time_line(&time_totals(&v, id, now)) {
+        s.push_str(&format!("\n\n{line}"));
+    }
+    Ok(s)
 }
 
 /// `agenthome task done|doing|todo <id>`: updates the store at `path`, returns the confirmation.
-pub fn cli_set(path: &Path, id: u32, status: Status) -> Result<String> {
+pub fn cli_set(path: &Path, id: u32, status: Status, now: i64) -> Result<String> {
     let mut v = load(path)?;
-    set_status(&mut v, id, status)?;
+    set_status(&mut v, id, status, now)?;
     save(path, &v)?;
     Ok(format!("task #{id} marked {}", status.label()))
 }
@@ -734,6 +886,7 @@ pub fn cli_list(
     project: Option<&str>,
     all: bool,
     today: NaiveDate,
+    now: i64,
 ) -> Result<Vec<String>> {
     let v = load(path)?;
     let line = |t: &Task, indent: &str| {
@@ -752,11 +905,12 @@ pub fn cli_list(
             _ => String::new(),
         };
         format!(
-            "{indent}#{} [{mark}] {:<5}  {}  {prio}{}{who}",
+            "{indent}#{} [{mark}] {:<5}  {}  {prio}{}{who}{}",
             t.id,
             if t.archived { "archived" } else { st.label() },
             t.project,
-            t.title
+            t.title,
+            clock_badge(time_totals(&v, t.id, now).active)
         )
     };
     let tops = v
@@ -822,13 +976,13 @@ mod tests {
     #[test]
     fn assign_rules() {
         let mut v = sample();
-        assert!(assign(&mut v, 1, "shop/dev", true).is_err());
-        assign(&mut v, 2, "shop/dev", true).unwrap();
+        assert!(assign(&mut v, 1, "shop/dev", true, 1000).is_err());
+        assign(&mut v, 2, "shop/dev", true, 1000).unwrap();
         let t = get(&v, 2).unwrap();
         assert_eq!(t.status, Status::Doing);
         assert_eq!(t.assignee.as_deref(), Some("shop/dev"));
-        set_status(&mut v, 4, Status::Done).unwrap();
-        assign(&mut v, 4, "shop/dev", true).unwrap();
+        set_status(&mut v, 4, Status::Done, 1000).unwrap();
+        assign(&mut v, 4, "shop/dev", true, 1000).unwrap();
         assert_eq!(get(&v, 4).unwrap().status, Status::Done, "done stays done");
     }
 
@@ -839,15 +993,15 @@ mod tests {
         assert_eq!(eff(&v, 1), Status::Todo);
         assert_eq!(progress(&v, 1), Some((0, 2)));
         assert_eq!(progress(&v, 4), None);
-        set_status(&mut v, 2, Status::Doing).unwrap();
+        set_status(&mut v, 2, Status::Doing, 1000).unwrap();
         assert_eq!(eff(&v, 1), Status::Doing);
-        set_status(&mut v, 2, Status::Done).unwrap();
+        set_status(&mut v, 2, Status::Done, 1000).unwrap();
         assert_eq!(eff(&v, 1), Status::Doing);
         assert_eq!(progress(&v, 1), Some((1, 2)));
-        set_status(&mut v, 3, Status::Done).unwrap();
+        set_status(&mut v, 3, Status::Done, 1000).unwrap();
         assert_eq!(eff(&v, 1), Status::Done);
         // The parent's own status cannot be set while it has subtasks.
-        assert!(set_status(&mut v, 1, Status::Todo).is_err());
+        assert!(set_status(&mut v, 1, Status::Todo, 1000).is_err());
         assert_eq!(eff(&v, 1), Status::Done);
         assert_eq!(eff(&v, 4), Status::Todo);
     }
@@ -857,18 +1011,18 @@ mod tests {
         let mut v = sample();
         let eff = |v: &Vec<Task>, id| effective_status(v, get(v, id).unwrap());
         // Archived leaf: Space reopens and unarchives it.
-        set_status(&mut v, 4, Status::Done).unwrap();
+        set_status(&mut v, 4, Status::Done, 1000).unwrap();
         archive(&mut v, 4).unwrap();
-        toggle_done(&mut v, 4).unwrap();
+        toggle_done(&mut v, 4, 1000).unwrap();
         assert_eq!(get(&v, 4).unwrap().status, Status::Todo);
         assert!(!get(&v, 4).unwrap().archived);
         // Archived parent: reopening one subtask unarchives the whole group, the others stay done.
-        set_status(&mut v, 2, Status::Done).unwrap();
-        set_status(&mut v, 3, Status::Done).unwrap();
+        set_status(&mut v, 2, Status::Done, 1000).unwrap();
+        set_status(&mut v, 3, Status::Done, 1000).unwrap();
         archive(&mut v, 1).unwrap();
-        let e = toggle_done(&mut v, 1).unwrap_err().to_string();
+        let e = toggle_done(&mut v, 1, 1000).unwrap_err().to_string();
         assert!(e.contains("unarchive"), "{e}");
-        toggle_done(&mut v, 2).unwrap();
+        toggle_done(&mut v, 2, 1000).unwrap();
         assert!([1, 2, 3].iter().all(|&i| !get(&v, i).unwrap().archived));
         assert_eq!(get(&v, 2).unwrap().status, Status::Todo);
         assert_eq!(get(&v, 3).unwrap().status, Status::Done);
@@ -878,11 +1032,11 @@ mod tests {
     #[test]
     fn toggle() {
         let mut v = sample();
-        toggle_done(&mut v, 4).unwrap();
+        toggle_done(&mut v, 4, 1000).unwrap();
         assert_eq!(get(&v, 4).unwrap().status, Status::Done);
-        toggle_done(&mut v, 4).unwrap();
+        toggle_done(&mut v, 4, 1000).unwrap();
         assert_eq!(get(&v, 4).unwrap().status, Status::Todo);
-        let e = toggle_done(&mut v, 1).unwrap_err().to_string();
+        let e = toggle_done(&mut v, 1, 1000).unwrap_err().to_string();
         assert!(e.contains("follows its subtasks"));
     }
 
@@ -925,18 +1079,18 @@ mod tests {
                 .contains("\"notified\":true")
         );
         let mut v = sample();
-        assign(&mut v, 2, "shop/dev", false).unwrap();
+        assign(&mut v, 2, "shop/dev", false, 1000).unwrap();
         assert!(!get(&v, 2).unwrap().notified);
-        assign(&mut v, 2, "shop/dev", true).unwrap();
+        assign(&mut v, 2, "shop/dev", true, 1000).unwrap();
         assert!(get(&v, 2).unwrap().notified);
     }
 
     #[test]
     fn pending_and_hook_output() {
         let mut v = sample();
-        assign(&mut v, 2, "shop/dev", false).unwrap();
-        assign(&mut v, 3, "shop/other", false).unwrap();
-        assign(&mut v, 4, "shop/dev", true).unwrap();
+        assign(&mut v, 2, "shop/dev", false, 1000).unwrap();
+        assign(&mut v, 3, "shop/other", false, 1000).unwrap();
+        assign(&mut v, 4, "shop/dev", true, 1000).unwrap();
         let ids = |v: &[Task], a| pending_for(v, a).iter().map(|t| t.id).collect::<Vec<_>>();
         assert_eq!(ids(&v, "shop/dev"), [2]);
         assert!(ids(&v, "shop/dev~2").is_empty());
@@ -952,7 +1106,7 @@ mod tests {
         assert!(ctx.contains(&prompt_for(&v, get(&v, 2).unwrap())));
         assert!(!ctx.contains("Task #4"));
         assert!(hook_output(&v, "nobody", "PostToolUse").is_none());
-        set_status(&mut v, 2, Status::Done).unwrap();
+        set_status(&mut v, 2, Status::Done, 1000).unwrap();
         assert!(
             pending_for(&v, "shop/dev").is_empty(),
             "done tasks are skipped"
@@ -963,15 +1117,15 @@ mod tests {
     fn deliver_marks_notified_and_show() {
         let f = temp_store("deliver");
         let mut v = sample();
-        assign(&mut v, 2, "shop/dev", false).unwrap();
+        assign(&mut v, 2, "shop/dev", false, 1000).unwrap();
         save(&f, &v).unwrap();
         assert!(!get(&load(&f).unwrap(), 2).unwrap().notified);
         assert!(deliver(&f, "shop/dev", "UserPromptSubmit").is_some());
         assert!(deliver(&f, "shop/dev", "UserPromptSubmit").is_none());
         assert!(get(&load(&f).unwrap(), 2).unwrap().notified);
-        let s = cli_show(&f, 2).unwrap();
+        let s = cli_show(&f, 2, 1000).unwrap();
         assert!(s.starts_with("Task #2: Sub A") && s.contains("`agenthome task done 2`"));
-        assert!(cli_show(&f, 99).is_err());
+        assert!(cli_show(&f, 99, 1000).is_err());
         std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
     }
 
@@ -985,17 +1139,20 @@ mod tests {
     fn cli_status_commands() {
         let f = temp_store("status");
         save(&f, &sample()).unwrap();
-        assert_eq!(cli_set(&f, 4, Status::Done).unwrap(), "task #4 marked done");
+        assert_eq!(
+            cli_set(&f, 4, Status::Done, 1000).unwrap(),
+            "task #4 marked done"
+        );
         assert_eq!(get(&load(&f).unwrap(), 4).unwrap().status, Status::Done);
         assert_eq!(
-            cli_set(&f, 4, Status::Doing).unwrap(),
+            cli_set(&f, 4, Status::Doing, 1000).unwrap(),
             "task #4 marked doing"
         );
-        cli_set(&f, 4, Status::Todo).unwrap();
+        cli_set(&f, 4, Status::Todo, 1000).unwrap();
         assert_eq!(get(&load(&f).unwrap(), 4).unwrap().status, Status::Todo);
-        let e = cli_set(&f, 1, Status::Done).unwrap_err().to_string();
+        let e = cli_set(&f, 1, Status::Done, 1000).unwrap_err().to_string();
         assert!(e.contains("status follows its subtasks"));
-        let e = cli_set(&f, 99, Status::Done).unwrap_err().to_string();
+        let e = cli_set(&f, 99, Status::Done, 1000).unwrap_err().to_string();
         assert!(e.contains("no such task: #99"));
         std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
     }
@@ -1005,7 +1162,7 @@ mod tests {
         let f = temp_store("list");
         let (t0, t1) = (d(2026, 12, 5), d(2026, 12, 6));
         let n = Priority::None;
-        assert!(cli_list(&f, None, false, t0).unwrap().is_empty());
+        assert!(cli_list(&f, None, false, t0, 1000).unwrap().is_empty());
         assert_eq!(
             cli_add(&f, "p", "Top", "", None, Some(t0), n).unwrap(),
             "task #1 added"
@@ -1014,13 +1171,13 @@ mod tests {
         cli_add(&f, "q", "Other", "", None, Some(t0), Priority::High).unwrap();
         cli_add(&f, "p", "Late", "", None, Some(t1), n).unwrap();
         assert!(cli_add(&f, "p", "x", "", Some(9), None, n).is_err());
-        cli_set(&f, 2, Status::Done).unwrap();
+        cli_set(&f, 2, Status::Done, 1000).unwrap();
         let mut v = load(&f).unwrap();
         assert_eq!((v[1].day, v[1].priority), (None, Priority::None));
-        assign(&mut v, 4, "p/dev", true).unwrap();
+        assign(&mut v, 4, "p/dev", true, 1000).unwrap();
         save(&f, &v).unwrap();
         assert_eq!(
-            cli_list(&f, None, false, t0).unwrap(),
+            cli_list(&f, None, false, t0, 1000).unwrap(),
             [
                 "Today · Sat Dec 5",
                 "  #3 [ ] todo   q  !!! Other",
@@ -1030,8 +1187,12 @@ mod tests {
                 "  #4 [~] doing  p  Late  (p/dev)",
             ]
         );
-        assert_eq!(cli_list(&f, Some("q"), false, t0).unwrap().len(), 2);
-        assert!(cli_list(&f, Some("none"), false, t0).unwrap().is_empty());
+        assert_eq!(cli_list(&f, Some("q"), false, t0, 1000).unwrap().len(), 2);
+        assert!(
+            cli_list(&f, Some("none"), false, t0, 1000)
+                .unwrap()
+                .is_empty()
+        );
         std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
     }
 
@@ -1066,7 +1227,7 @@ mod tests {
         let v = load(&f).unwrap();
         assert_eq!((v[0].day, v[0].priority), (Some(t0), Priority::Med));
         assert_eq!(
-            cli_list(&f, None, false, t0).unwrap()[..2],
+            cli_list(&f, None, false, t0, 1000).unwrap()[..2],
             ["Today · Sat Dec 5", "  #1 [ ] todo   p  !! A"]
         );
         std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
@@ -1079,13 +1240,13 @@ mod tests {
         assert_eq!(e(archive(&mut v, 4)), "only done tasks can be archived");
         assert_eq!(e(archive(&mut v, 1)), "only done tasks can be archived");
         assert!(e(archive(&mut v, 99)).contains("no such task"));
-        set_status(&mut v, 2, Status::Done).unwrap();
+        set_status(&mut v, 2, Status::Done, 1000).unwrap();
         assert!(e(archive(&mut v, 2)).contains("archive the parent task"));
         assert!(
             e(archive(&mut v, 1)).contains("only done"),
             "one subtask open"
         );
-        set_status(&mut v, 3, Status::Done).unwrap();
+        set_status(&mut v, 3, Status::Done, 1000).unwrap();
         archive(&mut v, 1).unwrap();
         assert!(v.iter().filter(|t| t.id <= 3).all(|t| t.archived));
         assert!(!get(&v, 4).unwrap().archived);
@@ -1102,14 +1263,14 @@ mod tests {
     fn archive_done_counts_and_filters_by_project() {
         let mut v = sample();
         add(&mut v, "other", "O", "", None).unwrap(); // 5
-        set_status(&mut v, 4, Status::Done).unwrap();
-        set_status(&mut v, 5, Status::Done).unwrap();
-        set_status(&mut v, 2, Status::Done).unwrap(); // parent 1 still open
+        set_status(&mut v, 4, Status::Done, 1000).unwrap();
+        set_status(&mut v, 5, Status::Done, 1000).unwrap();
+        set_status(&mut v, 2, Status::Done, 1000).unwrap(); // parent 1 still open
         assert_eq!(archive_done(&mut v, "shop"), 1);
         assert!(get(&v, 4).unwrap().archived && !get(&v, 5).unwrap().archived);
         assert!(!get(&v, 1).unwrap().archived);
         assert_eq!(archive_done(&mut v, "shop"), 0, "already archived");
-        set_status(&mut v, 3, Status::Done).unwrap();
+        set_status(&mut v, 3, Status::Done, 1000).unwrap();
         assert_eq!(archive_done(&mut v, "shop"), 1);
         assert_eq!(archived_count(&v, "shop"), 2);
         assert_eq!(archived_count(&v, "other"), 0);
@@ -1118,11 +1279,11 @@ mod tests {
     #[test]
     fn archived_tasks_are_not_assigned_or_delivered() {
         let mut v = sample();
-        assign(&mut v, 4, "shop/dev", false).unwrap();
-        set_status(&mut v, 4, Status::Done).unwrap();
+        assign(&mut v, 4, "shop/dev", false, 1000).unwrap();
+        set_status(&mut v, 4, Status::Done, 1000).unwrap();
         archive(&mut v, 4).unwrap();
         assert_eq!(
-            assign(&mut v, 4, "shop/dev", false)
+            assign(&mut v, 4, "shop/dev", false, 1000)
                 .unwrap_err()
                 .to_string(),
             "task is archived"
@@ -1153,7 +1314,7 @@ mod tests {
         cli_add(&f, "p", "B", "", None, None, n).unwrap();
         cli_add(&f, "q", "C", "", None, None, n).unwrap();
         for id in [1, 3] {
-            cli_set(&f, id, Status::Done).unwrap();
+            cli_set(&f, id, Status::Done, 1000).unwrap();
         }
         assert!(
             cli_archive(&f, 2, false)
@@ -1163,9 +1324,9 @@ mod tests {
         );
         assert_eq!(cli_archive(&f, 1, false).unwrap(), "task #1 archived");
         let t0 = d(2026, 12, 5);
-        assert_eq!(cli_list(&f, None, false, t0).unwrap().len(), 3);
+        assert_eq!(cli_list(&f, None, false, t0, 1000).unwrap().len(), 3);
         assert_eq!(
-            cli_list(&f, None, true, t0).unwrap(),
+            cli_list(&f, None, true, t0, 1000).unwrap(),
             [
                 "No date",
                 "  #1 [x] archived  p  A",
@@ -1180,7 +1341,7 @@ mod tests {
         );
         assert_eq!(cli_archive_done(&f, None).unwrap(), "1 task(s) archived");
         assert_eq!(cli_archive_done(&f, None).unwrap(), "0 task(s) archived");
-        assert_eq!(cli_list(&f, None, false, t0).unwrap().len(), 2);
+        assert_eq!(cli_list(&f, None, false, t0, 1000).unwrap().len(), 2);
         std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
     }
 
@@ -1190,7 +1351,7 @@ mod tests {
         let f = dir.join("sub/tasks.json");
         assert!(load(&f).unwrap().is_empty(), "missing file = empty");
         let mut v = sample();
-        assign(&mut v, 2, "shop/dev", true).unwrap();
+        assign(&mut v, 2, "shop/dev", true, 1000).unwrap();
         save(&f, &v).unwrap();
         assert_eq!(load(&f).unwrap(), v);
         let s = std::fs::read_to_string(&f).unwrap();
@@ -1319,8 +1480,8 @@ mod tests {
         let nodate = mk("nodate", None, Priority::High); // 7
         let nodate_done = mk("nodate done", None, Priority::None); // 8
         let sub = add(&mut v, "s", "sub", "", Some(late_open)).unwrap();
-        set_status(&mut v, late_done, Status::Done).unwrap();
-        set_status(&mut v, nodate_done, Status::Done).unwrap();
+        set_status(&mut v, late_done, Status::Done, 1000).unwrap();
+        set_status(&mut v, nodate_done, Status::Done, 1000).unwrap();
         let g = |id| group_key(&v, get(&v, id).unwrap(), t);
         assert_eq!(g(late_open), DayGroup::Overdue);
         assert_eq!(
@@ -1330,12 +1491,12 @@ mod tests {
         );
         assert_eq!(g(nodate_done), DayGroup::NoDate);
         // A parent with all subtasks done is done, so not overdue.
-        set_status(&mut v, sub, Status::Done).unwrap();
+        set_status(&mut v, sub, Status::Done, 1000).unwrap();
         assert_eq!(
             group_key(&v, get(&v, late_open).unwrap(), t),
             DayGroup::Day(d(2026, 12, 1))
         );
-        set_status(&mut v, sub, Status::Todo).unwrap();
+        set_status(&mut v, sub, Status::Todo, 1000).unwrap();
 
         let tops = top_level(&v, "s");
         let groups = group_tasks(&v, tops, t);
@@ -1397,5 +1558,196 @@ mod tests {
             "{s}"
         );
         assert_eq!(serde_json::from_str::<Vec<Task>>(&s).unwrap(), v);
+    }
+
+    /// A task assigned to `agent` at `at`.
+    fn assigned(v: &mut [Task], id: u32, agent: &str, at: i64) {
+        assign(v, id, agent, true, at).unwrap();
+    }
+
+    #[test]
+    fn accrue_working_and_blocked() {
+        let mut v = sample();
+        assigned(&mut v, 2, "shop/dev", 0);
+        assigned(&mut v, 4, "shop/dev", 0);
+        assert!(accrue(&mut v, "shop/dev", "working", 100, 160));
+        assert_eq!(
+            (
+                get(&v, 2).unwrap().active_secs,
+                get(&v, 4).unwrap().active_secs
+            ),
+            (60, 60)
+        );
+        assert!(accrue(&mut v, "shop/dev", "blocked", 160, 200));
+        assert_eq!(get(&v, 2).unwrap().waiting_secs, 40);
+        assert_eq!(get(&v, 2).unwrap().active_secs, 60);
+        // no change: returns false
+        for st in ["idle", "done", "stopped", "bogus"] {
+            assert!(!accrue(&mut v, "shop/dev", st, 0, 100));
+        }
+        assert!(!accrue(&mut v, "shop/dev", "working", 100, 100));
+        assert_eq!(get(&v, 2).unwrap().active_secs, 60);
+    }
+
+    #[test]
+    fn accrue_clips_and_skips() {
+        let mut v = sample();
+        add(&mut v, "shop", "Other", "", None).unwrap(); // 5
+        add(&mut v, "shop", "Gone", "", None).unwrap(); // 6
+        assigned(&mut v, 2, "shop/dev", 150); // assigned mid-interval
+        assigned(&mut v, 3, "shop/dev", 0);
+        assigned(&mut v, 4, "shop/dev~2", 0);
+        assigned(&mut v, 5, "shop/other", 0);
+        assigned(&mut v, 6, "shop/dev", 0);
+        set_status(&mut v, 3, Status::Done, 10).unwrap();
+        v[5].archived = true;
+        assert!(accrue(&mut v, "shop/dev", "working", 100, 200));
+        assert_eq!(
+            get(&v, 2).unwrap().active_secs,
+            50,
+            "clipped at assigned_at"
+        );
+        for id in [3, 4, 5, 6] {
+            assert_eq!(get(&v, id).unwrap().active_secs, 0, "task {id}");
+        }
+        // the ~N instance accrues nothing at all
+        assert!(!accrue(&mut v, "shop/dev~2", "working", 0, 100));
+        // a long gap is capped
+        assert!(accrue(&mut v, "shop/dev", "working", 0, 100_000));
+        assert_eq!(get(&v, 2).unwrap().active_secs, 50 + MAX_GAP_SECS as u64);
+    }
+
+    #[test]
+    fn accrue_file_saves_only_on_change() {
+        let f = temp_store("accrue");
+        let mut v = sample();
+        assigned(&mut v, 4, "shop/dev", 0);
+        save(&f, &v).unwrap();
+        assert!(!accrue_file(&f, "shop/dev", "idle", 0, 50));
+        assert!(!accrue_file(&f, "shop/none", "working", 0, 50));
+        assert!(accrue_file(&f, "shop/dev", "working", 10, 50));
+        assert_eq!(get(&load(&f).unwrap(), 4).unwrap().active_secs, 40);
+        assert!(!accrue_file(
+            Path::new("/nonexistent/x.json"),
+            "a",
+            "working",
+            0,
+            50
+        ));
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(fmt_dur(0), "0s");
+        assert_eq!(fmt_dur(45), "45s");
+        assert_eq!(fmt_dur(60), "1m");
+        assert_eq!(fmt_dur(12 * 60 + 59), "12m");
+        assert_eq!(fmt_dur(3600), "1h00m");
+        assert_eq!(fmt_dur(3600 + 5 * 60), "1h05m");
+        assert_eq!(fmt_dur(86400 + 3 * 3600 + 59), "1d3h");
+        assert_eq!(fmt_dur(2 * 86400 + 3 * 3600), "2d3h");
+        assert_eq!(clock_badge(0), "");
+        assert_eq!(clock_badge(720), " ⏱ 12m");
+        let t = Totals {
+            active: 720,
+            waiting: 0,
+            elapsed: Some(4800),
+        };
+        assert_eq!(time_line(&t).unwrap(), "Time: active 12m · elapsed 1h20m");
+        let t = Totals {
+            active: 720,
+            waiting: 180,
+            elapsed: Some(4800),
+        };
+        assert_eq!(
+            time_line(&t).unwrap(),
+            "Time: active 12m · waiting 3m · elapsed 1h20m"
+        );
+        assert_eq!(time_line(&Totals::default()), None);
+    }
+
+    #[test]
+    fn totals_of_parent_and_leaf() {
+        let mut v = sample();
+        assert_eq!(time_totals(&v, 1, 5000), Totals::default());
+        assigned(&mut v, 2, "a/x", 1000);
+        assigned(&mut v, 3, "a/y", 1500);
+        v[1].active_secs = 100;
+        v[1].waiting_secs = 10;
+        v[2].active_secs = 50;
+        let t = time_totals(&v, 1, 5000);
+        assert_eq!((t.active, t.waiting, t.elapsed), (150, 10, Some(4000)));
+        // own numbers of a subtask
+        assert_eq!(time_totals(&v, 2, 5000).active, 100);
+        // all done: first assignment -> last done_at, not now
+        set_status(&mut v, 2, Status::Done, 2000).unwrap();
+        set_status(&mut v, 3, Status::Done, 3000).unwrap();
+        assert_eq!(time_totals(&v, 1, 99_999).elapsed, Some(2000));
+        assert_eq!(time_totals(&v, 2, 99_999).elapsed, Some(1000));
+        // never assigned: no elapsed
+        assert_eq!(time_totals(&v, 4, 5000).elapsed, None);
+        assert_eq!(time_totals(&v, 99, 5000), Totals::default());
+    }
+
+    #[test]
+    fn done_at_follows_status() {
+        let mut v = sample();
+        set_status(&mut v, 4, Status::Done, 100).unwrap();
+        assert_eq!(get(&v, 4).unwrap().done_at, Some(100));
+        set_status(&mut v, 4, Status::Done, 200).unwrap();
+        assert_eq!(
+            get(&v, 4).unwrap().done_at,
+            Some(100),
+            "first done time stays"
+        );
+        set_status(&mut v, 4, Status::Doing, 300).unwrap();
+        assert_eq!(get(&v, 4).unwrap().done_at, None);
+        toggle_done(&mut v, 4, 400).unwrap();
+        assert_eq!(get(&v, 4).unwrap().done_at, Some(400));
+        toggle_done(&mut v, 4, 500).unwrap();
+        assert_eq!(get(&v, 4).unwrap().done_at, None);
+    }
+
+    #[test]
+    fn assigned_at_keeps_first() {
+        let mut v = sample();
+        assign(&mut v, 4, "a/x", true, 100).unwrap();
+        assign(&mut v, 4, "a/y", true, 900).unwrap();
+        assert_eq!(get(&v, 4).unwrap().assigned_at, Some(100));
+    }
+
+    #[test]
+    fn time_json_compat() {
+        let old = r#"[{"id":1,"project":"p","title":"t","status":"todo"}]"#;
+        let mut v: Vec<Task> = serde_json::from_str(old).unwrap();
+        let out = serde_json::to_string(&v).unwrap();
+        for k in ["assigned_at", "done_at", "active_secs", "waiting_secs"] {
+            assert!(!out.contains(k), "{k} written");
+        }
+        v[0].assigned_at = Some(5);
+        v[0].active_secs = 7;
+        let out = serde_json::to_string(&v).unwrap();
+        assert!(out.contains("\"assigned_at\":5") && out.contains("\"active_secs\":7"));
+        assert!(!out.contains("waiting_secs"));
+    }
+
+    #[test]
+    fn cli_time_output() {
+        let f = temp_store("time");
+        let t0 = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let mut v = sample();
+        assigned(&mut v, 4, "p/dev", 1000);
+        v[3].active_secs = 720;
+        save(&f, &v).unwrap();
+        let list = cli_list(&f, None, false, t0, 5000).unwrap();
+        assert!(
+            list.iter()
+                .any(|l| l.contains("Solo") && l.ends_with(" ⏱ 12m")),
+            "{list:?}"
+        );
+        assert!(!list.iter().any(|l| l.contains("Sub A") && l.contains('⏱')));
+        let s = cli_show(&f, 4, 5000).unwrap();
+        assert!(s.ends_with("\n\nTime: active 12m · elapsed 1h06m"), "{s}");
+        assert!(!cli_show(&f, 2, 5000).unwrap().contains("Time:"));
     }
 }

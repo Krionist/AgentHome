@@ -161,9 +161,11 @@ fn run_task(action: TaskCmd) -> Result<()> {
     let path = tasks::default_path();
     let today = tasks::today();
     match action {
-        TaskCmd::List { project, all } => tasks::cli_list(&path, project.as_deref(), all, today)?
-            .iter()
-            .for_each(|l| println!("{l}")),
+        TaskCmd::List { project, all } => {
+            tasks::cli_list(&path, project.as_deref(), all, today, tasks::now())?
+                .iter()
+                .for_each(|l| println!("{l}"))
+        }
         TaskCmd::Archive {
             id: Some(id),
             done: false,
@@ -173,10 +175,17 @@ fn run_task(action: TaskCmd) -> Result<()> {
             println!("{}", tasks::cli_archive_done(&path, project.as_deref())?)
         }
         TaskCmd::Unarchive { id } => println!("{}", tasks::cli_archive(&path, id, true)?),
-        TaskCmd::Done { id } => println!("{}", tasks::cli_set(&path, id, Status::Done)?),
-        TaskCmd::Doing { id } => println!("{}", tasks::cli_set(&path, id, Status::Doing)?),
-        TaskCmd::Todo { id } => println!("{}", tasks::cli_set(&path, id, Status::Todo)?),
-        TaskCmd::Show { id } => println!("{}", tasks::cli_show(&path, id)?),
+        TaskCmd::Done { id } => {
+            println!("{}", tasks::cli_set(&path, id, Status::Done, tasks::now())?)
+        }
+        TaskCmd::Doing { id } => println!(
+            "{}",
+            tasks::cli_set(&path, id, Status::Doing, tasks::now())?
+        ),
+        TaskCmd::Todo { id } => {
+            println!("{}", tasks::cli_set(&path, id, Status::Todo, tasks::now())?)
+        }
+        TaskCmd::Show { id } => println!("{}", tasks::cli_show(&path, id, tasks::now())?),
         TaskCmd::Add {
             project,
             title,

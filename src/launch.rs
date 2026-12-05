@@ -173,6 +173,7 @@ pub fn prepare_in(cfg: &Config, agent: &Agent, n: u32, dir: &Path) -> Result<Vec
 
     let _ = fs::remove_file(dir.join("status")); // don't show stale state
     let _ = fs::remove_file(dir.join("info.json")); // nor a stale task
+    let _ = fs::remove_file(dir.join("clock.json")); // nor a stale time-tracking state
     cmd.push("--settings".into());
     cmd.push(write_settings(dir)?.display().to_string());
 
@@ -242,6 +243,7 @@ fn write_settings(dir: &Path) -> Result<PathBuf> {
         "PostToolUse",
         "Notification",
         "Stop",
+        "SessionEnd",
     ];
     let hooks: serde_json::Map<_, _> = events
         .iter()
@@ -279,6 +281,33 @@ fn hook_state(input: &serde_json::Value) -> Option<&'static str> {
         "Stop" => Some("done"),
         _ => None,
     }
+}
+
+/// State written to `clock.json` for a hook event: the status state, or `stopped` on `SessionEnd`.
+fn clock_state(input: &serde_json::Value) -> Option<&'static str> {
+    match input.get("hook_event_name").and_then(|v| v.as_str()) {
+        Some("SessionEnd") => Some("stopped"),
+        _ => hook_state(input),
+    }
+}
+
+/// Reads `clock.json` (`{"state", "ts"}`); missing or broken: `None`.
+fn read_clock(file: &Path) -> Option<(String, i64)> {
+    let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(file).ok()?).ok()?;
+    Some((
+        v.get("state")?.as_str()?.to_string(),
+        v.get("ts")?.as_i64()?,
+    ))
+}
+
+/// Moves the clock to `new` (no new state: the previous one stays; neither: nothing is written)
+/// at `now` and returns the previous `(state, ts)`.
+fn advance_clock(file: &Path, new: Option<&str>, now: i64) -> Option<(String, i64)> {
+    let prev = read_clock(file);
+    if let Some(state) = new.or(prev.as_ref().map(|(s, _)| s.as_str())) {
+        let _ = fs::write(file, json!({"state": state, "ts": now}).to_string());
+    }
+    prev
 }
 
 /// Change of one `info.json` field.
@@ -398,7 +427,7 @@ fn write_info(file: &Path, u: InfoUpdate) {
 }
 
 /// `agenthome hook <file>`: entry point of the Claude Code hook. Never fails, so it doesn't disturb the agent.
-/// `<file>` is the status file; `info.json` is written next to it.
+/// `<file>` is the status file; `info.json` and `clock.json` are written next to it.
 pub fn hook(file: &Path) {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
@@ -409,6 +438,13 @@ pub fn hook(file: &Path) {
         let _ = fs::write(file, state);
     }
     write_info(&file.with_file_name("info.json"), hook_info(&v));
+    let now = crate::tasks::now();
+    let prev = advance_clock(&file.with_file_name("clock.json"), clock_state(&v), now);
+    if let Some((state, ts)) = prev
+        && let Some(id) = agent_id_of(file)
+    {
+        crate::tasks::accrue_file(&crate::tasks::default_path(), &id, &state, ts, now);
+    }
     let event = v
         .get("hook_event_name")
         .and_then(|e| e.as_str())
@@ -525,7 +561,9 @@ rev = "skills/rev"
         cfg.headroom = false;
         let a = cfg.agent("p/r/be").unwrap();
         assert!(a.is_valid(), "{:?}", a.errors);
+        fs::write(state.join("clock.json"), "{}").unwrap();
         let cmd = prepare_in(&cfg, a, 1, &state).unwrap();
+        assert!(!state.join("clock.json").exists());
         assert_eq!(cmd[0], "claude");
         assert_eq!(cmd[1], "--settings");
         assert_eq!(cmd[3], "--append-system-prompt");
@@ -624,6 +662,41 @@ rev = "skills/rev"
         assert_eq!(st(json!({"hook_event_name": "Stop"})), Some("done"));
         assert_eq!(st(json!({"hook_event_name": "SessionEnd"})), None);
         assert_eq!(sh_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn clock_file_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("agenthome-clock-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("clock.json");
+        let _ = fs::remove_file(&f);
+        assert_eq!(read_clock(&f), None);
+        // missing clock: nothing before, the new state is written
+        assert_eq!(advance_clock(&f, Some("working"), 100), None);
+        assert_eq!(read_clock(&f), Some(("working".into(), 100)));
+        // no new state: the previous stays, the ts moves
+        assert_eq!(advance_clock(&f, None, 160), Some(("working".into(), 100)));
+        assert_eq!(read_clock(&f), Some(("working".into(), 160)));
+        assert_eq!(
+            advance_clock(&f, Some("blocked"), 200),
+            Some(("working".into(), 160))
+        );
+        assert_eq!(read_clock(&f), Some(("blocked".into(), 200)));
+        // broken file counts as missing
+        fs::write(&f, "garbage").unwrap();
+        assert_eq!(advance_clock(&f, None, 300), None);
+        assert_eq!(read_clock(&f), None);
+        // SessionEnd -> stopped
+        assert_eq!(
+            clock_state(&json!({"hook_event_name": "SessionEnd"})),
+            Some("stopped")
+        );
+        assert_eq!(
+            clock_state(&json!({"hook_event_name": "Stop"})),
+            Some("done")
+        );
+        assert_eq!(clock_state(&json!({"hook_event_name": "Other"})), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

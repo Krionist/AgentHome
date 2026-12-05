@@ -169,6 +169,22 @@ Days are written as: `today`, `tomorrow`, `YYYY-MM-DD`, `MM-DD` (this year, next
 `none` (no day). They are stored in `tasks.json` as `"day": "YYYY-MM-DD"` and `"priority": "low|med|high"`
 (left out when unset, so old files stay readable: a task without a day is in `No date`).
 
+**Time tracking.** Each task shows three numbers: `active` (time its agent was `working`), `waiting` (time it
+was `blocked`, i.e. waiting for your approval or answer) and `elapsed` (from the first assignment to done, or to
+now while open). The task row shows ` ⏱ 12m` (active; a parent task: the sum of its subtasks) after the title,
+a day group header shows the group's sum (`Today · Sat Dec 5  (3) ⏱ 1h20m`), the details panel has a
+`Time: active 12m · waiting 3m · elapsed 1h20m` line, and `agenthome task list` / `task show` print the same.
+If several agents worked on a task, their active times add up, so it can exceed the elapsed time.
+
+It is measured by the agent's hooks (also with the TUI closed): every hook event writes `clock.json`
+(`{"state", "ts"}`) next to the agent's `status` file and credits the time since the previous event to the agent's
+open (not done, not archived) tasks. The 1st instance only (`~N` instances are not tracked). Time before a task's
+assignment is not counted, and a gap between two events is capped at 30 minutes (a crashed agent does not collect
+time). The running, not yet closed stretch is only written at the next hook event. Agents started before this
+feature have no such hooks: restart them. The numbers are stored as `assigned_at`, `done_at` (unix seconds),
+`active_secs`, `waiting_secs` in `tasks.json` (left out when unset). The TUI/CLI and a hook writing
+`tasks.json` at the same moment can lose one update (no locking).
+
 After a new task is created, the assign popup opens right away (`Esc` leaves the task unassigned).
 
 **Archive.** A done top-level task (with subtasks: all done) can be archived; its subtasks are archived and

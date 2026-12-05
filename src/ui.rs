@@ -196,7 +196,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                                 Style::new().bold()
                             },
                         ),
-                        Span::raw(format!("({n})")).dark_gray(),
+                        Span::raw(format!("({n}){}", app.day_group_badge(pi, g))).dark_gray(),
                     ])
                 }
                 Node::Task(_, id) => match tasks::get(&app.tasks, id) {
@@ -783,12 +783,17 @@ fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
         ));
     }
     spans.push(Span::styled(t.title.clone(), title_style));
+    let badge = tasks::clock_badge(tasks::time_totals(&app.tasks, t.id, tasks::now()).active);
+    if !badge.is_empty() {
+        spans.push(Span::raw(badge).dark_gray());
+    }
     if let Some((d, n)) = tasks::progress(&app.tasks, t.id) {
         spans.push(Span::raw(format!("  {d}/{n}")).dark_gray());
     }
     if let Some(a) = &t.assignee {
         spans.push(Span::raw(format!("  {a}")).dark_gray());
     }
+
     let st_color = match st {
         Status::Todo => Color::DarkGray,
         Status::Doing => Color::Yellow,
@@ -867,6 +872,9 @@ fn task_details(app: &App, t: &Task) -> Vec<Line<'static>> {
             "Parent: ".bold(),
             Span::raw(format!("#{}: {}", p.id, p.title)),
         ]));
+    }
+    if let Some(line) = tasks::time_line(&tasks::time_totals(&app.tasks, t.id, tasks::now())) {
+        lines.push(Line::from(line));
     }
     lines
 }
