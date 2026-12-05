@@ -3,6 +3,7 @@
 use crate::app::{App, Node, Step};
 use crate::config::{Agent, pretty};
 use crate::launch::State;
+use crate::prefs;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -275,6 +276,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         ("d", "delete"),
         ("E", "types"),
         ("R", "reload config"),
+        ("S", "settings"),
         ("q", "quit"),
     ];
     let mut spans = vec![Span::raw(" ")];
@@ -335,6 +337,55 @@ pub fn draw(f: &mut Frame, app: &App) {
                 );
             }
         }
+    }
+
+    if let Some(m) = &app.settings {
+        let area = f.area();
+        let w = 72.min(area.width);
+        let h = 8.min(area.height);
+        let r = Rect::new(
+            area.x + (area.width - w) / 2,
+            area.y + (area.height - h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, r);
+        let installed = prefs::headroom_installed();
+        let file = match &m.editing {
+            Some(t) => format!("Config file: {t}▏"),
+            None => format!(
+                "Config file: {}",
+                app.prefs
+                    .config_path
+                    .as_ref()
+                    .map_or_else(|| "(default)".to_string(), |p| pretty(p))
+            ),
+        };
+        let headroom = if installed {
+            let mark = if app.prefs.headroom { "[x]" } else { "[ ]" };
+            Line::from(format!("{mark} Use Headroom"))
+        } else {
+            Line::from("[ ] Use Headroom (not installed)".dark_gray())
+        };
+        let hl = Style::new().add_modifier(Modifier::REVERSED);
+        let mut lines = vec![Line::from(file), headroom];
+        lines[m.sel] = std::mem::take(&mut lines[m.sel]).patch_style(hl);
+        lines.push(Line::from(""));
+        lines.push(Line::from(
+            "Takes effect for agents started afterwards.".dark_gray(),
+        ));
+        lines.push(Line::from(
+            if m.editing.is_some() {
+                "Enter: save (empty = default), Esc: cancel"
+            } else {
+                "j/k: move, Enter/Space: change, Esc: close"
+            }
+            .dark_gray(),
+        ));
+        f.render_widget(
+            Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" Settings ")),
+            r,
+        );
     }
 }
 

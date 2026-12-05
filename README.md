@@ -53,7 +53,7 @@ agenthome --config <projects.toml> ...  # another config
 
 TUI keys: `j`/`k` or arrows move, `Tab`/`Shift+Tab` switch project tab, `h`/`l` (←/→) collapse/expand, `Enter` on a
 repo collapses/expands, on an agent attaches (starting it first if not running), `s` start, `x` stop (y/n), `n` new instance of the selected agent, `r` restart
-(re-reading the config), `e` editor, `a` new agent for the repo, `d` delete agent (y/n), `E` edit agents.toml, `R` reload config, `q` quit.
+(re-reading the config), `e` editor, `a` new agent for the repo, `d` delete agent (y/n), `E` edit agents.toml, `R` reload config, `S` settings, `q` quit.
 Agents keep running on quit; the TUI finds them again when restarted.
 
 Attaching:
@@ -62,6 +62,19 @@ Attaching:
   `j`/`k` automatically follows the selected running agent (focus stays in the TUI).
   Switch focus: `prefix ↑/↓`. While the pane is open, the TUI hides the details panel and key help to save space. Stopping the agent closes the pane.
 - **outside tmux:** the TUI suspends itself and returns after `prefix d` (detach).
+
+## Settings
+
+`S` in the TUI opens the settings popup (j/k move, Enter/Space change, Esc close). Values are stored in
+`~/.local/state/agenthome/prefs.json` (`$XDG_STATE_HOME`); your `projects.toml` is never modified.
+
+- **Config file**: path of `projects.toml`. Priority: `--config` > this setting > `~/.config/agenthome/projects.toml`.
+  The new file is validated before it is saved; empty input restores the default.
+- **Use Headroom**: starts agents as `headroom wrap claude -- <args>` (the `claude_bin` setting is ignored then).
+  Greyed out when `headroom` is not on `PATH`. If it is enabled but missing, plain claude starts and
+  `headroom not found, starting plain claude` is shown (TUI status line / CLI stderr).
+
+Changes apply to agents started afterwards; running agents are not touched.
 
 ## What the agent gets at launch
 
@@ -109,5 +122,5 @@ cargo test
 cargo clippy
 ```
 
-Modules: `config.rs` (config + validation), `launch.rs` (file generation, claude command,
+Modules: `config.rs` (config + validation), `prefs.rs` (prefs.json, headroom detection), `launch.rs` (file generation, claude command,
 start/stop), `tmux.rs`, `editor.rs`, `app.rs` (state, keys), `ui.rs` (rendering).

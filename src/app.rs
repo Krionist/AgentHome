@@ -1,6 +1,7 @@
 //! TUI state and key handling.
 
-use crate::config::{Agent, Config, types_path};
+use crate::config::{self, Agent, Config, types_path};
+use crate::prefs::{self, Prefs};
 use crate::{editor, launch, tmux};
 use anyhow::{Result, anyhow};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -37,7 +38,18 @@ pub struct Create {
     pub prompt: String,
 }
 
+/// State of the settings popup.
+pub struct SettingsMenu {
+    /// 0 = config file, 1 = Headroom.
+    pub sel: usize,
+    /// Text being typed for the config file row.
+    pub editing: Option<String>,
+}
+
 pub struct App {
+    pub prefs: Prefs,
+    /// The settings popup, if open.
+    pub settings: Option<SettingsMenu>,
     pub config_path: PathBuf,
     pub config: Option<Config>,
     pub load_error: Option<String>,
@@ -63,8 +75,10 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(config_path: PathBuf) -> App {
+    pub fn new(config_path: PathBuf, prefs: Prefs, warning: Option<String>) -> App {
         let mut app = App {
+            prefs,
+            settings: None,
             config_path,
             config: None,
             load_error: None,
@@ -83,6 +97,9 @@ impl App {
         };
         app.reload();
         app.refresh();
+        if let Some(w) = warning {
+            app.message = Some((format!("{w} (using default preferences)"), true));
+        }
         app
     }
 
@@ -168,7 +185,8 @@ impl App {
 
     pub fn reload(&mut self) {
         match Config::load(&self.config_path) {
-            Ok(c) => {
+            Ok(mut c) => {
+                let warn = self.prefs.apply(&mut c);
                 let bad = c.projects.iter().filter(|p| p.error.is_some()).count()
                     + c.projects
                         .iter()
@@ -187,6 +205,9 @@ impl App {
                         false,
                     )
                 });
+                if let Some(w) = warn {
+                    self.message = Some((w.into(), true));
+                }
                 self.config = Some(c);
                 self.load_error = None;
             }
@@ -356,7 +377,90 @@ impl App {
         Ok(())
     }
 
+    fn on_settings_key(&mut self, mut s: SettingsMenu, k: KeyEvent) {
+        if let Some(mut text) = s.editing.take() {
+            match k.code {
+                KeyCode::Esc => {}
+                KeyCode::Char(ch) => {
+                    text.push(ch);
+                    s.editing = Some(text);
+                }
+                KeyCode::Backspace => {
+                    text.pop();
+                    s.editing = Some(text);
+                }
+                KeyCode::Enter => {
+                    if let Err(e) = self.set_config_path(text.trim()) {
+                        self.message = Some((format!("{e:#}"), true));
+                        s.editing = Some(text);
+                    }
+                }
+                _ => s.editing = Some(text),
+            }
+            self.settings = Some(s);
+            return;
+        }
+        match k.code {
+            KeyCode::Esc => return,
+            KeyCode::Char('j' | 'k') | KeyCode::Down | KeyCode::Up => s.sel = 1 - s.sel,
+            KeyCode::Enter | KeyCode::Char(' ') if s.sel == 0 => {
+                if k.code == KeyCode::Enter {
+                    s.editing = Some(
+                        self.prefs
+                            .config_path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default(),
+                    );
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if !prefs::headroom_installed() {
+                    self.message = Some(("headroom is not installed".into(), true));
+                } else {
+                    self.prefs.headroom = !self.prefs.headroom;
+                    match self.prefs.save() {
+                        Ok(()) => {
+                            self.reload();
+                            self.info(format!(
+                                "Headroom {}",
+                                if self.prefs.headroom { "on" } else { "off" }
+                            ));
+                        }
+                        Err(e) => self.message = Some((format!("{e:#}"), true)),
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.settings = Some(s);
+    }
+
+    /// Validates and saves a new config path (empty = back to the default). Nothing changes on error.
+    fn set_config_path(&mut self, input: &str) -> Result<()> {
+        let (path, saved) = if input.is_empty() {
+            (config::default_config_path(), None)
+        } else {
+            let p = config::expand(input);
+            (p.clone(), Some(p))
+        };
+        Config::load(&path)?;
+        let old = std::mem::replace(&mut self.prefs.config_path, saved);
+        if let Err(e) = self.prefs.save() {
+            self.prefs.config_path = old;
+            return Err(e);
+        }
+        self.config_path = path;
+        self.reload();
+        self.refresh();
+        Ok(())
+    }
+
     fn on_key(&mut self, k: KeyEvent) {
+        if let Some(s) = self.settings.take() {
+            self.on_settings_key(s, k);
+            return;
+        }
         if let Some(c) = self.creating.take() {
             self.on_create_key(c, k);
             return;
@@ -553,6 +657,12 @@ impl App {
                     ))
                 }
             },
+            KeyCode::Char('S') => {
+                self.settings = Some(SettingsMenu {
+                    sel: 0,
+                    editing: None,
+                });
+            }
             KeyCode::Char('E') => {
                 let settings = self
                     .config
