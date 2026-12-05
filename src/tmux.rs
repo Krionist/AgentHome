@@ -1,4 +1,4 @@
-//! tmux vezérlése a `tmux` parancs futtatásával.
+//! Controls tmux by running the `tmux` command.
 
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
@@ -10,10 +10,10 @@ fn run(args: &[&str]) -> Result<String> {
         .args(args)
         .stdin(Stdio::null())
         .output()
-        .context("a tmux nem futtatható (telepítve van?)")?;
+        .context("cannot run tmux (is it installed?)")?;
     if !out.status.success() {
         bail!(
-            "tmux {} hiba: {}",
+            "tmux {} error: {}",
             args.first().unwrap_or(&""),
             String::from_utf8_lossy(&out.stderr).trim()
         );
@@ -21,12 +21,12 @@ fn run(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Pontos egyezésű target (különben a tmux prefix-egyezést is elfogad).
+/// Exact-match target (otherwise tmux also accepts prefix matches).
 fn exact(session: &str) -> String {
     format!("={session}")
 }
 
-/// Az összes futó tmux session neve (ha nincs tmux szerver, üres).
+/// Names of all running tmux sessions (empty if there is no tmux server).
 pub fn sessions() -> HashSet<String> {
     run(&["list-sessions", "-F", "#{session_name}"])
         .map(|s| s.lines().map(str::to_string).collect())
@@ -37,7 +37,7 @@ pub fn has_session(session: &str) -> bool {
     run(&["has-session", "-t", &exact(session)]).is_ok()
 }
 
-/// Új leválasztott session a `cwd` mappában; a parancs argumentumlistaként megy át (shell nélkül).
+/// New detached session in `cwd`; the command is passed as an argument list (no shell).
 pub fn new_session(session: &str, cwd: &Path, cmd: &[String]) -> Result<()> {
     let cwd = cwd.to_string_lossy();
     let mut args: Vec<&str> = vec!["new-session", "-d", "-s", session, "-c", &cwd];
@@ -65,14 +65,14 @@ pub fn split_window(session: &str, cwd: &Path, cmd: &[String]) -> Result<()> {
     run(&args).map(|_| ())
 }
 
-/// tmuxon belül futunk-e.
+/// Whether we are running inside tmux.
 pub fn inside_tmux() -> bool {
     std::env::var_os("TMUX").is_some_and(|v| !v.is_empty())
 }
 
-/// Oldalsó nézet: a `pane` mellé jobbra nyitott panel, benne egy beágyazott kliens a sessionnel.
-/// A fókusz a hívó panelen marad. Visszaadja az új panel azonosítóját.
-// ponytail: fix 65% szélesség; ha kell, settingsbe kerülhet.
+/// Side view: a pane opened to the right of `pane`, running a nested client attached to the session.
+/// Focus stays on the calling pane. Returns the new pane's id.
+// ponytail: fixed 65% width; can move to settings if needed.
 pub fn open_viewer(pane: &str, session: &str) -> Result<String> {
     let target = exact(session);
     let out = run(&[
@@ -97,13 +97,13 @@ pub fn open_viewer(pane: &str, session: &str) -> Result<String> {
     Ok(out.trim().to_string())
 }
 
-/// Az oldalsó nézet beágyazott kliensét átváltja másik sessionre (a kliens neve a panel tty-ja).
+/// Switches the side view's nested client to another session (the client name is the pane's tty).
 pub fn viewer_switch(pane: &str, session: &str) -> Result<()> {
     let tty = run(&["display-message", "-p", "-t", pane, "#{pane_tty}"])?;
     run(&["switch-client", "-c", tty.trim(), "-t", &exact(session)]).map(|_| ())
 }
 
-/// A panel létezik-e még.
+/// Whether the pane still exists.
 pub fn pane_alive(pane: &str) -> bool {
     run(&["display-message", "-p", "-t", pane, "#{pane_id}"]).is_ok_and(|s| s.trim() == pane)
 }
@@ -112,22 +112,22 @@ pub fn select_pane(pane: &str) -> Result<()> {
     run(&["select-pane", "-t", pane]).map(|_| ())
 }
 
-/// A saját panelünk azonosítója (tmuxon belül).
+/// Our own pane id (inside tmux).
 pub fn own_pane() -> Option<String> {
     std::env::var("TMUX_PANE").ok().filter(|s| !s.is_empty())
 }
 
-/// tmuxon belül átvált a sessionre (azonnal visszatér).
+/// Inside tmux, switches to the session (returns immediately).
 pub fn switch_client(session: &str) -> Result<()> {
     run(&["switch-client", "-t", &exact(session)]).map(|_| ())
 }
 
-/// tmuxon kívül csatlakozik; leválásig (`prefix d`) blokkol. A terminált a hívó adja át.
+/// Outside tmux, attaches; blocks until detach (`prefix d`). The caller hands over the terminal.
 pub fn attach_blocking(session: &str) -> Result<()> {
     let status = Command::new("tmux")
         .args(["attach-session", "-t", &exact(session)])
         .status()
-        .context("a tmux nem futtatható")?;
+        .context("cannot run tmux")?;
     if !status.success() {
         bail!("tmux attach sikertelen ({status})");
     }

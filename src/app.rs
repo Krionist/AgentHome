@@ -1,4 +1,4 @@
-//! A TUI állapota és billentyűkezelése.
+//! TUI state and key handling.
 
 use crate::config::{Agent, Config, types_path};
 use crate::{editor, launch, tmux};
@@ -10,17 +10,17 @@ use std::time::{Duration, Instant};
 
 const REFRESH: Duration = Duration::from_secs(2);
 
-/// A fa egy látható sora (indexek a konfigba).
+/// A visible row of the tree (indexes into the config).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Node {
     Project(usize),
     Repo(usize, usize),
     Agent(usize, usize, usize),
-    /// Az agent további (2., 3., …) futó példánya.
+    /// An additional (2nd, 3rd, …) running instance of the agent.
     Instance(usize, usize, usize, u32),
 }
 
-/// Az „új agent” popup állapota: először típus, utána név.
+/// State of the "new agent" popup: type first, then name.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     Type,
@@ -34,7 +34,7 @@ pub struct Create {
     pub sel: usize,
     pub step: Step,
     pub name: String,
-    /// Első prompt; üres = nincs.
+    /// First prompt; empty = none.
     pub prompt: String,
 }
 
@@ -44,19 +44,19 @@ pub struct App {
     pub load_error: Option<String>,
     pub selected: usize,
     pub running: HashSet<String>,
-    pub message: Option<(String, bool)>, // (szöveg, hiba-e)
-    /// A leállítandó példány azonosítója (`p/r/dev` vagy `p/r/dev~2`), megerősítésre vár.
+    pub message: Option<(String, bool)>, // (text, is_error)
+    /// Id of the instance to stop (`p/r/dev` or `p/r/dev~2`), awaiting confirmation.
     pub confirm_stop: Option<String>,
-    /// Az új agent popupja, ha nyitva van.
+    /// The new-agent popup, if open.
     pub creating: Option<Create>,
-    /// A törlendő agent azonosítója, megerősítésre vár.
+    /// Id of the agent to delete, awaiting confirmation.
     pub confirm_delete: Option<String>,
-    /// Becsukott projektek (név) és repók (`projekt/repo`).
+    /// Collapsed projects (name) and repos (`project/repo`).
     pub collapsed: HashSet<String>,
     pub quit: bool,
-    /// Ha be kell lépni egy tmux sessionbe (tmuxon kívül a fő ciklus kezeli).
+    /// Set when a tmux session must be entered (outside tmux the main loop handles it).
     pub pending_attach: Option<String>,
-    /// Az oldalsó nézet panelje (tmuxon belül), ha nyitva van.
+    /// The side view pane (inside tmux), if open.
     viewer: Option<String>,
     last_refresh: Instant,
 }
@@ -84,7 +84,7 @@ impl App {
         app
     }
 
-    /// A fa látható sorai (a becsukott ágak gyerekei nélkül).
+    /// Visible rows of the tree (without children of collapsed branches).
     pub fn rows(&self) -> Vec<Node> {
         let mut v = Vec::new();
         let Some(c) = &self.config else { return v };
@@ -115,7 +115,7 @@ impl App {
         self.rows().get(self.selected).copied()
     }
 
-    /// A kijelölt agent és példány (az agent sora az 1. példány).
+    /// The selected agent and instance (the agent's row is instance 1).
     pub fn selected_instance(&self) -> Option<(&Agent, u32)> {
         let c = self.config.as_ref()?;
         match self.selected_node()? {
@@ -125,7 +125,7 @@ impl App {
         }
     }
 
-    /// A becsukás kulcsa (projekt/repó sorhoz).
+    /// The collapse key (for a project/repo row).
     fn group_key(&self, n: Node) -> Option<String> {
         let c = self.config.as_ref()?;
         match n {
@@ -141,7 +141,7 @@ impl App {
         }
     }
 
-    // ponytail: rajzolásonként olvassa az állapotfájlt; sok agentnél a refresh()-be kerülhet cache-be.
+    // ponytail: reads the status file on every draw; with many agents it could be cached in refresh().
     pub fn state(&self, agent: &Agent, n: u32) -> launch::State {
         match &self.config {
             Some(c) => launch::State::of(c, agent, n, &self.running),
@@ -149,7 +149,7 @@ impl App {
         }
     }
 
-    /// Az agent összes példányának (1. + további) állapota.
+    /// State of all instances of the agent (1st + additional).
     pub fn states(&self, agent: &Agent) -> Vec<launch::State> {
         let extra = match &self.config {
             Some(c) => launch::extra_instances(c, agent, &self.running),
@@ -179,12 +179,12 @@ impl App {
                     + c.agents().filter(|a| !a.is_valid()).count();
                 self.message = Some(if bad > 0 {
                     (
-                        format!("Konfig betöltve, {bad} hibás elem (lásd a részleteknél)"),
+                        format!("Config loaded, {bad} invalid item(s) (see details)"),
                         true,
                     )
                 } else {
                     (
-                        format!("Konfig betöltve: {} agent", c.agents().count()),
+                        format!("Config loaded: {} agent(s)", c.agents().count()),
                         false,
                     )
                 });
@@ -199,7 +199,7 @@ impl App {
         self.selected = self.selected.min(self.rows().len().saturating_sub(1));
     }
 
-    /// Megmutatja a sessiont az oldalsó nézetben (ha nincs, megnyitja). `focus`: oda kerül a fókusz.
+    /// Shows the session in the side view (opens it if missing). `focus`: focus moves there.
     pub fn show(&mut self, session: &str, focus: bool) -> Result<()> {
         let viewer = match self.viewer.take().filter(|p| tmux::pane_alive(p)) {
             Some(p) => {
@@ -207,7 +207,7 @@ impl App {
                 p
             }
             None => {
-                let own = tmux::own_pane().ok_or_else(|| anyhow::anyhow!("nincs TMUX_PANE"))?;
+                let own = tmux::own_pane().ok_or_else(|| anyhow::anyhow!("TMUX_PANE not set"))?;
                 tmux::open_viewer(&own, session)?
             }
         };
@@ -218,7 +218,7 @@ impl App {
         Ok(())
     }
 
-    /// Ha nyitva van az oldalsó nézet, a kijelölt futó agentre vált (fókusz nélkül).
+    /// If the side view is open, switches to the selected running agent (without focus).
     fn follow(&mut self) {
         if self.viewer.is_none() {
             return;
@@ -238,7 +238,7 @@ impl App {
     pub fn refresh(&mut self) {
         self.running = tmux::sessions();
         self.last_refresh = Instant::now();
-        // Eltűnt példánysor után a kijelölés ne mutasson a lista végén túlra.
+        // After an instance row disappears, the selection must not point past the end of the list.
         self.selected = self.selected.min(self.rows().len().saturating_sub(1));
     }
 
@@ -246,7 +246,7 @@ impl App {
         self.message = Some((msg.into(), false));
     }
 
-    /// Kijelöli az azonosítójú agent sorát (ha látszik).
+    /// Selects the row of the agent with this id (if visible).
     fn select_id(&mut self, id: &str) {
         if let Some(i) = self
             .rows()
@@ -284,32 +284,34 @@ impl App {
                         Some(c.name.trim()),
                         Some(&c.prompt),
                     ),
-                    None => Err(anyhow!("nincs betöltött konfig")),
+                    None => Err(anyhow!("no config loaded")),
                 };
                 match r {
                     Ok(id) => {
                         self.reload();
                         self.refresh();
                         self.select_id(&id);
-                        // Létrehozás után azonnal indul és megnyílik (mint az Enter).
+                        // After creation it starts and opens immediately (like Enter).
                         let r = self.with_instance(&id, |cfg, a, n| {
                             launch::start(cfg, a, n)?;
                             Ok(cfg.instance_session(a, n))
                         });
                         match r {
                             Ok(s) => {
-                                self.info(format!("'{id}' létrehozva és elindítva"));
+                                self.info(format!("'{id}' created and started"));
                                 self.pending_attach = Some(s);
                                 self.refresh();
                             }
                             Err(e) => {
-                                self.message =
-                                    Some((format!("'{id}' létrehozva, de nem indult: {e:#}"), true))
+                                self.message = Some((
+                                    format!("'{id}' created, but failed to start: {e:#}"),
+                                    true,
+                                ))
                             }
                         }
                     }
                     Err(e) => {
-                        // A popup nyitva marad (a névhez visszalépve), hogy ki lehessen javítani.
+                        // The popup stays open (stepping back to the name) so it can be fixed.
                         self.message = Some((format!("{e:#}"), true));
                         c.step = Step::Name;
                         self.creating = Some(c);
@@ -330,7 +332,7 @@ impl App {
         self.refresh();
     }
 
-    /// Egy eseményre vár (legfeljebb 250 ms), és feldolgozza.
+    /// Waits for an event (up to 250 ms) and handles it.
     pub fn tick(&mut self) -> Result<()> {
         if event::poll(Duration::from_millis(250))?
             && let Event::Key(k) = event::read()?
@@ -353,23 +355,23 @@ impl App {
             if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('i')) {
                 let r = self.with_instance(&id, |c, a, _| {
                     launch::stop_all(c, a)?;
-                    c.remove_agent(&id).map(|_| format!("'{id}' törölve"))
+                    c.remove_agent(&id).map(|_| format!("'{id}' deleted"))
                 });
                 self.reload();
                 self.report(r);
             } else {
-                self.info("Törlés megszakítva");
+                self.info("Delete cancelled");
             }
             return;
         }
         if let Some(id) = self.confirm_stop.take() {
             if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('i')) {
                 let r = self.with_instance(&id, |c, a, n| {
-                    launch::stop(c, a, n).map(|_| format!("'{id}' leállítva"))
+                    launch::stop(c, a, n).map(|_| format!("'{id}' stopped"))
                 });
                 self.report(r);
             } else {
-                self.info("Leállítás megszakítva");
+                self.info("Stop cancelled");
             }
             return;
         }
@@ -413,14 +415,13 @@ impl App {
             }
             KeyCode::Char('s') => {
                 let r = self.with_selected(|c, a, n| {
-                    launch::start(c, a, n).map(|s| {
-                        format!("'{}' elindítva ({s}), Enter: csatlakozás", a.instance_id(n))
-                    })
+                    launch::start(c, a, n)
+                        .map(|s| format!("'{}' started ({s}), Enter: attach", a.instance_id(n)))
                 });
                 self.report(r);
             }
             KeyCode::Char('n') => {
-                // Új példány a kijelölt agentből; kijelöli és megnyitja.
+                // New instance of the selected agent; selects and opens it.
                 let r = self.with_selected(|c, a, _| {
                     let (n, s) = launch::spawn(c, a)?;
                     Ok((a.instance_id(n), s))
@@ -435,7 +436,7 @@ impl App {
                         {
                             self.selected = i;
                         }
-                        self.info(format!("'{id}' elindítva"));
+                        self.info(format!("'{id}' started"));
                         self.pending_attach = Some(s);
                     }
                     Err(e) => self.message = Some((format!("{e:#}"), true)),
@@ -445,16 +446,16 @@ impl App {
                 if let Some((a, n)) = self.selected_instance() {
                     let id = a.instance_id(n);
                     if self.is_running(a, n) {
-                        self.message = Some((format!("Leállítod '{id}'-t? (y/n)"), true));
+                        self.message = Some((format!("Stop '{id}'? (y/n)"), true));
                         self.confirm_stop = Some(id);
                     } else {
-                        self.info(format!("'{id}' nem fut"));
+                        self.info(format!("'{id}' is not running"));
                     }
                 }
             }
             KeyCode::Char('r') => {
                 let Some(id) = self.selected_instance().map(|(a, n)| a.instance_id(n)) else {
-                    self.message = Some(("Válassz ki egy agentet".into(), true));
+                    self.message = Some(("Select an agent".into(), true));
                     return;
                 };
                 self.reload();
@@ -462,12 +463,12 @@ impl App {
                     if tmux::has_session(&c.instance_session(a, n)) {
                         launch::stop(c, a, n)?;
                     }
-                    launch::start(c, a, n).map(|_| format!("'{id}' újraindítva"))
+                    launch::start(c, a, n).map(|_| format!("'{id}' restarted"))
                 });
                 self.report(r);
             }
             KeyCode::Enter => {
-                // Ha nem fut, elindítja, majd csatlakozik.
+                // If not running, starts it, then attaches.
                 let r = self.with_selected(|c, a, n| {
                     let s = c.instance_session(a, n);
                     if !tmux::has_session(&s) {
@@ -487,7 +488,7 @@ impl App {
                         self.pending_attach = Some(s);
                         self.refresh();
                     }
-                    Ok(None) => self.info("Editor elindítva"),
+                    Ok(None) => self.info("Editor started"),
                     Err(e) => self.message = Some((format!("{e:#}"), true)),
                 }
             }
@@ -497,13 +498,13 @@ impl App {
                     Some(Node::Repo(pi, ri) | Node::Agent(pi, ri, _) | Node::Instance(pi, ri, ..)),
                 ) = (&self.config, node)
                 else {
-                    self.message = Some(("Válassz ki egy repót".into(), true));
+                    self.message = Some(("Select a repo".into(), true));
                     return;
                 };
                 let r = &c.projects[pi].repos[ri];
                 if r.error.is_some() || c.types.is_empty() {
                     self.message = Some((
-                        "A repó hibás, vagy nincs típus az agents.toml-ban".into(),
+                        "The repo is invalid, or there are no types in agents.toml".into(),
                         true,
                     ));
                     return;
@@ -520,12 +521,12 @@ impl App {
             KeyCode::Char('d') => match (node, self.selected_instance()) {
                 (Some(Node::Agent(..)), Some((a, _))) => {
                     let id = a.id.clone();
-                    self.message = Some((format!("Törlöd '{id}'-t (és leállítod)? (y/n)"), true));
+                    self.message = Some((format!("Delete '{id}' (and stop it)? (y/n)"), true));
                     self.confirm_delete = Some(id);
                 }
                 _ => {
                     self.message = Some((
-                        "Válassz ki egy agentet (példány nem törölhető)".into(),
+                        "Select an agent (an instance cannot be deleted)".into(),
                         true,
                     ))
                 }
@@ -541,7 +542,7 @@ impl App {
                         self.pending_attach = Some(s);
                         self.refresh();
                     }
-                    Ok(None) => self.info("Editor elindítva (mentés után: R)"),
+                    Ok(None) => self.info("Editor started (after saving: R)"),
                     Err(e) => self.message = Some((format!("{e:#}"), true)),
                 }
             }
@@ -549,7 +550,7 @@ impl App {
         }
     }
 
-    /// Egy agent/példány sor azonosítója (`p/r/dev`, `p/r/dev~2`).
+    /// Id of an agent/instance row (`p/r/dev`, `p/r/dev~2`).
     fn node_instance_id(&self, node: Node) -> Option<String> {
         let c = self.config.as_ref()?;
         match node {
@@ -565,10 +566,10 @@ impl App {
         let c = self
             .config
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("nincs betöltött konfig"))?;
+            .ok_or_else(|| anyhow::anyhow!("no config loaded"))?;
         let (a, n) = self
             .selected_instance()
-            .ok_or_else(|| anyhow::anyhow!("válassz ki egy agentet"))?;
+            .ok_or_else(|| anyhow::anyhow!("select an agent"))?;
         f(c, a, n)
     }
 
@@ -580,7 +581,7 @@ impl App {
         let c = self
             .config
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("nincs betöltött konfig"))?;
+            .ok_or_else(|| anyhow::anyhow!("no config loaded"))?;
         let (a, n) = c.instance(id)?;
         f(c, a, n)
     }

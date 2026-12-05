@@ -18,10 +18,10 @@ use std::path::{Path, PathBuf};
 #[command(
     name = "agenthome",
     version,
-    about = "Előre definiált Claude Code agentek kezelése tmuxban"
+    about = "Manage predefined Claude Code agents in tmux"
 )]
 struct Cli {
-    /// Konfig fájl (alapból ~/.config/agenthome/projects.toml)
+    /// Config file (default ~/.config/agenthome/projects.toml)
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     #[command(subcommand)]
@@ -30,56 +30,56 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Projektek, repók és agentek állapottal
+    /// Projects, repos and agents with their state
     List,
-    /// Agent indítása
+    /// Start an agent
     Start {
-        /// projekt/repo/agent (vagy példány: projekt/repo/agent~2)
+        /// project/repo/agent (or instance: project/repo/agent~2)
         name: String,
-        /// Csak kiírja a parancsot (a fájlokat legenerálja), nem indít
+        /// Only prints the command (generates the files), does not start
         #[arg(long)]
         dry_run: bool,
     },
-    /// Agent leállítása
+    /// Stop an agent
     Stop {
-        /// projekt/repo/agent (vagy példány: projekt/repo/agent~2)
+        /// project/repo/agent (or instance: project/repo/agent~2)
         name: String,
     },
-    /// Csatlakozás az agent tmux sessionjéhez
+    /// Attach to the agent's tmux session
     Attach {
-        /// projekt/repo/agent (vagy példány: projekt/repo/agent~2)
+        /// project/repo/agent (or instance: project/repo/agent~2)
         name: String,
     },
-    /// Új példány indítása az agentből (agent~2, ~3, …)
+    /// Start a new instance of the agent (agent~2, ~3, …)
     Spawn {
-        /// projekt/repo/agent
+        /// project/repo/agent
         name: String,
     },
-    /// Editor megnyitása az agent munkamappájában
+    /// Open an editor in the agent's working directory
     Edit {
-        /// projekt/repo/agent
+        /// project/repo/agent
         name: String,
     },
-    /// Új agent egy repóhoz, egy típusból (típusok: agents.toml)
+    /// New agent for a repo, from a type (types: agents.toml)
     Add {
-        /// projekt/repo
+        /// project/repo
         repo: String,
-        /// Az agents.toml típusának neve
+        /// Name of the type in agents.toml
         #[arg(long = "type")]
         kind: String,
-        /// Az agent neve (alapból a típus neve)
+        /// Agent name (defaults to the type name)
         #[arg(long)]
         name: Option<String>,
-        /// Első prompt az indításkor (mint `claude "prompt"`)
+        /// First prompt at launch (like `claude "prompt"`)
         #[arg(long)]
         prompt: Option<String>,
     },
-    /// Agent törlése (a futó példányokat leállítja)
+    /// Delete an agent (stops running instances)
     Rm {
-        /// projekt/repo/agent
+        /// project/repo/agent
         name: String,
     },
-    /// Claude Code hook (belső): az állapotfájl frissítése a stdin-en kapott eseményből
+    /// Claude Code hook (internal): updates the status file from the event received on stdin
     #[command(hide = true)]
     Hook { file: PathBuf },
 }
@@ -101,7 +101,7 @@ fn main() {
         Some(cmd) => run_cmd(&path, cmd),
     };
     if let Err(e) = res {
-        eprintln!("Hiba: {e:#}");
+        eprintln!("Error: {e:#}");
         std::process::exit(1);
     }
 }
@@ -113,21 +113,21 @@ fn run_cmd(path: &Path, cmd: Cmd) -> Result<()> {
             let running = tmux::sessions();
             for p in &cfg.projects {
                 println!("{}  {}", p.name, config::pretty(&p.file));
-                p.error.iter().for_each(|e| println!("  hiba: {e}"));
+                p.error.iter().for_each(|e| println!("  error: {e}"));
                 for r in &p.repos {
                     println!("  {}  {}", r.name, config::pretty(&r.path));
-                    r.error.iter().for_each(|e| println!("    hiba: {e}"));
+                    r.error.iter().for_each(|e| println!("    error: {e}"));
                     for a in &r.agents {
                         let state = launch::State::of(&cfg, a, 1, &running).label();
                         println!(
-                            "    {:<24} {:<8} {:<36} mcp: {:<20} skillek: {}",
+                            "    {:<24} {:<8} {:<36} mcp: {:<20} skills: {}",
                             a.id,
                             state,
                             config::pretty(&a.dir),
                             a.mcp.join(","),
                             a.skills.join(",")
                         );
-                        a.errors.iter().for_each(|e| println!("      hiba: {e}"));
+                        a.errors.iter().for_each(|e| println!("      error: {e}"));
                         for n in launch::extra_instances(&cfg, a, &running) {
                             let state = launch::State::of(&cfg, a, n, &running).label();
                             println!("    {:<24} {state}", a.instance_id(n));
@@ -147,19 +147,19 @@ fn run_cmd(path: &Path, cmd: Cmd) -> Result<()> {
                 }
             } else {
                 let s = launch::start(&cfg, a, n)?;
-                println!("'{name}' elindítva: {s}  (csatlakozás: agenthome attach {name})");
+                println!("'{name}' started: {s}  (attach: agenthome attach {name})");
             }
         }
         Cmd::Spawn { name } => {
             let a = cfg.agent(&name)?;
             let (n, s) = launch::spawn(&cfg, a)?;
             let id = a.instance_id(n);
-            println!("'{id}' elindítva: {s}  (csatlakozás: agenthome attach {id})");
+            println!("'{id}' started: {s}  (attach: agenthome attach {id})");
         }
         Cmd::Stop { name } => {
             let (a, n) = cfg.instance(&name)?;
             launch::stop(&cfg, a, n)?;
-            println!("'{name}' leállítva");
+            println!("'{name}' stopped");
         }
         Cmd::Attach { name } => {
             let (a, n) = cfg.instance(&name)?;
@@ -178,20 +178,20 @@ fn run_cmd(path: &Path, cmd: Cmd) -> Result<()> {
             prompt,
         } => {
             let id = cfg.add_agent(&repo, &kind, name.as_deref(), prompt.as_deref())?;
-            println!("'{id}' létrehozva (indítás: agenthome start {id})");
+            println!("'{id}' created (start: agenthome start {id})");
         }
         Cmd::Rm { name } => {
             launch::stop_all(&cfg, cfg.agent(&name)?)?;
             cfg.remove_agent(&name)?;
-            println!("'{name}' törölve");
+            println!("'{name}' deleted");
         }
     }
     Ok(())
 }
 
-/// tmuxon kívül a TUI egy `agenthome` tmux sessionben indul újra (ha már van, oda csatlakozik),
-/// hogy az agentek mellette, oldalsó panelben nyíljanak. Csak hibánál tér vissza.
-// ponytail: fix "agenthome" session név, a tmux_prefix-től független.
+/// Outside tmux the TUI restarts inside an `agenthome` tmux session (attaching if one exists),
+/// so agents open beside it in a side pane. Returns only on error.
+// ponytail: fixed "agenthome" session name, independent of tmux_prefix.
 fn reexec_in_tmux(path: &Path) {
     use std::os::unix::process::CommandExt;
     let Ok(exe) = std::env::current_exe() else {
@@ -203,7 +203,7 @@ fn reexec_in_tmux(path: &Path) {
         .arg("--config")
         .arg(path)
         .exec();
-    eprintln!("tmux nem indítható ({err}), a TUI tmux nélkül fut");
+    eprintln!("cannot start tmux ({err}), the TUI runs without tmux");
 }
 
 fn attach(session: &str) -> Result<()> {
@@ -223,20 +223,18 @@ fn run_tui(path: PathBuf) -> Result<()> {
             app.tick()?;
             if let Some(session) = app.pending_attach.take() {
                 if tmux::inside_tmux() {
-                    // tmuxon belül oldalsó panelben nyílik, a TUI mellett.
+                    // inside tmux it opens in a side pane next to the TUI.
                     if let Err(e) = app.show(&session, true) {
                         app.message = Some((format!("{e:#}"), true));
                     }
                 } else {
-                    // A TUI felfüggesztése, amíg a felhasználó a tmux sessionben van.
+                    // Suspend the TUI while the user is in the tmux session.
                     disable_raw_mode()?;
                     execute!(std::io::stdout(), LeaveAlternateScreen)?;
                     let r = tmux::attach_blocking(&session);
                     enable_raw_mode()?;
                     execute!(std::io::stdout(), EnterAlternateScreen)?;
-                    terminal
-                        .clear()
-                        .context("a terminál nem állítható vissza")?;
+                    terminal.clear().context("cannot restore the terminal")?;
                     if let Err(e) = r {
                         app.message = Some((format!("{e:#}"), true));
                     }

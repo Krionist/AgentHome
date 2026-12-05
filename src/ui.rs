@@ -1,4 +1,4 @@
-//! Kirajzolás.
+//! Rendering.
 
 use crate::app::{App, Node, Step};
 use crate::config::{Agent, pretty};
@@ -31,18 +31,18 @@ pub fn draw(f: &mut Frame, app: &App) {
         );
     if let Some(err) = &app.load_error {
         let p = Paragraph::new(vec![
-            Line::from("A konfig nem tölthető be:".red().bold()),
+            Line::from("The config cannot be loaded:".red().bold()),
             Line::from(""),
             Line::from(err.as_str()),
             Line::from(""),
-            Line::from("Javítsd, majd nyomj R-t az újratöltéshez.".dark_gray()),
+            Line::from("Fix it, then press R to reload.".dark_gray()),
         ])
         .wrap(Wrap { trim: false })
         .block(block);
         f.render_widget(p, list_area);
     } else {
-        let c = app.config.as_ref().expect("betöltött konfig");
-        // Csoportsornál a hibát a saját error mezője adja, a többit a legfontosabb agent állapota.
+        let c = app.config.as_ref().expect("loaded config");
+        // For a group row the error comes from its own error field, the rest from the most important agent state.
         let group_mark = |err: bool, agents: &[&Agent]| {
             if err {
                 mark(State::Invalid)
@@ -79,7 +79,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                         Span::raw(""),
                         Span::raw(""),
                         Span::raw(""),
-                        Span::raw(format!("{run} fut")),
+                        Span::raw(format!("{run} running")),
                     ])
                 }
                 Node::Repo(pi, ri) => {
@@ -93,7 +93,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                         Span::raw(""),
                         Span::raw(""),
                         Span::raw(""),
-                        Span::raw(format!("{run} fut")),
+                        Span::raw(format!("{run} running")),
                     ])
                 }
                 Node::Agent(pi, ri, ai) => {
@@ -133,7 +133,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 Constraint::Length(8),
                 Constraint::Length(6),
                 Constraint::Length(9),
-                Constraint::Length(9),
+                Constraint::Length(11),
             ],
         )
         .block(block)
@@ -143,25 +143,25 @@ pub fn draw(f: &mut Frame, app: &App) {
         f.render_stateful_widget(table, list_area, &mut state);
     }
 
-    // Részletek
-    let err_line = |e: &str| Line::from(vec!["Hiba: ".red().bold(), Span::raw(e.to_string())]);
+    // Details
+    let err_line = |e: &str| Line::from(vec!["Error: ".red().bold(), Span::raw(e.to_string())]);
     let details = match (app.selected_node(), app.config.as_ref()) {
         (None, _) | (_, None) => vec![Line::from(
-            "Nincs projekt a konfigban ([[project]] a projects.toml-ban).".dark_gray(),
+            "No projects in the config ([[project]] in projects.toml).".dark_gray(),
         )],
         (Some(Node::Project(pi)), Some(c)) => {
             let p = &c.projects[pi];
             let mut lines: Vec<Line> = p.error.iter().map(|e| err_line(e)).collect();
             lines.push(Line::from(vec![
-                "Projekt: ".bold(),
+                "Project: ".bold(),
                 Span::raw(p.name.clone()),
             ]));
             lines.push(Line::from(vec![
-                "Fájl: ".bold(),
+                "File: ".bold(),
                 Span::raw(pretty(&p.file)),
             ]));
             lines.push(Line::from(vec![
-                "Repók: ".bold(),
+                "Repos: ".bold(),
                 Span::raw(p.repos.len().to_string()),
             ]));
             lines
@@ -169,19 +169,19 @@ pub fn draw(f: &mut Frame, app: &App) {
         (Some(Node::Repo(pi, ri)), Some(c)) => {
             let r = &c.projects[pi].repos[ri];
             let mut lines: Vec<Line> = r.error.iter().map(|e| err_line(e)).collect();
-            lines.push(Line::from(vec!["Repó: ".bold(), Span::raw(r.id.clone())]));
+            lines.push(Line::from(vec!["Repo: ".bold(), Span::raw(r.id.clone())]));
             lines.push(Line::from(vec![
-                "Mappa: ".bold(),
+                "Path: ".bold(),
                 Span::raw(pretty(&r.path)),
             ]));
             lines.push(Line::from(vec![
-                "Agentek: ".bold(),
+                "Agents: ".bold(),
                 Span::raw(r.agents.len().to_string()),
             ]));
             lines
         }
         (Some(Node::Agent(..) | Node::Instance(..)), Some(_)) => {
-            let (a, n) = app.selected_instance().expect("agent sor");
+            let (a, n) = app.selected_instance().expect("agent row");
             let mut lines = Vec::new();
             if !a.is_valid() {
                 lines.extend(a.errors.iter().map(|e| err_line(e)));
@@ -192,12 +192,12 @@ pub fn draw(f: &mut Frame, app: &App) {
             ]));
             let st = app.state(a, n);
             lines.push(Line::from(vec![
-                "Állapot: ".bold(),
+                "State: ".bold(),
                 Span::styled(st.label(), style(st)),
             ]));
             let role = match (&a.role, &a.role_file) {
                 (Some(r), _) => r.trim().lines().next().unwrap_or("").to_string(),
-                (None, Some(f)) => format!("(fájl) {f}"),
+                (None, Some(f)) => format!("(file) {f}"),
                 _ => "-".into(),
             };
             let list = |v: &Vec<String>| {
@@ -218,12 +218,12 @@ pub fn draw(f: &mut Frame, app: &App) {
                 },
             ]));
             lines.push(Line::from(vec![
-                "Skillek: ".bold(),
+                "Skills: ".bold(),
                 Span::raw(list(&a.skills)),
             ]));
             if let Some(p) = &a.permission_mode {
                 lines.push(Line::from(vec![
-                    "Engedély mód: ".bold(),
+                    "Permission mode: ".bold(),
                     Span::raw(p.clone()),
                 ]));
             }
@@ -233,7 +233,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     f.render_widget(
         Paragraph::new(details)
             .wrap(Wrap { trim: true })
-            .block(Block::default().borders(Borders::ALL).title(" Részletek ")),
+            .block(Block::default().borders(Borders::ALL).title(" Details ")),
         detail_area,
     );
 
@@ -250,18 +250,18 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
 
     let keys = [
-        ("h/l", "csuk/nyit"),
-        ("s", "indít"),
-        ("x", "leállít"),
-        ("r", "újraindít"),
-        ("⏎", "indít+csatlakozik"),
-        ("n", "új példány"),
+        ("h/l", "collapse/expand"),
+        ("s", "start"),
+        ("x", "stop"),
+        ("r", "restart"),
+        ("⏎", "start+attach"),
+        ("n", "new instance"),
         ("e", "editor"),
-        ("a", "új agent"),
-        ("d", "töröl"),
-        ("E", "típusok"),
-        ("R", "konfig újratöltés"),
-        ("q", "kilép"),
+        ("a", "new agent"),
+        ("d", "delete"),
+        ("E", "types"),
+        ("R", "reload config"),
+        ("q", "quit"),
     ];
     let mut spans = vec![Span::raw(" ")];
     for (k, d) in keys {
@@ -283,7 +283,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         f.render_widget(Clear, r);
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(format!(" Új agent: {} ", c.repo));
+            .title(format!(" New agent: {} ", c.repo));
         match c.step {
             Step::Type => {
                 let items: Vec<ListItem> =
@@ -299,9 +299,9 @@ pub fn draw(f: &mut Frame, app: &App) {
                 let cursor = |on: bool| if on { "▏" } else { "" };
                 f.render_widget(
                     Paragraph::new(vec![
-                        Line::from(format!("Típus:  {}", c.types[c.sel])),
+                        Line::from(format!("Type:   {}", c.types[c.sel])),
                         Line::from(format!(
-                            "Név:    {}{}",
+                            "Name:   {}{}",
                             c.name,
                             cursor(c.step == Step::Name)
                         )),
@@ -312,8 +312,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                         )),
                         Line::from(""),
                         Line::from(
-                            "Enter: tovább / létrehoz (a prompt lehet üres), Esc: mégse"
-                                .dark_gray(),
+                            "Enter: next / create (prompt may be empty), Esc: cancel".dark_gray(),
                         ),
                     ])
                     .wrap(Wrap { trim: false })
@@ -325,7 +324,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
 }
 
-/// Futó példányok száma (a további példányokkal együtt).
+/// Number of running instances (including additional ones).
 fn running(app: &App, agents: &[&Agent]) -> usize {
     agents
         .iter()

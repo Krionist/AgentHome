@@ -1,4 +1,4 @@
-//! Konfig: `projects.toml` → projektfájlok; `agents.toml` (típusok) + `agents.json` (létrehozott agentek).
+//! Config: `projects.toml` → project files; `agents.toml` (types) + `agents.json` (created agents).
 
 use crate::store::{self, Entry};
 use anyhow::{Context, Result, bail};
@@ -7,9 +7,9 @@ use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// MCP szerverek: név -> a Claude Code `mcpServers` bejegyzése, változatlanul továbbadva.
+/// MCP servers: name -> Claude Code `mcpServers` entry, passed through unchanged.
 pub type McpMap = BTreeMap<String, serde_json::Value>;
-/// Skillek: név -> mappa, amiben SKILL.md van.
+/// Skills: name -> directory containing SKILL.md.
 pub type SkillMap = BTreeMap<String, PathBuf>;
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
@@ -27,7 +27,7 @@ pub struct Settings {
     pub editor: String,
     #[serde(default)]
     pub editor_mode: EditorMode,
-    /// Grafikus editor (pl. `code`): nem tmuxban indul. Ha nincs megadva, a név alapján tippel.
+    /// GUI editor (e.g. `code`): not started in tmux. If unset, guessed from the name.
     pub editor_gui: Option<bool>,
     #[serde(default = "default_prefix")]
     pub tmux_prefix: String,
@@ -62,11 +62,11 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-/// Az `Agent` a típus klónja (`[[type]]` deserializál bele) + név + repó.
+/// Clone of the `Agent` type (`[[type]]` deserializes into it) + name + repo.
 pub struct Agent {
     pub name: String,
     pub role: Option<String>,
-    /// Relatív az `agents.toml` mappájához.
+    /// Relative to the `agents.toml` directory.
     pub role_file: Option<String>,
     #[serde(default)]
     pub mcp: Vec<String>,
@@ -76,16 +76,16 @@ pub struct Agent {
     pub permission_mode: Option<String>,
     #[serde(default)]
     pub extra_args: Vec<String>,
-    /// Az agent első promptja (az `agents.json`-ból).
+    /// The agent's first prompt (from `agents.json`).
     #[serde(skip)]
     pub prompt: Option<String>,
     pub editor: Option<String>,
     pub editor_gui: Option<bool>,
-    /// true: csak az itt megadott MCP-k töltődnek be (`--strict-mcp-config`).
+    /// true: only the MCPs listed here are loaded (`--strict-mcp-config`).
     #[serde(default = "default_true")]
     pub strict_mcp: bool,
 
-    /// `projekt/repo/agent`
+    /// `project/repo/agent`
     #[serde(skip)]
     pub id: String,
     /// Feloldott munkamappa.
@@ -93,19 +93,19 @@ pub struct Agent {
     pub dir: PathBuf,
     #[serde(skip)]
     role_path: Option<PathBuf>,
-    /// Az agent MCP szerverei (globális + repó, a repó nyer).
+    /// The agent's MCP servers (global + repo, repo wins).
     #[serde(skip)]
     pub mcp_servers: McpMap,
-    /// Az agent skilljei (globális + repó, a repó nyer).
+    /// The agent's skills (global + repo, repo wins).
     #[serde(skip)]
     pub skill_dirs: SkillMap,
-    /// Ellenőrzéskor talált hibák; hibás agent nem indítható.
+    /// Errors found during validation; an invalid agent cannot be started.
     #[serde(skip)]
     pub errors: Vec<String>,
 }
 
 impl Agent {
-    /// Példány azonosító: az 1. maga az agent (`p/r/dev`), a többi `p/r/dev~2`, `~3`, …
+    /// Instance id: the 1st is the agent itself (`p/r/dev`), the rest `p/r/dev~2`, `~3`, …
     pub fn instance_id(&self, n: u32) -> String {
         if n == 1 {
             self.id.clone()
@@ -118,14 +118,14 @@ impl Agent {
         self.errors.is_empty()
     }
 
-    /// A role szövege (inline vagy fájlból).
+    /// The role text (inline or from a file).
     pub fn role_text(&self) -> Result<Option<String>> {
         if let Some(r) = &self.role {
             return Ok(Some(r.trim().to_string()));
         }
         if let Some(p) = &self.role_path {
             let s = std::fs::read_to_string(p)
-                .with_context(|| format!("role_file nem olvasható: {}", p.display()))?;
+                .with_context(|| format!("role_file unreadable: {}", p.display()))?;
             return Ok(Some(s.trim().to_string()));
         }
         Ok(None)
@@ -136,24 +136,24 @@ pub struct Project {
     pub name: String,
     pub file: PathBuf,
     pub repos: Vec<Repo>,
-    /// Ha a projektfájl nem tölthető be (a repók ilyenkor üresek).
+    /// Set if the project file cannot be loaded (its repos are empty then).
     pub error: Option<String>,
 }
 
 pub struct Repo {
     pub name: String,
-    /// `projekt/repo`
+    /// `project/repo`
     pub id: String,
     pub path: PathBuf,
     pub agents: Vec<Agent>,
-    /// Ha a repó vagy az `agents.toml` nem tölthető be (az agentek ilyenkor üresek).
+    /// Set if the repo or `agents.toml` cannot be loaded (its agents are empty then).
     pub error: Option<String>,
 }
 
 pub struct Config {
     pub settings: Settings,
     pub projects: Vec<Project>,
-    /// Az `agents.toml` típusai (az `Agent` struct, még repó nélkül).
+    /// The types of `agents.toml` (the `Agent` struct, without a repo yet).
     pub types: Vec<Agent>,
     state_file: PathBuf,
 }
@@ -199,7 +199,7 @@ struct TypesFile {
     skills: BTreeMap<String, String>,
 }
 
-/// Betöltéshez szükséges, mindenhol ugyanaz.
+/// Needed for loading, the same everywhere.
 struct Ctx<'a> {
     types: &'a [Agent],
     entries: &'a [Entry],
@@ -208,9 +208,9 @@ struct Ctx<'a> {
 }
 
 fn read_toml<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("nem olvasható: {}", path.display()))?;
-    toml::from_str(&text).with_context(|| format!("hibás: {}", path.display()))
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("unreadable: {}", path.display()))?;
+    toml::from_str(&text).with_context(|| format!("invalid: {}", path.display()))
 }
 
 fn parent(path: &Path) -> &Path {
@@ -224,10 +224,10 @@ fn name_error(kind: &str, name: &str, seen: &mut HashSet<String>) -> Option<Stri
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
         Some(format!(
-            "érvénytelen {kind}név '{name}' (csak betű, szám, '-' és '_' lehet)"
+            "invalid {kind} name '{name}' (only letters, digits, '-' and '_' allowed)"
         ))
     } else if !seen.insert(name.to_string()) {
-        Some(format!("a(z) '{name}' {kind}név többször szerepel"))
+        Some(format!("{kind} name '{name}' appears more than once"))
     } else {
         None
     }
@@ -241,8 +241,8 @@ fn resolve_skills(base: &Path, skills: BTreeMap<String, String>) -> SkillMap {
 }
 
 impl Config {
-    /// Betölti a teljes fát. A `projects.toml`, az `agents.toml` és az `agents.json` hibája fatális,
-    /// a többi a fa adott szintjére kerül.
+    /// Loads the whole tree. An error in `projects.toml`, `agents.toml` or `agents.json` is fatal;
+    /// other errors are attached to their level of the tree.
     pub fn load(path: &Path) -> Result<Config> {
         Self::load_with(path, &state_dir().join("agents.json"))
     }
@@ -250,7 +250,7 @@ impl Config {
     pub(crate) fn load_with(path: &Path, state_file: &Path) -> Result<Config> {
         let raw: ProjectsFile = read_toml(path)?;
         if raw.settings.tmux_prefix.trim().is_empty() {
-            bail!("settings.tmux_prefix nem lehet üres");
+            bail!("settings.tmux_prefix must not be empty");
         }
         let base = parent(path);
         let types_file = types_path(path);
@@ -260,7 +260,7 @@ impl Config {
         let mut types = tf.types;
         let mut seen = HashSet::new();
         for t in &mut types {
-            if let Some(e) = name_error("típus", &t.name, &mut seen) {
+            if let Some(e) = name_error("type", &t.name, &mut seen) {
                 bail!("{}: {e}", types_file.display());
             }
             t.role_path = t.role_file.as_deref().map(|f| resolve(tdir, f));
@@ -283,7 +283,7 @@ impl Config {
                     repos: Vec::new(),
                     error: None,
                 };
-                p.error = name_error("projekt", &p.name, &mut seen);
+                p.error = name_error("project", &p.name, &mut seen);
                 if p.error.is_none() {
                     load_project(&mut p, &ctx);
                 }
@@ -308,23 +308,23 @@ impl Config {
     pub fn agent(&self, id: &str) -> Result<&Agent> {
         match self.agents().find(|a| a.id == id) {
             Some(a) => Ok(a),
-            None => bail!("nincs ilyen agent: {id} (formátum: projekt/repo/agent)"),
+            None => bail!("no such agent: {id} (format: project/repo/agent)"),
         }
     }
 
-    /// `projekt/repo/agent` vagy `projekt/repo/agent~N` → (agent, példány).
+    /// `project/repo/agent` or `project/repo/agent~N` → (agent, instance).
     pub fn instance(&self, id: &str) -> Result<(&Agent, u32)> {
         match id.split_once('~') {
             None => Ok((self.agent(id)?, 1)),
             Some((base, n)) => match n.parse() {
                 Ok(n) if n >= 1 => Ok((self.agent(base)?, n)),
-                _ => bail!("érvénytelen példányszám: {id}"),
+                _ => bail!("invalid instance number: {id}"),
             },
         }
     }
 
-    /// Új agent a repóhoz (`projekt/repo`), a megadott típusból; név alapból a típus neve.
-    /// Az `agents.json`-t írja, a `Config` nem frissül (újra kell tölteni). Visszaadja az azonosítót.
+    /// New agent for a repo (`project/repo`), from the given type; the name defaults to the type name.
+    /// Writes `agents.json`; `Config` is not updated (must be reloaded). Returns the id.
     pub fn add_agent(
         &self,
         repo_id: &str,
@@ -333,7 +333,7 @@ impl Config {
         prompt: Option<&str>,
     ) -> Result<String> {
         let Some((project, repo)) = repo_id.split_once('/') else {
-            bail!("érvénytelen repó: {repo_id} (formátum: projekt/repo)");
+            bail!("invalid repo: {repo_id} (format: project/repo)");
         };
         let repo_ok = self
             .projects
@@ -342,10 +342,10 @@ impl Config {
             .flat_map(|p| &p.repos)
             .any(|r| r.name == repo && r.error.is_none());
         if !repo_ok {
-            bail!("nincs ilyen (hibátlan) repó: {repo_id}");
+            bail!("no such (valid) repo: {repo_id}");
         }
         if !self.types.iter().any(|t| t.name == kind) {
-            bail!("nincs ilyen típus: {kind} (lásd: agents.toml)");
+            bail!("no such type: {kind} (see agents.toml)");
         }
         let name = name.unwrap_or(kind);
         let mut entries = store::load(&self.state_file)?;
@@ -371,26 +371,26 @@ impl Config {
         Ok(format!("{repo_id}/{name}"))
     }
 
-    /// Törli az agentet (`projekt/repo/agent`) az `agents.json`-ból. A futó példányokat nem állítja le.
+    /// Deletes the agent (`project/repo/agent`) from `agents.json`. Does not stop running instances.
     pub fn remove_agent(&self, id: &str) -> Result<()> {
         let Some((repo_id, name)) = id.rsplit_once('/') else {
-            bail!("érvénytelen agent: {id} (formátum: projekt/repo/agent)");
+            bail!("invalid agent: {id} (format: project/repo/agent)");
         };
         let mut entries = store::load(&self.state_file)?;
         let before = entries.len();
         entries.retain(|e| !(format!("{}/{}", e.project, e.repo) == repo_id && e.name == name));
         if entries.len() == before {
-            bail!("nincs ilyen agent: {id}");
+            bail!("no such agent: {id}");
         }
         store::save(&self.state_file, &entries)
     }
 
-    /// Az agent első példányának sessionje.
+    /// Session of the agent's first instance.
     pub fn session_name(&self, agent: &Agent) -> String {
         self.instance_session(agent, 1)
     }
 
-    // ponytail: "a-b/c" és "a/b-c" ugyanazt a session nevet adná; ritka, ha zavar, más elválasztó kell.
+    // ponytail: "a-b/c" and "a/b-c" would yield the same session name; rare, a different separator would be needed.
     pub fn instance_session(&self, agent: &Agent, n: u32) -> String {
         format!(
             "{}-{}",
@@ -418,7 +418,7 @@ fn load_project(p: &mut Project, ctx: &Ctx) {
             agents: Vec::new(),
             error: None,
         };
-        r.error = name_error("repó", &r.name, &mut seen);
+        r.error = name_error("repo", &r.name, &mut seen);
         if r.error.is_none()
             && let Err(e) = load_repo(&mut r, &p.name, ctx)
         {
@@ -428,10 +428,10 @@ fn load_project(p: &mut Project, ctx: &Ctx) {
     }
 }
 
-/// A repó agentjei az `agents.json` bejegyzéseiből épülnek: típus klónja + név + a repó útvonala.
+/// A repo's agents are built from the `agents.json` entries: clone of the type + name + repo path.
 fn load_repo(r: &mut Repo, project: &str, ctx: &Ctx) -> Result<()> {
     if !r.path.is_dir() {
-        bail!("a repó mappája nem létezik: {}", r.path.display());
+        bail!("the repo directory does not exist: {}", r.path.display());
     }
     let mut seen = HashSet::new();
     for e in ctx
@@ -442,12 +442,9 @@ fn load_repo(r: &mut Repo, project: &str, ctx: &Ctx) -> Result<()> {
         let mut a = match ctx.types.iter().find(|t| t.name == e.kind) {
             Some(t) => t.clone(),
             None => {
-                // ponytail: üres típus a hibás agentnek, hogy a fában látszódjon.
-                let mut a: Agent = toml::from_str("name = \"?\"").expect("minimális agent");
-                a.errors = vec![format!(
-                    "ismeretlen típus: '{}' (nincs az agents.toml-ban)",
-                    e.kind
-                )];
+                // ponytail: empty type for an invalid agent, so it shows up in the tree.
+                let mut a: Agent = toml::from_str("name = \"?\"").expect("minimal agent");
+                a.errors = vec![format!("unknown type: '{}' (not in agents.toml)", e.kind)];
                 a
             }
         };
@@ -465,26 +462,26 @@ fn validate(a: &mut Agent, seen: &mut HashSet<String>, mcp: &McpMap, skills: &Sk
     let mut errs = std::mem::take(&mut a.errors);
     errs.extend(name_error("agent", &a.name, seen));
     if a.role.is_some() && a.role_file.is_some() {
-        errs.push("a 'role' és 'role_file' közül csak egy adható meg".into());
+        errs.push("only one of 'role' and 'role_file' may be set".into());
     }
     if let Some(p) = &a.role_path
         && !p.is_file()
     {
-        errs.push(format!("a role_file nem létezik: {}", p.display()));
+        errs.push(format!("role_file does not exist: {}", p.display()));
     }
     for m in &a.mcp {
         match mcp.get(m) {
             Some(v) => {
                 a.mcp_servers.insert(m.clone(), v.clone());
             }
-            None => errs.push(format!("ismeretlen MCP: '{m}' (nincs [mcp.{m}] szekció)")),
+            None => errs.push(format!("unknown MCP: '{m}' (no [mcp.{m}] section)")),
         }
     }
     for s in &a.skills {
         match skills.get(s) {
-            None => errs.push(format!("ismeretlen skill: '{s}' (nincs a [skills] alatt)")),
+            None => errs.push(format!("unknown skill: '{s}' (not under [skills])")),
             Some(dir) if !dir.join("SKILL.md").is_file() => errs.push(format!(
-                "a '{s}' skill mappájában nincs SKILL.md: {}",
+                "skill '{s}' directory has no SKILL.md: {}",
                 dir.display()
             )),
             Some(dir) => {
@@ -495,7 +492,7 @@ fn validate(a: &mut Agent, seen: &mut HashSet<String>, mcp: &McpMap, skills: &Sk
     a.errors = errs;
 }
 
-/// `~` és környezeti változók kibontása.
+/// Expands `~` and environment variables.
 pub fn expand(p: &str) -> PathBuf {
     PathBuf::from(
         shellexpand::full(p)
@@ -504,12 +501,12 @@ pub fn expand(p: &str) -> PathBuf {
     )
 }
 
-/// Kibontás, majd a relatív útvonal `base`-hez képest (a `.` elemek nélkül).
+/// Expands, then resolves a relative path against `base` (without `.` components).
 pub fn resolve(base: &Path, p: &str) -> PathBuf {
     base.join(expand(p)).components().collect()
 }
 
-/// Megjelenítéshez: a home mappa `~`-ként.
+/// For display: the home directory as `~`.
 pub fn pretty(p: &Path) -> String {
     match p.strip_prefix(home()) {
         Ok(rest) => Path::new("~").join(rest).display().to_string(),
@@ -521,7 +518,7 @@ fn home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// `$XDG_CONFIG_HOME/agenthome/projects.toml`, alapból `~/.config/agenthome/projects.toml` (macOS-en is).
+/// `$XDG_CONFIG_HOME/agenthome/projects.toml`, default `~/.config/agenthome/projects.toml` (on macOS too).
 pub fn default_config_path() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -529,12 +526,12 @@ pub fn default_config_path() -> PathBuf {
         .join("agenthome/projects.toml")
 }
 
-/// A típusok fájlja: a `projects.toml` mellett.
+/// The types file: next to `projects.toml`.
 pub fn types_path(config: &Path) -> PathBuf {
     parent(config).join("agents.toml")
 }
 
-/// `$XDG_STATE_HOME/agenthome`, alapból `~/.local/state/agenthome`.
+/// `$XDG_STATE_HOME/agenthome`, default `~/.local/state/agenthome`.
 pub fn state_dir() -> PathBuf {
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -570,8 +567,8 @@ name = "shop"
 file = "shop.toml"
 
 [[project]]
-name = "hianyzik"
-file = "nincs.toml"
+name = "gone"
+file = "missing.toml"
 
 [[project]]
 name = "shop"
@@ -602,7 +599,7 @@ command = "npx"
 rev = "skills/rev"
 "#,
         );
-        write(&base.join("roles/dev.md"), "  Fejlesztő vagy.\n");
+        write(&base.join("roles/dev.md"), "  You are a developer.\n");
         write(&base.join("skills/rev/SKILL.md"), "---\nname: rev\n---\n");
         write(
             &base.join("shop.toml"),
@@ -613,7 +610,7 @@ path = "./be"
 
 [[repo]]
 name = "nodir"
-path = "nincs"
+path = "missing"
 "#,
         );
         std::fs::create_dir_all(base.join("be")).unwrap();
@@ -623,7 +620,7 @@ path = "nincs"
             r#"[
  {"name":"dev","type":"dev","project":"shop","repo":"be"},
  {"name":"b","type":"broken","project":"shop","repo":"be"},
- {"name":"u","type":"nincs","project":"shop","repo":"be"},
+ {"name":"u","type":"missing","project":"shop","repo":"be"},
  {"name":"dev","type":"dev","project":"shop","repo":"be"}
 ]"#,
         );
@@ -635,25 +632,25 @@ path = "nincs"
         let shop = &cfg.projects[0];
         assert!(shop.error.is_none(), "{:?}", shop.error);
         assert!(cfg.projects[1].error.is_some());
-        assert!(cfg.projects[2].error.is_some(), "duplikált projektnév");
-        assert!(shop.repos[1].error.is_some(), "hiányzó repó mappa");
+        assert!(cfg.projects[2].error.is_some(), "duplicate project name");
+        assert!(shop.repos[1].error.is_some(), "missing repo directory");
 
         let dev = cfg.agent("shop/be/dev").unwrap();
         assert!(dev.is_valid(), "{:?}", dev.errors);
         assert_eq!(dev.dir, base.join("be"));
         assert_eq!(dev.mcp_servers["gh"]["url"], "https://gh");
         assert_eq!(dev.skill_dirs["rev"], base.join("skills/rev"));
-        assert_eq!(dev.role_text().unwrap().unwrap(), "Fejlesztő vagy.");
+        assert_eq!(dev.role_text().unwrap().unwrap(), "You are a developer.");
 
         let agents = &shop.repos[0].agents;
         assert_eq!(agents.len(), 4);
         assert_eq!(agents[1].errors.len(), 1, "{:?}", agents[1].errors);
         assert!(
-            agents[2].errors[0].contains("típus"),
+            agents[2].errors[0].contains("type"),
             "{:?}",
             agents[2].errors
         );
-        assert!(!agents[3].is_valid(), "duplikált agentnév");
+        assert!(!agents[3].is_valid(), "duplicate agent name");
         assert_eq!(cfg.session_name(dev), "agenthome-shop-be-dev");
         assert_eq!(cfg.instance_session(dev, 3), "agenthome-shop-be-dev~3");
         let (a, n) = cfg.instance("shop/be/dev~3").unwrap();
@@ -668,7 +665,7 @@ path = "nincs"
         assert!(toml::from_str::<TypesFile>("[[type]]\nname='a'\nrol='typo'\n").is_err());
         assert!(
             toml::from_str::<TypesFile>("[[type]]\nname='a'\nworkdir='x'\n").is_err(),
-            "a workdir megszűnt: a repó adja"
+            "workdir removed: the repo provides it"
         );
     }
 
@@ -695,15 +692,15 @@ path = "nincs"
         );
         assert!(
             cfg.add_agent("shop/be", "dev", None, None).is_err(),
-            "duplikált név"
+            "duplicate name"
         );
         assert!(
-            cfg.add_agent("shop/be", "nincs", None, None).is_err(),
-            "ismeretlen típus"
+            cfg.add_agent("shop/be", "missing", None, None).is_err(),
+            "unknown type"
         );
         assert!(
             cfg.add_agent("shop/xx", "dev", None, None).is_err(),
-            "ismeretlen repó"
+            "unknown repo"
         );
         assert!(
             cfg.add_agent("shop/be", "dev", Some("bad name"), None)

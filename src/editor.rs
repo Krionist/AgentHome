@@ -1,4 +1,4 @@
-//! Editor megnyitása az agent munkamappájában, illetve az `agents.toml`-ra.
+//! Opens an editor in the agent's working directory, or on `agents.toml`.
 
 use crate::config::{Agent, Config, EditorMode, Settings};
 use crate::tmux;
@@ -13,7 +13,7 @@ const GUI_EDITORS: &[&str] = &[
 fn editor_cmd(editor: &str) -> Result<Vec<String>> {
     let cmd: Vec<String> = editor.split_whitespace().map(str::to_string).collect();
     if cmd.is_empty() {
-        bail!("az editor parancs üres");
+        bail!("the editor command is empty");
     }
     Ok(cmd)
 }
@@ -36,18 +36,18 @@ fn spawn_gui(cmd: &[String], dir: &Path) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .with_context(|| format!("nem indítható: {}", cmd[0]))?;
+        .with_context(|| format!("cannot start: {}", cmd[0]))?;
     Ok(())
 }
 
-/// Megnyitja az editort. Ha tmuxban nyílt meg, visszaadja a sessiont, amire át kell váltani.
+/// Opens the editor. If it opened inside tmux, returns the session to switch to.
 pub fn open(cfg: &Config, agent: &Agent) -> Result<Option<String>> {
     let editor = agent.editor.as_deref().unwrap_or(&cfg.settings.editor);
     let mut cmd = editor_cmd(editor)?;
     cmd.push(".".into());
     let workdir = &agent.dir;
     if !workdir.is_dir() {
-        bail!("a munkamappa nem létezik: {}", workdir.display());
+        bail!("working directory does not exist: {}", workdir.display());
     }
 
     if is_gui(&cmd[0], agent.editor_gui.or(cfg.settings.editor_gui)) {
@@ -64,7 +64,7 @@ pub fn open(cfg: &Config, agent: &Agent) -> Result<Option<String>> {
         return Ok(Some(session));
     }
 
-    // Az agent nem fut: külön editor session (ha már van, csak oda váltunk).
+    // Agent is not running: use a separate editor session (switch to it if it already exists).
     let edit_session = format!("{session}-edit");
     if !tmux::has_session(&edit_session) {
         tmux::new_session(&edit_session, workdir, &cmd)?;
@@ -72,7 +72,7 @@ pub fn open(cfg: &Config, agent: &Agent) -> Result<Option<String>> {
     Ok(Some(edit_session))
 }
 
-/// Egy fájl (az `agents.toml`) megnyitása; a `Settings` külön jön, hogy hibás konfignál is működjön.
+/// Opens a single file (`agents.toml`); `Settings` is passed separately so it works with a broken config too.
 pub fn open_file(settings: &Settings, file: &Path) -> Result<Option<String>> {
     let mut cmd = editor_cmd(&settings.editor)?;
     cmd.push(file.display().to_string());

@@ -1,113 +1,113 @@
 # AgentHome
 
-Rustban írt TUI előre definiált Claude Code agentek kezelésére. Minden agentnek saját
-szerepe (role), MCP szerverei, skilljei és munkamappája van, és a saját tmux sessionjében fut.
+A Rust TUI for managing predefined Claude Code agents. Each agent has its own
+role, MCP servers, skills and working directory, and runs in its own tmux session.
 
-## Konfig szerkezete
+## Config layout
 
 ```
 ~/.config/agenthome/projects.toml     [settings], [[project]]
-  └─ <projekt>.toml                   [[repo]] lista (név + útvonal)
-~/.config/agenthome/agents.toml       [[type]] agent-típusok, [mcp.*], [skills]
-~/.local/state/agenthome/agents.json  a létrehozott agentek (típus + repó + név), a program kezeli
+  └─ <project>.toml                   [[repo]] list (name + path)
+~/.config/agenthome/agents.toml       [[type]] agent types, [mcp.*], [skills]
+~/.local/state/agenthome/agents.json  created agents (type + repo + name), managed by the program
 ```
 
-Az agentet a TUI-ban hozod létre (repón `a`: típus, név, első prompt, mint `claude "prompt"`; a prompt lehet üres), vagy CLI-ből:
-`agenthome add shop/backend --type dev [--name x]`; törlés: `d` / `agenthome rm shop/backend/dev`.
-Az `E` az `agents.toml`-t nyitja az editorban (mentés után `R`).
+Create an agent in the TUI (`a` on a repo: type, name, first prompt like `claude "prompt"`; the prompt may be empty), or from the CLI:
+`agenthome add shop/backend --type dev [--name x]`; delete: `d` / `agenthome rm shop/backend/dev`.
+`E` opens `agents.toml` in the editor (press `R` after saving).
 
-Relatív útvonalak: a projektfájl a `projects.toml`-hoz, a repók a projektfájlhoz, a `role_file` és
-a skillek az `agents.toml`-hoz képest. Az agent azonosítója `projekt/repo/agent`, a tmux session
-neve `agenthome-projekt-repo-agent`; a munkamappa a repó útvonala.
-Példák: `examples/projects.toml`, `examples/project.toml`, `examples/agents.toml`.
+Relative paths: the project file is relative to `projects.toml`, repos to the project file, and `role_file` and
+skills to `agents.toml`. The agent id is `project/repo/agent`, the tmux session
+name is `agenthome-project-repo-agent`; the working directory is the repo path.
+Examples: `examples/projects.toml`, `examples/project.toml`, `examples/agents.toml`.
 
-## Követelmények
+## Requirements
 
 - tmux 3.x
 - Claude Code (`--append-system-prompt`, `--mcp-config`, `--strict-mcp-config`, `--plugin-dir`)
 - Linux / macOS, Rust 1.85+ (edition 2024)
 
-## Telepítés
+## Installation
 
 ```sh
 cargo install --path .
 mkdir -p ~/.config/agenthome
-cp examples/projects.toml examples/agents.toml ~/.config/agenthome/   # majd szerkeszd
+cp examples/projects.toml examples/agents.toml ~/.config/agenthome/   # then edit
 ```
 
-## Használat
+## Usage
 
 ```
 agenthome                       # TUI
-agenthome add shop/backend --type dev [--name x] [--prompt "..."]   # új agent a repóhoz
-agenthome rm shop/backend/dev           # agent törlése (leállítja)
-agenthome list                          # projektek, repók, agentek állapottal, hibákkal
-agenthome start shop/backend/dev        # indítás tmuxban
-agenthome start shop/backend/dev --dry-run   # csak kiírja a claude parancsot
-agenthome spawn shop/backend/dev        # új példány: shop/backend/dev~2, ~3, …
-agenthome stop shop/backend/dev~2       # a többi parancs is elfogad példányt (~N)
+agenthome add shop/backend --type dev [--name x] [--prompt "..."]   # new agent for the repo
+agenthome rm shop/backend/dev           # delete an agent (stops it)
+agenthome list                          # projects, repos, agents with state and errors
+agenthome start shop/backend/dev        # start in tmux
+agenthome start shop/backend/dev --dry-run   # only print the claude command
+agenthome spawn shop/backend/dev        # new instance: shop/backend/dev~2, ~3, …
+agenthome stop shop/backend/dev~2       # the other commands accept an instance too (~N)
 agenthome attach shop/backend/dev
-agenthome edit shop/backend/dev         # editor az agent mappájában
-agenthome --config <projects.toml> ...  # másik konfig
+agenthome edit shop/backend/dev         # editor in the agent's directory
+agenthome --config <projects.toml> ...  # another config
 ```
 
-TUI billentyűk: `j`/`k` vagy nyilak mozgás, `h`/`l` (←/→) csuk/nyit, `Enter` projekten
-vagy repón csuk/nyit, agenten csatlakozik (ha nem fut, előbb elindítja), `s` indít, `x` leállít (y/n), `n` új példány a kijelölt agentből, `r` újraindít
-(konfig újraolvasással), `e` editor, `a` új agent a repóhoz, `d` agent törlése (y/n), `E` agents.toml szerkesztése, `R` konfig újratöltés, `q` kilép.
-Kilépéskor az agentek tovább futnak; a TUI újraindításkor megtalálja őket.
+TUI keys: `j`/`k` or arrows move, `h`/`l` (←/→) collapse/expand, `Enter` on a project
+or repo collapses/expands, on an agent attaches (starting it first if not running), `s` start, `x` stop (y/n), `n` new instance of the selected agent, `r` restart
+(re-reading the config), `e` editor, `a` new agent for the repo, `d` delete agent (y/n), `E` edit agents.toml, `R` reload config, `q` quit.
+Agents keep running on quit; the TUI finds them again when restarted.
 
-Csatlakozás:
-- **tmuxon belül:** az agent a TUI melletti jobb oldali panelben nyílik meg (beágyazott tmux kliens),
-  a fókusz átkerül oda. Másik agenten `Enter` ugyanabban a panelben vált; nyitott panelnél a
-  `j`/`k` mozgás automatikusan követi a kijelölt futó agentet (a fókusz a TUI-ban marad).
-  Fókuszváltás: `prefix ←/→`. Az agent leállításakor a panel bezáródik.
-- **tmuxon kívül:** a TUI felfüggeszti magát, és `prefix d` (leválás) után visszatér.
+Attaching:
+- **inside tmux:** the agent opens in a pane to the right of the TUI (nested tmux client),
+  and focus moves there. `Enter` on another agent switches within the same pane; with the pane open,
+  `j`/`k` automatically follows the selected running agent (focus stays in the TUI).
+  Switch focus: `prefix ←/→`. Stopping the agent closes the pane.
+- **outside tmux:** the TUI suspends itself and returns after `prefix d` (detach).
 
-## Mit kap az agent indításkor
+## What the agent gets at launch
 
-| Mit | Hogyan |
+| What | How |
 |---|---|
 | Role | `--append-system-prompt "<role>"` |
-| MCP | generált `mcp.json` → `--mcp-config=<fájl>` (+ `--strict-mcp-config`, ha `strict_mcp = true`, ez az alap) |
-| Skillek | generált plugin mappa, `skills/` alatt symlinkekkel → `--plugin-dir <mappa>` |
-| Munkamappa | `tmux new-session -c <workdir>` |
-| Egyéb | `--model`, `--permission-mode`, `-n <név>`, `extra_args` |
-| Állapotjelzés | generált `settings.json` hookokkal → `--settings <fájl>` |
+| MCP | generated `mcp.json` → `--mcp-config=<file>` (+ `--strict-mcp-config` if `strict_mcp = true`, the default) |
+| Skills | generated plugin dir with symlinks under `skills/` → `--plugin-dir <dir>` |
+| Working dir | `tmux new-session -c <workdir>` |
+| Other | `--model`, `--permission-mode`, `-n <name>`, `extra_args` |
+| Status | generated `settings.json` with hooks → `--settings <file>` |
 
-## Példányok
+## Instances
 
-Egy agentből több példány is futhat (`n` a TUI-ban, vagy `agenthome spawn`). A példányok
-azonos role/MCP/skill beállítással, saját tmux sessionben (`…-dev~2`) és saját állapotfájllal
-futnak; a fában az agent alatt látszanak, és ugyanúgy csatlakozhatsz hozzájuk, leállíthatod
-vagy újraindíthatod őket. A konfig nem változik; a példányokat a futó tmux sessionökből olvassa.
+An agent can have several instances running (`n` in the TUI, or `agenthome spawn`). Instances
+share the same role/MCP/skill setup and run in their own tmux session (`…-dev~2`) with their own
+status file; they appear under the agent in the tree, and you can attach to, stop or
+restart them the same way. The config does not change; instances are read from the running tmux sessions.
 
-## Állapotjelzés
+## Status indicators
 
-Indításkor az agent a saját hookjai mellé kap néhány AgentHome hookot (`SessionStart`,
-`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Notification`, `Stop`). Ezek a rejtett
-`agenthome hook <fájl>` parancsot hívják, ami a `status` fájlba írja az állapotot:
+At launch the agent gets a few AgentHome hooks alongside its own hooks (`SessionStart`,
+`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Notification`, `Stop`). These call the hidden
+`agenthome hook <file>` command, which writes the state to the `status` file:
 
-| Jel | Állapot | Mikor |
+| Mark | State | When |
 |---|---|---|
-| `!` | vár rád | engedélykérés, `AskUserQuestion` |
-| `●` | dolgozik | prompt elküldve, eszközhasználat |
-| `✓` | kész | a válasz befejeződött (`Stop`) |
-| `○` zöld | tétlen | elindult, még nem kapott promptot |
-| `○` szürke | áll | nincs tmux session |
+| `!` | blocked | permission request, `AskUserQuestion` |
+| `●` | working | prompt sent, tool use |
+| `✓` | done | the response finished (`Stop`) |
+| `○` green | idle | started, no prompt received yet |
+| `○` gray | stopped | no tmux session |
 
-Projekt- és repósoron a gyerekek közül a legfontosabb állapot látszik (vár rád > dolgozik > kész).
-Esc-es megszakítás után nincs `Stop` esemény, így a „dolgozik” a következő promptig megmarad.
+Project and repo rows show the most important state among their children (blocked > working > done).
+After an Esc interrupt there is no `Stop` event, so "working" stays until the next prompt.
 
-A generált fájlok helye: `~/.local/state/agenthome/<projekt>/<repo>/<agent>/` (`$XDG_STATE_HOME`), minden
-indításkor újragenerálva. A skill plugin neve `agenthome-<agent>`, így a skillek
-`agenthome-<agent>:<skill>` néven jelennek meg a Claude Code-ban.
+Generated files live in `~/.local/state/agenthome/<project>/<repo>/<agent>/` (`$XDG_STATE_HOME`), regenerated on
+every launch. The skill plugin is named `agenthome-<agent>`, so skills
+appear in Claude Code as `agenthome-<agent>:<skill>`.
 
-## Fejlesztés
+## Development
 
 ```sh
 cargo test
 cargo clippy
 ```
 
-Modulok: `config.rs` (konfig + ellenőrzés), `launch.rs` (fájlgenerálás, claude parancs,
-start/stop), `tmux.rs`, `editor.rs`, `app.rs` (állapot, billentyűk), `ui.rs` (kirajzolás).
+Modules: `config.rs` (config + validation), `launch.rs` (file generation, claude command,
+start/stop), `tmux.rs`, `editor.rs`, `app.rs` (state, keys), `ui.rs` (rendering).

@@ -1,5 +1,5 @@
-# Projektfájl: a projekt repói. A relatív útvonalak ehhez a fájlhoz képest értendők.
-# Az agentek típusai: agents.toml (lásd: examples/agents.toml)
+# Project file: the project's repos. Relative paths are relative to this file.
+# Agent types live in agents.toml (see examples/agents.toml)
 
 [[repo]]
 name = "backend"

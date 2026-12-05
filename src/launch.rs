@@ -1,4 +1,4 @@
-//! Az indításhoz szükséges fájlok (mcp.json, plugin mappa) és a `claude` parancs összeállítása.
+//! Files needed for launch (mcp.json, plugin dir) and assembly of the `claude` command.
 
 use crate::config::{Agent, Config, state_dir};
 use crate::tmux;
@@ -9,7 +9,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// Az agent állapota; a sorrend a fontosság (a csoportsor a legfontosabbat mutatja).
+/// Agent state; the order is by importance (a group row shows the most important).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum State {
     Invalid,
@@ -21,7 +21,7 @@ pub enum State {
 }
 
 impl State {
-    /// Az agent `n`. példányának állapota. `running`: a futó tmux sessionök neve.
+    /// State of the agent's instance `n`. `running`: names of running tmux sessions.
     pub fn of(cfg: &Config, agent: &Agent, n: u32, running: &HashSet<String>) -> State {
         if !agent.is_valid() {
             return State::Invalid;
@@ -39,12 +39,12 @@ impl State {
 
     pub fn label(self) -> &'static str {
         match self {
-            State::Invalid => "hibás",
-            State::Stopped => "áll",
-            State::Idle => "tétlen",
-            State::Done => "kész",
-            State::Working => "dolgozik",
-            State::Blocked => "vár rád",
+            State::Invalid => "invalid",
+            State::Stopped => "stopped",
+            State::Idle => "idle",
+            State::Done => "done",
+            State::Working => "working",
+            State::Blocked => "blocked",
         }
     }
 }
@@ -53,12 +53,12 @@ fn agent_dir(agent: &Agent, n: u32) -> PathBuf {
     state_dir().join(agent.instance_id(n))
 }
 
-/// Ide írják a hookok a példány állapotát (`working`, `blocked`, `done`, `idle`).
+/// Hooks write the instance state here (`working`, `blocked`, `done`, `idle`).
 pub fn status_file(agent: &Agent, n: u32) -> PathBuf {
     agent_dir(agent, n).join("status")
 }
 
-/// A futó további példányok (2, 3, …) sorszáma, növekvő sorrendben. Az 1. példányt nem tartalmazza.
+/// Numbers of the running extra instances (2, 3, …), ascending. Excludes instance 1.
 pub fn extra_instances(cfg: &Config, agent: &Agent, running: &HashSet<String>) -> Vec<u32> {
     let prefix = format!("{}~", cfg.session_name(agent));
     let mut v: Vec<u32> = running
@@ -70,35 +70,35 @@ pub fn extra_instances(cfg: &Config, agent: &Agent, running: &HashSet<String>) -
     v
 }
 
-/// Elindítja az agent `n`. példányát a saját tmux sessionjében. Visszaadja a session nevét.
+/// Starts instance `n` of the agent in its own tmux session. Returns the session name.
 pub fn start(cfg: &Config, agent: &Agent, n: u32) -> Result<String> {
     let session = cfg.instance_session(agent, n);
     if tmux::has_session(&session) {
-        bail!("a(z) '{}' már fut ({session})", agent.instance_id(n));
+        bail!("'{}' is already running ({session})", agent.instance_id(n));
     }
     let cmd = prepare(cfg, agent, n)?;
     tmux::new_session(&session, &agent.dir, &cmd)?;
     Ok(session)
 }
 
-/// Új példány a legkisebb szabad sorszámmal (2-től). Visszaadja a sorszámot és a sessiont.
+/// New instance with the lowest free number (from 2). Returns the number and the session.
 pub fn spawn(cfg: &Config, agent: &Agent) -> Result<(u32, String)> {
     let n = (2..)
         .find(|&n| !tmux::has_session(&cfg.instance_session(agent, n)))
-        .expect("van szabad sorszám");
+        .expect("a free number exists");
     Ok((n, start(cfg, agent, n)?))
 }
 
-/// Leállítja a példány tmux sessionjét (és az esetleges külön editor sessiont nem bántja).
+/// Stops the instance's tmux session (leaves any separate editor session alone).
 pub fn stop(cfg: &Config, agent: &Agent, n: u32) -> Result<()> {
     let session = cfg.instance_session(agent, n);
     if !tmux::has_session(&session) {
-        bail!("a(z) '{}' nem fut", agent.instance_id(n));
+        bail!("'{}' is not running", agent.instance_id(n));
     }
     tmux::kill_session(&session)
 }
 
-/// Leállítja az agent összes futó példányát (az 1. és a ~N-eket); ha nem fut egy sem, nem hiba.
+/// Stops all running instances of the agent (the 1st and the ~N ones); not an error if none is running.
 pub fn stop_all(cfg: &Config, agent: &Agent) -> Result<()> {
     let extra = extra_instances(cfg, agent, &tmux::sessions());
     for n in std::iter::once(1).chain(extra) {
@@ -109,7 +109,7 @@ pub fn stop_all(cfg: &Config, agent: &Agent) -> Result<()> {
     Ok(())
 }
 
-/// Legenerálja a példány fájljait a state mappába, és visszaadja a teljes parancsot (program + argumentumok).
+/// Generates the instance's files in the state dir and returns the full command (program + arguments).
 pub fn prepare(cfg: &Config, agent: &Agent, n: u32) -> Result<Vec<String>> {
     prepare_in(cfg, agent, n, &agent_dir(agent, n))
 }
@@ -117,16 +117,16 @@ pub fn prepare(cfg: &Config, agent: &Agent, n: u32) -> Result<Vec<String>> {
 pub fn prepare_in(cfg: &Config, agent: &Agent, n: u32, dir: &Path) -> Result<Vec<String>> {
     if !agent.is_valid() {
         bail!(
-            "a(z) '{}' agent hibás: {}",
+            "agent '{}' is invalid: {}",
             agent.name,
             agent.errors.join("; ")
         );
     }
-    fs::create_dir_all(dir).with_context(|| format!("nem hozható létre: {}", dir.display()))?;
+    fs::create_dir_all(dir).with_context(|| format!("cannot create: {}", dir.display()))?;
 
     let mut cmd = vec![cfg.settings.claude_bin.clone()];
 
-    let _ = fs::remove_file(dir.join("status")); // régi állapot ne látszódjon
+    let _ = fs::remove_file(dir.join("status")); // don't show stale state
     cmd.push("--settings".into());
     cmd.push(write_settings(dir)?.display().to_string());
 
@@ -137,10 +137,10 @@ pub fn prepare_in(cfg: &Config, agent: &Agent, n: u32, dir: &Path) -> Result<Vec
         cmd.push(role);
     }
 
-    // MCP: mindig generálunk mcp.json-t, így strict módban üres lista = nincs MCP.
+    // MCP: always generate mcp.json, so in strict mode an empty list = no MCP.
     let mcp_path = write_mcp_json(agent, dir)?;
     if !agent.mcp.is_empty() || agent.strict_mcp {
-        // `=` alak, mert a --mcp-config több értéket is elnyelne.
+        // `=` form, because --mcp-config would swallow multiple values.
         cmd.push(format!("--mcp-config={}", mcp_path.display()));
     }
     if agent.strict_mcp {
@@ -164,16 +164,16 @@ pub fn prepare_in(cfg: &Config, agent: &Agent, n: u32, dir: &Path) -> Result<Vec
     cmd.push(agent.instance_id(n));
     cmd.extend(agent.extra_args.iter().cloned());
     if let Some(p) = &agent.prompt {
-        // `--`: a `-`-lel kezdődő prompt se értelmeződjön kapcsolóként.
+        // `--`: so a prompt starting with `-` is not parsed as a flag.
         cmd.push("--".into());
         cmd.push(p.clone());
     }
     Ok(cmd)
 }
 
-/// Claude Code beállítás az állapotjelző hookokkal (a felhasználó saját hookjai mellé töltődik).
+/// Claude Code settings with the status hooks (loaded alongside the user's own hooks).
 fn write_settings(dir: &Path) -> Result<PathBuf> {
-    let exe = std::env::current_exe().context("az agenthome útvonala nem állapítható meg")?;
+    let exe = std::env::current_exe().context("cannot determine the agenthome path")?;
     let command = format!(
         "{} hook {}",
         sh_quote(&exe.display().to_string()),
@@ -197,7 +197,7 @@ fn write_settings(dir: &Path) -> Result<PathBuf> {
         &path,
         serde_json::to_string_pretty(&json!({ "hooks": hooks }))?,
     )
-    .with_context(|| format!("nem írható: {}", path.display()))?;
+    .with_context(|| format!("not writable: {}", path.display()))?;
     Ok(path)
 }
 
@@ -205,8 +205,8 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// A hook esemény (stdin JSON) alapján az új állapot; `None`: marad a régi.
-// ponytail: Esc-es megszakításkor nincs Stop esemény, ilyenkor "dolgozik" marad a következő promptig.
+/// New state based on the hook event (stdin JSON); `None`: keep the old one.
+// ponytail: no Stop event on an Esc interrupt, so it stays "working" until the next prompt.
 fn hook_state(input: &serde_json::Value) -> Option<&'static str> {
     let field = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("");
     match field("hook_event_name") {
@@ -224,7 +224,7 @@ fn hook_state(input: &serde_json::Value) -> Option<&'static str> {
     }
 }
 
-/// `agenthome hook <fájl>`: a Claude Code hook belépési pontja. Soha nem hibázik, hogy ne zavarja az agentet.
+/// `agenthome hook <file>`: entry point of the Claude Code hook. Never fails, so it doesn't disturb the agent.
 pub fn hook(file: &Path) {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
@@ -243,16 +243,16 @@ fn write_mcp_json(agent: &Agent, dir: &Path) -> Result<PathBuf> {
         &path,
         serde_json::to_string_pretty(&json!({ "mcpServers": agent.mcp_servers }))?,
     )
-    .with_context(|| format!("nem írható: {}", path.display()))?;
+    .with_context(|| format!("not writable: {}", path.display()))?;
     Ok(path)
 }
 
-/// Ideiglenes plugin mappa, a kiválasztott skillek symlinkjeivel. Skillek nélkül törli és `None`.
+/// Temporary plugin dir with symlinks to the selected skills. Without skills it deletes it and returns `None`.
 fn write_plugin_dir(agent: &Agent, dir: &Path) -> Result<Option<PathBuf>> {
     let plugin = dir.join("plugin");
     if plugin.exists() {
         fs::remove_dir_all(&plugin)
-            .with_context(|| format!("nem törölhető: {}", plugin.display()))?;
+            .with_context(|| format!("cannot delete: {}", plugin.display()))?;
     }
     if agent.skills.is_empty() {
         return Ok(None);
@@ -271,7 +271,7 @@ fn write_plugin_dir(agent: &Agent, dir: &Path) -> Result<Option<PathBuf>> {
     for (s, target) in &agent.skill_dirs {
         let target = target.canonicalize().unwrap_or_else(|_| target.clone());
         symlink(&target, &skills_dir.join(s))
-            .with_context(|| format!("symlink hiba: {}", target.display()))?;
+            .with_context(|| format!("symlink error: {}", target.display()))?;
     }
     Ok(Some(plugin))
 }
@@ -283,7 +283,7 @@ fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
 
 #[cfg(not(unix))]
 fn symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::other("csak Linux / macOS támogatott"))
+    Err(std::io::Error::other("only Linux / macOS supported"))
 }
 
 #[cfg(test)]
@@ -308,7 +308,7 @@ mod tests {
             r#"
 [[type]]
 name = "be"
-role = "Te egy \"idézett\"\nfejlesztő vagy."
+role = "You are a \"quoted\"\ndeveloper."
 mcp = ["pg"]
 skills = ["rev"]
 model = "opus"
@@ -335,7 +335,7 @@ rev = "skills/rev"
         assert_eq!(cmd[0], "claude");
         assert_eq!(cmd[1], "--settings");
         assert_eq!(cmd[3], "--append-system-prompt");
-        assert!(cmd[4].contains("\"idézett\""));
+        assert!(cmd[4].contains("\"quoted\""));
         assert!(cmd.contains(&"--strict-mcp-config".to_string()));
         assert!(cmd.contains(&"--plugin-dir".to_string()));
         assert!(cmd.contains(&"p/r/be".to_string()));
@@ -354,7 +354,7 @@ rev = "skills/rev"
             .unwrap();
         assert!(hook_cmd.contains(" hook '") && hook_cmd.ends_with("/status'"));
 
-        // újragenerálás is működik (a régi symlinkek törlődnek)
+        // regeneration works too (old symlinks are removed)
         let cmd2 = prepare_in(&cfg, a, 2, &state).unwrap();
         assert!(cmd2.contains(&"p/r/be~2".to_string()));
         let running: HashSet<String> = [
