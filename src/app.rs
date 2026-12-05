@@ -226,6 +226,8 @@ pub struct App {
     pub quit: bool,
     /// Set when a tmux session must be entered (outside tmux the main loop handles it).
     pub pending_attach: Option<String>,
+    /// Ctrl+E in the task form: main suspends the TUI and calls `external_edit`.
+    pub pending_edit: bool,
     /// The bottom view pane (inside tmux), if open.
     viewer: Option<String>,
     last_refresh: Instant,
@@ -321,6 +323,7 @@ impl App {
             fixed_today: None,
             quit: false,
             pending_attach: None,
+            pending_edit: false,
             viewer: None,
             last_refresh: Instant::now(),
             state_mtime: None,
@@ -868,7 +871,12 @@ impl App {
         };
         match (f.field, k.code) {
             (_, KeyCode::Esc) => return,
-            (_, KeyCode::Char(ch)) => text.push(ch),
+            (TaskField::Description, KeyCode::Char('e'))
+                if k.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.pending_edit = true;
+            }
+            (_, KeyCode::Char(ch)) if !k.modifiers.contains(KeyModifiers::CONTROL) => text.push(ch),
             (_, KeyCode::Backspace) => {
                 text.pop();
             }
@@ -922,6 +930,36 @@ impl App {
             _ => {}
         }
         self.task_form = Some(f);
+    }
+
+    /// Edits the open task form's description in `$VISUAL`/`$EDITOR` (blocking; the caller has
+    /// suspended the TUI).
+    pub fn external_edit(&mut self) {
+        let Some(f) = self.task_form.as_mut() else {
+            return;
+        };
+        let file = std::env::temp_dir().join(format!("agenthome-desc-{}.md", std::process::id()));
+        let r = (|| -> Result<String> {
+            std::fs::write(&file, &f.description)?;
+            let ed = ["VISUAL", "EDITOR"]
+                .iter()
+                .find_map(|v| std::env::var(v).ok().filter(|e| !e.trim().is_empty()))
+                .unwrap_or_else(|| "vi".into());
+            let mut w = ed.split_whitespace();
+            let st = std::process::Command::new(w.next().unwrap_or("vi"))
+                .args(w)
+                .arg(&file)
+                .status()?;
+            if !st.success() {
+                return Err(anyhow!("the editor exited with {st}"));
+            }
+            Ok(std::fs::read_to_string(&file)?)
+        })();
+        let _ = std::fs::remove_file(&file);
+        match r {
+            Ok(t) => f.description = t.trim_end().to_string(),
+            Err(e) => self.message = Some((format!("{e:#}"), true)),
+        }
     }
 
     /// `t` / `m` / `>` / `<` / `p` on a task: plans the top-level task (day, priority).

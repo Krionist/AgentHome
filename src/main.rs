@@ -442,6 +442,14 @@ fn run_tui(path: PathBuf, prefs: prefs::Prefs, warning: Option<String>) -> Resul
         while !app.quit {
             terminal.draw(|f| ui::draw(f, &app))?;
             app.tick()?;
+            if std::mem::take(&mut app.pending_edit) {
+                disable_raw_mode()?;
+                execute!(std::io::stdout(), LeaveAlternateScreen)?;
+                app.external_edit();
+                enable_raw_mode()?;
+                execute!(std::io::stdout(), EnterAlternateScreen)?;
+                terminal.clear().context("cannot restore the terminal")?;
+            }
             if let Some(session) = app.pending_attach.take() {
                 if tmux::inside_tmux() {
                     // inside tmux it opens in a bottom pane below the TUI.

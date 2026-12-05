@@ -131,10 +131,9 @@ pub fn draw(f: &mut Frame, app: &App) {
                         Span::raw(format!("{run} running")),
                     ])
                 }
-                Node::ReposHeader(_) => Row::new(vec![
-                    Span::raw(""),
-                    Span::raw("  Repos").dark_gray().bold(),
-                ]),
+                Node::ReposHeader(_) => {
+                    Row::new(vec![Span::raw(""), Span::raw("  Repos").dark_gray().bold()])
+                }
                 Node::ProjectAgent(pi, ai) => agent_row(app, &c.projects[pi].agents[ai], 1, "    "),
                 Node::ProjectInstance(pi, ai, n) => {
                     agent_row(app, &c.projects[pi].agents[ai], n, "    ")
@@ -586,7 +585,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
 
     if let Some(t) = &app.task_form {
-        let r = centered(f.area(), 72, 8);
+        let r = centered(f.area(), 90, 18);
         f.render_widget(Clear, r);
         let cursor = |on: bool| if on { "▏" } else { "" };
         let title = match (t.edit, t.parent) {
@@ -599,26 +598,44 @@ pub fn draw(f: &mut Frame, app: &App) {
                 t.project
             ),
         };
+        let inner = Block::default().borders(Borders::ALL).title(title);
+        let body = inner.inner(r);
+        f.render_widget(inner, r);
+        let [title_a, desc_a, help_a] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .areas(body);
         f.render_widget(
-            Paragraph::new(vec![
-                Line::from(format!(
-                    "Title:       {}{}",
-                    t.title,
-                    cursor(t.field == TaskField::Title)
-                )),
-                Line::from(format!(
-                    "Description: {}{}",
-                    t.description,
-                    cursor(t.field == TaskField::Description)
-                )),
-                Line::from(""),
-                Line::from(
-                    "Enter: next / save (description may be empty), Esc: cancel".dark_gray(),
+            Paragraph::new(format!(
+                "Title: {}{}",
+                t.title,
+                cursor(t.field == TaskField::Title)
+            )),
+            title_a,
+        );
+        let on = t.field == TaskField::Description;
+        f.render_widget(
+            Paragraph::new(format!("{}{}", t.description, cursor(on)))
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" Description ")
+                        .border_style(if on {
+                            Style::new().cyan()
+                        } else {
+                            Style::new()
+                        }),
                 ),
-            ])
-            .wrap(Wrap { trim: false })
-            .block(Block::default().borders(Borders::ALL).title(title)),
-            r,
+            desc_a,
+        );
+        f.render_widget(
+            Paragraph::new(
+                "Enter: next / save, Ctrl+E: edit description in $EDITOR, Esc: cancel".dark_gray(),
+            ),
+            help_a,
         );
     }
 
