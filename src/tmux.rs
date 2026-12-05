@@ -70,17 +70,17 @@ pub fn inside_tmux() -> bool {
     std::env::var_os("TMUX").is_some_and(|v| !v.is_empty())
 }
 
-/// Side view: a pane opened to the right of `pane`, running a nested client attached to the session.
+/// Bottom view: a pane opened below `pane`, running a nested client attached to the session.
 /// Focus stays on the calling pane. Returns the new pane's id.
-// ponytail: fixed 65% width; can move to settings if needed.
+// ponytail: fixed 60% height; can move to settings if needed.
 pub fn open_viewer(pane: &str, session: &str) -> Result<String> {
     let target = exact(session);
     let out = run(&[
         "split-window",
-        "-h",
+        "-v",
         "-d",
         "-l",
-        "65%",
+        "60%",
         "-t",
         pane,
         "-P",
@@ -97,7 +97,7 @@ pub fn open_viewer(pane: &str, session: &str) -> Result<String> {
     Ok(out.trim().to_string())
 }
 
-/// Switches the side view's nested client to another session (the client name is the pane's tty).
+/// Switches the bottom view's nested client to another session (the client name is the pane's tty).
 pub fn viewer_switch(pane: &str, session: &str) -> Result<()> {
     let tty = run(&["display-message", "-p", "-t", pane, "#{pane_tty}"])?;
     run(&["switch-client", "-c", tty.trim(), "-t", &exact(session)]).map(|_| ())

@@ -57,7 +57,7 @@ pub struct App {
     pub quit: bool,
     /// Set when a tmux session must be entered (outside tmux the main loop handles it).
     pub pending_attach: Option<String>,
-    /// The side view pane (inside tmux), if open.
+    /// The bottom view pane (inside tmux), if open.
     viewer: Option<String>,
     last_refresh: Instant,
 }
@@ -200,7 +200,7 @@ impl App {
         self.selected = self.selected.min(self.rows().len().saturating_sub(1));
     }
 
-    /// Shows the session in the side view (opens it if missing). `focus`: focus moves there.
+    /// Shows the session in the bottom view (opens it if missing). `focus`: focus moves there.
     pub fn show(&mut self, session: &str, focus: bool) -> Result<()> {
         let viewer = match self.viewer.take().filter(|p| tmux::pane_alive(p)) {
             Some(p) => {
@@ -219,7 +219,7 @@ impl App {
         Ok(())
     }
 
-    /// If the side view is open, switches to the selected running agent (without focus).
+    /// If the bottom view is open, switches to the selected running agent (without focus).
     fn follow(&mut self) {
         if self.viewer.is_none() {
             return;

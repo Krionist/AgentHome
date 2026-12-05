@@ -57,10 +57,10 @@ repo collapses/expands, on an agent attaches (starting it first if not running),
 Agents keep running on quit; the TUI finds them again when restarted.
 
 Attaching:
-- **inside tmux:** the agent opens in a pane to the right of the TUI (nested tmux client),
+- **inside tmux:** the agent opens in a pane below the TUI (nested tmux client),
   and focus moves there. `Enter` on another agent switches within the same pane; with the pane open,
   `j`/`k` automatically follows the selected running agent (focus stays in the TUI).
-  Switch focus: `prefix ←/→`. Stopping the agent closes the pane.
+  Switch focus: `prefix ↑/↓`. Stopping the agent closes the pane.
 - **outside tmux:** the TUI suspends itself and returns after `prefix d` (detach).
 
 ## What the agent gets at launch

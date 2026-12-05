@@ -190,7 +190,7 @@ fn run_cmd(path: &Path, cmd: Cmd) -> Result<()> {
 }
 
 /// Outside tmux the TUI restarts inside an `agenthome` tmux session (attaching if one exists),
-/// so agents open beside it in a side pane. Returns only on error.
+/// so agents open below it in a bottom pane. Returns only on error.
 // ponytail: fixed "agenthome" session name, independent of tmux_prefix.
 fn reexec_in_tmux(path: &Path) {
     use std::os::unix::process::CommandExt;
@@ -223,7 +223,7 @@ fn run_tui(path: PathBuf) -> Result<()> {
             app.tick()?;
             if let Some(session) = app.pending_attach.take() {
                 if tmux::inside_tmux() {
-                    // inside tmux it opens in a side pane next to the TUI.
+                    // inside tmux it opens in a bottom pane below the TUI.
                     if let Err(e) = app.show(&session, true) {
                         app.message = Some((format!("{e:#}"), true));
                     }
