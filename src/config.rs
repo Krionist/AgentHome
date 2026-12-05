@@ -320,6 +320,58 @@ impl Config {
         }
     }
 
+    /// Új agent a repóhoz (`projekt/repo`), a megadott típusból; név alapból a típus neve.
+    /// Az `agents.json`-t írja, a `Config` nem frissül (újra kell tölteni). Visszaadja az azonosítót.
+    pub fn add_agent(&self, repo_id: &str, kind: &str, name: Option<&str>) -> Result<String> {
+        let Some((project, repo)) = repo_id.split_once('/') else {
+            bail!("érvénytelen repó: {repo_id} (formátum: projekt/repo)");
+        };
+        let repo_ok = self
+            .projects
+            .iter()
+            .filter(|p| p.name == project)
+            .flat_map(|p| &p.repos)
+            .any(|r| r.name == repo && r.error.is_none());
+        if !repo_ok {
+            bail!("nincs ilyen (hibátlan) repó: {repo_id}");
+        }
+        if !self.types.iter().any(|t| t.name == kind) {
+            bail!("nincs ilyen típus: {kind} (lásd: agents.toml)");
+        }
+        let name = name.unwrap_or(kind);
+        let mut entries = store::load(&self.state_file)?;
+        let mut seen: HashSet<String> = entries
+            .iter()
+            .filter(|e| e.project == project && e.repo == repo)
+            .map(|e| e.name.clone())
+            .collect();
+        if let Some(e) = name_error("agent", name, &mut seen) {
+            bail!("{e}");
+        }
+        entries.push(Entry {
+            name: name.into(),
+            kind: kind.into(),
+            project: project.into(),
+            repo: repo.into(),
+        });
+        store::save(&self.state_file, &entries)?;
+        Ok(format!("{repo_id}/{name}"))
+    }
+
+    /// Törli az agentet (`projekt/repo/agent`) az `agents.json`-ból. A futó példányokat nem állítja le.
+    pub fn remove_agent(&self, id: &str) -> Result<()> {
+        let Some((repo_id, name)) = id.rsplit_once('/') else {
+            bail!("érvénytelen agent: {id} (formátum: projekt/repo/agent)");
+        };
+        let mut entries = store::load(&self.state_file)?;
+        let before = entries.len();
+        entries.retain(|e| !(format!("{}/{}", e.project, e.repo) == repo_id && e.name == name));
+        if entries.len() == before {
+            bail!("nincs ilyen agent: {id}");
+        }
+        store::save(&self.state_file, &entries)
+    }
+
     /// Az agent első példányának sessionje.
     pub fn session_name(&self, agent: &Agent) -> String {
         self.instance_session(agent, 1)
@@ -600,5 +652,38 @@ path = "nincs"
             toml::from_str::<TypesFile>("[[type]]\nname='a'\nworkdir='x'\n").is_err(),
             "a workdir megszűnt: a repó adja"
         );
+    }
+
+    #[test]
+    fn add_and_remove_agent() {
+        let base = tmp("add");
+        write(
+            &base.join("projects.toml"),
+            "[[project]]\nname = \"shop\"\nfile = \"shop.toml\"\n",
+        );
+        write(&base.join("agents.toml"), "[[type]]\nname = \"dev\"\n");
+        write(
+            &base.join("shop.toml"),
+            "[[repo]]\nname = \"be\"\npath = \"./be\"\n",
+        );
+        std::fs::create_dir_all(base.join("be")).unwrap();
+        let (p, s) = (base.join("projects.toml"), base.join("state/agents.json"));
+        let load = || Config::load_with(&p, &s).unwrap();
+
+        let cfg = load();
+        assert_eq!(cfg.add_agent("shop/be", "dev", None).unwrap(), "shop/be/dev");
+        assert!(cfg.add_agent("shop/be", "dev", None).is_err(), "duplikált név");
+        assert!(cfg.add_agent("shop/be", "nincs", None).is_err(), "ismeretlen típus");
+        assert!(cfg.add_agent("shop/xx", "dev", None).is_err(), "ismeretlen repó");
+        assert!(cfg.add_agent("shop/be", "dev", Some("bad name")).is_err());
+        cfg.add_agent("shop/be", "dev", Some("dev2")).unwrap();
+
+        let cfg = load();
+        assert_eq!(cfg.agents().count(), 2);
+        cfg.remove_agent("shop/be/dev").unwrap();
+        let cfg = load();
+        assert_eq!(cfg.agents().count(), 1);
+        assert!(cfg.remove_agent("shop/be/dev").is_err());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }
