@@ -710,7 +710,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
 
     if app.help {
-        const HELP: &[(&str, &str)] = &[
+        let help: &[(&str, &str)] = &[
             ("Navigation", ""),
             ("j / k, ↓ / ↑", "move"),
             ("Tab / Shift+Tab", "switch project tab"),
@@ -799,14 +799,11 @@ pub fn draw(f: &mut Frame, app: &App) {
                 "q / Esc",
                 "quit (agents keep running; Esc clears an active filter first)",
             ),
-            (
-                "tmux",
-                "prefix ↑/↓ moves focus between the TUI and the agent pane",
-            ),
+            ("tmux", tmux_help(app.open_mode())),
         ];
         let area = f.area();
         let w = 112.min(area.width);
-        let h = (HELP.len() as u16 + 4).min(area.height);
+        let h = (help.len() as u16 + 4).min(area.height);
         let r = Rect::new(
             area.x + (area.width - w) / 2,
             area.y + (area.height - h) / 2,
@@ -814,7 +811,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             h,
         );
         f.render_widget(Clear, r);
-        let mut lines: Vec<Line> = HELP
+        let mut lines: Vec<Line> = help
             .iter()
             .map(|(k, d)| {
                 if d.is_empty() {
@@ -837,7 +834,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Some(m) = &app.settings {
         let area = f.area();
         let w = 72.min(area.width);
-        let h = 10.min(area.height);
+        let h = 11.min(area.height);
         let r = Rect::new(
             area.x + (area.width - w) / 2,
             area.y + (area.height - h) / 2,
@@ -891,16 +888,19 @@ pub fn draw(f: &mut Frame, app: &App) {
             ),
             _ => file,
         };
+        let mode = app.open_mode();
         let mut lines = vec![
             Line::from(file),
             headroom,
             Line::from(editor),
             Line::from(viewer),
+            Line::from(format!("Open mode: {} ({})", mode.name(), mode.describe())),
         ];
         lines[m.sel] = std::mem::take(&mut lines[m.sel]).patch_style(hl);
         lines.push(Line::from(""));
         lines.push(Line::from(
-            "Editor and viewer apply at once; Headroom for agents started afterwards.".dark_gray(),
+            "Editor, viewer and open mode apply at once; Headroom for agents started afterwards."
+                .dark_gray(),
         ));
         lines.push(Line::from(
             if m.editing.is_some() {
@@ -914,6 +914,15 @@ pub fn draw(f: &mut Frame, app: &App) {
             Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" Settings ")),
             r,
         );
+    }
+}
+
+/// The tmux line of the `?` help for the current open mode.
+pub fn tmux_help(mode: prefs::OpenMode) -> &'static str {
+    match mode {
+        prefs::OpenMode::Popup => "prefix d closes the popup (back to the TUI)",
+        prefs::OpenMode::Window => "prefix n/p/w switch windows (back to the TUI)",
+        prefs::OpenMode::Pane => "prefix ↑/↓ moves focus between the TUI and the agent pane",
     }
 }
 
@@ -1316,6 +1325,14 @@ fn mark(s: State) -> Span<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tmux_help_line_depends_on_mode() {
+        use prefs::OpenMode::*;
+        assert!(tmux_help(Popup).contains("closes the popup"));
+        assert!(tmux_help(Window).contains("switch windows"));
+        assert!(tmux_help(Pane).contains("moves focus"));
+    }
 
     fn has(keys: &[(&str, &str)], k: &str) -> bool {
         keys.iter().any(|(key, _)| *key == k)

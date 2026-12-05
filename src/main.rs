@@ -452,10 +452,11 @@ fn run_tui(path: PathBuf, prefs: prefs::Prefs, warning: Option<String>) -> Resul
             }
             if let Some(session) = app.pending_attach.take() {
                 if tmux::inside_tmux() {
-                    // inside tmux it opens in a bottom pane below the TUI.
+                    // Inside tmux: popup, window or bottom pane, by the open mode (a popup blocks here).
                     if let Err(e) = app.show(&session, true) {
                         app.message = Some((format!("{e:#}"), true));
                     }
+                    terminal.clear().context("cannot restore the terminal")?;
                 } else {
                     // Suspend the TUI while the user is in the tmux session.
                     disable_raw_mode()?;

@@ -6,6 +6,46 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// How agents, the editor and the Markdown viewer are shown when the TUI runs inside tmux.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OpenMode {
+    /// Floating tmux popup over the TUI (closed with `<prefix> d`).
+    #[default]
+    Popup,
+    /// A tmux window of the TUI's own session.
+    Window,
+    /// A pane below the TUI.
+    Pane,
+}
+
+impl OpenMode {
+    /// The next mode in the settings cycle: popup, window, pane, popup.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Popup => Self::Window,
+            Self::Window => Self::Pane,
+            Self::Pane => Self::Popup,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Popup => "popup",
+            Self::Window => "window",
+            Self::Pane => "pane",
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Popup => "floating window, close with <prefix> d",
+            Self::Window => "own tmux window",
+            Self::Pane => "bottom split",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Prefs {
@@ -18,6 +58,9 @@ pub struct Prefs {
     /// Markdown viewer command for task results; unset: the first of glow, mdcat, bat, less on `PATH`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub viewer: Option<String>,
+    /// How sessions are opened inside tmux; unset = popup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_mode: Option<OpenMode>,
 }
 
 pub const HEADROOM_MISSING: &str = "headroom not found, starting plain claude";
@@ -151,6 +194,7 @@ mod tests {
             headroom: true,
             editor: Some("hx -w".into()),
             viewer: Some("glow -p".into()),
+            open_mode: Some(OpenMode::Window),
         };
         p.save_to(&f).unwrap();
         assert_eq!(load_from(&f).unwrap(), p);
@@ -167,11 +211,43 @@ mod tests {
             "old file without editor"
         );
         assert!(old.viewer.is_none(), "old file without viewer");
+        assert!(old.open_mode.is_none(), "old file without open_mode");
         let json = serde_json::to_string(&Prefs::default()).unwrap();
         assert!(!json.contains("viewer"), "None is not written: {json}");
+        assert!(!json.contains("open_mode"), "None is not written: {json}");
         std::fs::write(&f, "not json").unwrap();
         assert!(load_from(&f).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn open_mode_serde_and_cycle() {
+        let get = |j: &str| serde_json::from_str::<Prefs>(j).map(|p| p.open_mode);
+        assert_eq!(
+            get(r#"{"open_mode":"popup"}"#).unwrap(),
+            Some(OpenMode::Popup)
+        );
+        assert_eq!(
+            get(r#"{"open_mode":"window"}"#).unwrap(),
+            Some(OpenMode::Window)
+        );
+        assert_eq!(
+            get(r#"{"open_mode":"pane"}"#).unwrap(),
+            Some(OpenMode::Pane)
+        );
+        assert_eq!(get("{}").unwrap(), None, "missing = None");
+        assert!(get(r#"{"open_mode":"Popup"}"#).is_err(), "lowercase only");
+        assert_eq!(OpenMode::default(), OpenMode::Popup);
+        let json = serde_json::to_string(&Prefs {
+            open_mode: Some(OpenMode::Pane),
+            ..Prefs::default()
+        })
+        .unwrap();
+        assert!(json.contains(r#""open_mode":"pane""#), "{json}");
+        let m = OpenMode::Popup;
+        assert_eq!(m.next(), OpenMode::Window);
+        assert_eq!(m.next().next(), OpenMode::Pane);
+        assert_eq!(m.next().next().next(), m);
     }
 
     #[test]

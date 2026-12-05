@@ -69,12 +69,19 @@ followed by those agents, then a `Repos` header and the repos with their agents.
 collapsed; the `Repos` header is not selectable (navigation skips it).
 Agents keep running on quit; the TUI finds them again when restarted.
 
-Attaching:
-- **inside tmux:** the agent opens in a pane below the TUI (nested tmux client),
-  and focus moves there. `Enter` on another agent switches within the same pane; with the pane open,
-  `j`/`k` automatically follows the selected running agent (focus stays in the TUI).
-  Switch focus: `prefix ↑/↓`. While the pane is open, the TUI hides the details panel and key help to save space. Stopping the agent closes the pane.
-- **outside tmux:** the TUI suspends itself and returns after `prefix d` (detach).
+Attaching (inside tmux, by the **Open mode** setting, `S`; default `popup`). The same mode applies to agents
+(`Enter`, `n`, start after creating), the editor (`Enter` on a repo/project, `E`) and the Markdown viewer (`o`):
+- **popup:** a floating window (92% of the screen) over the TUI with a nested tmux client. Close it with
+  `<prefix> d` (detach; the prefix is your tmux `prefix`, e.g. `C-a`); the title shows it. The TUI cannot be used while
+  the popup is open, and it is redrawn when the popup closes.
+- **window:** a new tmux window `ah:<session>` in the TUI's own tmux session, full screen (an existing one is reused).
+  Return with the normal tmux window keys; the status line tells which (`<prefix> <window index>` or `<prefix> w`).
+  The window closes by itself when the agent stops or you detach. Needs tmux window management; no key bindings are added.
+- **pane:** a pane below the TUI (60%, nested client) and focus moves there. `Enter` on another agent switches
+  within the same pane; with the pane open, `j`/`k` follows the selected running agent (focus stays in the TUI).
+  Switch focus: `prefix ↑/↓`. While the pane is open, the TUI hides the details panel and key help to save space.
+  Stopping the agent closes the pane.
+- **outside tmux:** the TUI suspends itself and returns after `prefix d` (detach); the mode does not matter.
 
 ## Settings
 
@@ -92,6 +99,10 @@ Attaching:
 - **Markdown viewer**: opens a task's result (`o` on a task). Empty = automatic: the first of `glow`, `mdcat`,
   `bat`, `less` found on `PATH`. Same validation as the editor command; applies immediately; stored as `viewer`
   in `prefs.json` (left out when unset). See Tasks below.
+
+- **Open mode**: `popup` (default), `window` or `pane`, see Attaching above. Enter/Space cycles
+  popup, window, pane; applies immediately; stored as `open_mode` in `prefs.json` (left out when unset).
+  Leaving `pane` closes the bottom pane.
 
 Headroom applies to agents started afterwards; running agents are not touched.
 

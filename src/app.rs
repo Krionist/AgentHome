@@ -1,7 +1,7 @@
 //! TUI state and key handling.
 
 use crate::config::{self, Agent, Config, Settings, types_path};
-use crate::prefs::{self, Prefs};
+use crate::prefs::{self, OpenMode, Prefs};
 use crate::tasks::{self, DayGroup, Priority, Status, Task};
 use crate::{editor, launch, tmux};
 use anyhow::{Result, anyhow};
@@ -164,7 +164,7 @@ pub struct Assign {
 
 /// State of the settings popup.
 pub struct SettingsMenu {
-    /// 0 = config file, 1 = Headroom, 2 = editor command, 3 = Markdown viewer.
+    /// 0 = config file, 1 = Headroom, 2 = editor command, 3 = Markdown viewer, 4 = open mode.
     pub sel: usize,
     /// Text being typed for the config file, editor or viewer row.
     pub editing: Option<String>,
@@ -612,15 +612,29 @@ impl App {
         Ok(r)
     }
 
-    /// Shows the session in the bottom view (opens it if missing). `focus`: focus moves there.
+    /// How sessions are opened inside tmux (default: popup).
+    pub fn open_mode(&self) -> OpenMode {
+        self.prefs.open_mode.unwrap_or_default()
+    }
+
+    /// Opens the session according to the open mode. `focus`: focus moves there (pane mode).
+    /// A popup blocks until it is closed.
     pub fn show(&mut self, session: &str, focus: bool) -> Result<()> {
+        let mode = self.open_mode();
+        if mode != OpenMode::Pane {
+            let own = tmux::own_pane().ok_or_else(|| anyhow!("TMUX_PANE not set"))?;
+            if let Some(m) = tmux::open_session(mode, &own, session, session)? {
+                self.info(m);
+            }
+            return Ok(());
+        }
         let viewer = match self.viewer.take().filter(|p| tmux::pane_alive(p)) {
             Some(p) => {
                 tmux::viewer_switch(&p, session)?;
                 p
             }
             None => {
-                let own = tmux::own_pane().ok_or_else(|| anyhow::anyhow!("TMUX_PANE not set"))?;
+                let own = tmux::own_pane().ok_or_else(|| anyhow!("TMUX_PANE not set"))?;
                 tmux::open_viewer(&own, session)?
             }
         };
@@ -633,7 +647,7 @@ impl App {
 
     /// If the bottom view is open, switches to the selected running agent (without focus).
     fn follow(&mut self) {
-        if self.viewer.is_none() {
+        if self.viewer.is_none() || self.open_mode() != OpenMode::Pane {
             return;
         }
         let Some(s) = self
@@ -1543,11 +1557,12 @@ impl App {
             KeyCode::Esc => return,
             KeyCode::Char('j' | 'k') | KeyCode::Down | KeyCode::Up => {
                 s.sel = if matches!(k.code, KeyCode::Char('j') | KeyCode::Down) {
-                    (s.sel + 1) % 4
+                    (s.sel + 1) % 5
                 } else {
-                    (s.sel + 3) % 4
+                    (s.sel + 4) % 5
                 }
             }
+            KeyCode::Enter | KeyCode::Char(' ') if s.sel == 4 => self.cycle_open_mode(),
             KeyCode::Enter | KeyCode::Char(' ') if s.sel != 1 => {
                 if k.code == KeyCode::Enter {
                     s.editing = Some(match s.sel {
@@ -1596,6 +1611,24 @@ impl App {
         self.reload();
         self.info("Editor command saved");
         Ok(())
+    }
+
+    /// Switches to the next open mode (saved, applies at once). Leaving pane mode closes the bottom pane.
+    fn cycle_open_mode(&mut self) {
+        let old = self.prefs.open_mode;
+        let new = self.open_mode().next();
+        self.prefs.open_mode = Some(new);
+        if let Err(e) = self.prefs.save() {
+            self.prefs.open_mode = old;
+            self.message = Some((format!("{e:#}"), true));
+            return;
+        }
+        if new != OpenMode::Pane
+            && let Some(p) = self.viewer.take()
+        {
+            let _ = tmux::kill_pane(&p);
+        }
+        self.info(format!("Open mode: {}", new.name()));
     }
 
     /// Validates and saves the Markdown viewer command (empty = automatic). Takes effect at once.
@@ -2756,6 +2789,41 @@ mod task_tests {
     }
 
     #[test]
+    fn settings_open_mode_row_cycles_and_saves() {
+        let (mut app, base) = app("open-mode");
+        // Never touch the real prefs.json.
+        config::STATE_DIR_OVERRIDE.with(|o| *o.borrow_mut() = Some(base.join("state")));
+        assert_eq!(app.open_mode(), OpenMode::Popup, "default");
+        press(&mut app, KeyCode::Char('S'));
+        press(&mut app, KeyCode::Char('k')); // wraps to the last row
+        assert_eq!(app.settings.as_ref().unwrap().sel, 4);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.open_mode(), OpenMode::Window);
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.open_mode(), OpenMode::Pane);
+        assert!(app.settings.as_ref().unwrap().editing.is_none());
+        let saved = prefs::load_from(&base.join("state/prefs.json")).unwrap();
+        assert_eq!(saved.open_mode, Some(OpenMode::Pane));
+        // Leaving pane mode forgets the bottom pane.
+        app.viewer = Some("%9".into());
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.open_mode(), OpenMode::Popup);
+        assert!(!app.viewer_open());
+        config::STATE_DIR_OVERRIDE.with(|o| *o.borrow_mut() = None);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn follow_only_in_pane_mode() {
+        let (mut app, base) = app("follow-mode");
+        app.viewer = Some("%9".into());
+        app.prefs.open_mode = Some(OpenMode::Popup);
+        app.follow(); // would try tmux (an error in tests) if it did anything
+        assert!(app.message.is_none());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn settings_viewer_row_validates_and_cancels() {
         let (mut app, base) = app("viewer-setting");
         press(&mut app, KeyCode::Char('S'));
@@ -2763,9 +2831,12 @@ mod task_tests {
             press(&mut app, KeyCode::Char('j'));
         }
         assert_eq!(app.settings.as_ref().unwrap().sel, 3);
+        press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Char('j')); // wraps to the first row
         assert_eq!(app.settings.as_ref().unwrap().sel, 0);
-        press(&mut app, KeyCode::Char('k')); // and back to the viewer
+        for _ in 0..2 {
+            press(&mut app, KeyCode::Char('k')); // and back to the viewer
+        }
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.settings.as_ref().unwrap().editing.as_deref(), Some(""));
         type_str(&mut app, "no-such-viewer-xyz");
