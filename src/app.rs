@@ -236,9 +236,18 @@ impl App {
         }
     }
 
+    /// True while the bottom agent pane is open; the UI shrinks to give it room.
+    pub fn viewer_open(&self) -> bool {
+        self.viewer.is_some()
+    }
+
     pub fn refresh(&mut self) {
         self.running = tmux::sessions();
         self.last_refresh = Instant::now();
+        // The bottom pane may have been closed (e.g. the agent stopped); forget it.
+        if self.viewer.as_ref().is_some_and(|p| !tmux::pane_alive(p)) {
+            self.viewer = None;
+        }
         // After an instance row disappears, the selection must not point past the end of the list.
         self.selected = self.selected.min(self.rows().len().saturating_sub(1));
     }

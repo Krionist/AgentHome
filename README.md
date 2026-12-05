@@ -60,7 +60,7 @@ Attaching:
 - **inside tmux:** the agent opens in a pane below the TUI (nested tmux client),
   and focus moves there. `Enter` on another agent switches within the same pane; with the pane open,
   `j`/`k` automatically follows the selected running agent (focus stays in the TUI).
-  Switch focus: `prefix ↑/↓`. Stopping the agent closes the pane.
+  Switch focus: `prefix ↑/↓`. While the pane is open, the TUI hides the details panel and key help to save space. Stopping the agent closes the pane.
 - **outside tmux:** the TUI suspends itself and returns after `prefix d` (detach).
 
 ## What the agent gets at launch

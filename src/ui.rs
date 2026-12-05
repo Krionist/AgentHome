@@ -13,12 +13,15 @@ use ratatui::widgets::{
 
 pub fn draw(f: &mut Frame, app: &App) {
     let tabs_h = u16::from(app.config.is_some());
+    // Compact mode: with the bottom agent pane open, hide the details panel and the key help.
+    let compact = app.viewer_open();
+    let (detail_h, help_h) = if compact { (0, 0) } else { (9, 1) };
     let [tabs_area, list_area, detail_area, msg_area, help_area] = Layout::vertical([
         Constraint::Length(tabs_h),
         Constraint::Min(5),
-        Constraint::Length(9),
+        Constraint::Length(detail_h),
         Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(help_h),
     ])
     .areas(f.area());
 
