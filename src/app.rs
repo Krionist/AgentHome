@@ -119,6 +119,22 @@ pub struct DayForm {
     pub fresh: bool,
 }
 
+/// State of the one-line filter popup.
+pub struct FilterForm {
+    pub input: String,
+}
+
+/// State of the dependencies popup of a top-level task.
+pub struct DepsForm {
+    pub task: u32,
+    /// The other non-archived top-level tasks of the project (shown rows).
+    pub items: Vec<u32>,
+    pub checked: HashSet<u32>,
+    pub sel: usize,
+    /// Existing dependencies that are not listed (archived): kept on save.
+    keep: Vec<u32>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AssignStep {
     /// Pick an existing agent (or `+ New agent…`, the last item).
@@ -180,6 +196,12 @@ pub struct App {
     pub day_form: Option<DayForm>,
     /// The assign-task popup, if open.
     pub assigning: Option<Assign>,
+    /// The filter popup, if open.
+    pub filter_form: Option<FilterForm>,
+    /// The dependencies popup, if open.
+    pub deps_form: Option<DepsForm>,
+    /// Active Tasks filter (not persisted; empty: none). Always valid for `tasks::parse_filter`.
+    pub filter: String,
     /// Id of the task to delete, awaiting confirmation.
     pub confirm_delete_task: Option<u32>,
     /// All tasks (from `tasks.json`).
@@ -279,6 +301,9 @@ impl App {
             task_form: None,
             day_form: None,
             assigning: None,
+            filter_form: None,
+            deps_form: None,
+            filter: String::new(),
             confirm_delete_task: None,
             tasks: Vec::new(),
             tasks_path,
@@ -334,11 +359,13 @@ impl App {
             if self.day_collapsed(&p.name, g, &members) {
                 continue;
             }
+            let filter = self.parsed_filter();
             for t in members {
                 v.push(Node::Task(pi, t.id));
                 if !self.collapsed.contains(&task_key(t.id)) {
                     v.extend(
-                        tasks::children(&self.tasks, t.id)
+                        filter
+                            .visible_children(&self.tasks, t)
                             .into_iter()
                             .map(|c| Node::Task(pi, c.id)),
                     );
@@ -353,11 +380,17 @@ impl App {
         self.fixed_today.unwrap_or_else(tasks::today)
     }
 
-    /// The visible (non-empty) day groups of the project's top-level tasks.
+    fn parsed_filter(&self) -> tasks::Filter {
+        tasks::parse_filter(&self.filter).unwrap_or_default()
+    }
+
+    /// The visible (non-empty) day groups of the project's top-level tasks (filter applied).
     fn day_groups(&self, project: &str) -> Vec<(DayGroup, Vec<&Task>)> {
+        let filter = self.parsed_filter();
         let tops = tasks::top_level(&self.tasks, project)
             .into_iter()
             .filter(|t| self.show_archived || !t.archived)
+            .filter(|t| filter.shows(&self.tasks, t))
             .collect();
         tasks::group_tasks(&self.tasks, tops, self.today())
     }
@@ -986,6 +1019,132 @@ impl App {
         self.day_form = Some(f);
     }
 
+    /// `/`: opens the filter popup (prefilled with the current filter).
+    fn open_filter(&mut self) {
+        self.filter_form = Some(FilterForm {
+            input: self.filter.clone(),
+        });
+    }
+
+    fn on_filter_key(&mut self, mut f: FilterForm, k: KeyEvent) {
+        match k.code {
+            KeyCode::Esc => return,
+            KeyCode::Char(ch) => f.input.push(ch),
+            KeyCode::Backspace => {
+                f.input.pop();
+            }
+            KeyCode::Enter => {
+                let text = f.input.split_whitespace().collect::<Vec<_>>().join(" ");
+                if let Err(e) = tasks::parse_filter(&text) {
+                    self.message = Some((format!("{e:#}"), true));
+                    self.filter_form = Some(f);
+                    return;
+                }
+                let node = self.selected_node();
+                self.filter = text;
+                if self.filter.is_empty() {
+                    self.info("Filter cleared");
+                } else {
+                    self.info(format!("Filter: {}", self.filter));
+                }
+                self.keep_selection(node);
+                return;
+            }
+            _ => {}
+        }
+        self.filter_form = Some(f);
+    }
+
+    /// After the visible rows changed: select `node` again if it is still there, else the Tasks header.
+    fn keep_selection(&mut self, node: Option<Node>) {
+        match node.filter(|n| self.rows().contains(n)) {
+            Some(n) => self.select(n),
+            None => self.select(Node::TasksHeader(self.tab)),
+        }
+        self.clamp_selected();
+    }
+
+    /// `D` on a task: opens the dependencies popup.
+    fn open_deps(&mut self, node: Option<Node>) {
+        let Some(Node::Task(_, id)) = node else {
+            self.message = Some(("Select a task".into(), true));
+            return;
+        };
+        let Some(t) = tasks::get(&self.tasks, id) else {
+            return;
+        };
+        if t.parent.is_some() {
+            self.message = Some((
+                "Subtasks cannot have dependencies: use the parent task".into(),
+                true,
+            ));
+            return;
+        }
+        let items: Vec<u32> = tasks::top_level(&self.tasks, &t.project)
+            .into_iter()
+            .filter(|o| o.id != id && !o.archived)
+            .map(|o| o.id)
+            .collect();
+        if items.is_empty() {
+            self.message = Some(("There are no other tasks in this project".into(), true));
+            return;
+        }
+        self.deps_form = Some(DepsForm {
+            task: id,
+            checked: t.blocked_by.iter().copied().collect(),
+            keep: t
+                .blocked_by
+                .iter()
+                .copied()
+                .filter(|d| !items.contains(d))
+                .collect(),
+            items,
+            sel: 0,
+        });
+    }
+
+    fn on_deps_key(&mut self, mut f: DepsForm, k: KeyEvent) {
+        let n = f.items.len();
+        match k.code {
+            KeyCode::Esc => return,
+            KeyCode::Char('j') | KeyCode::Down => f.sel = (f.sel + 1) % n,
+            KeyCode::Char('k') | KeyCode::Up => f.sel = (f.sel + n - 1) % n,
+            KeyCode::Char(' ') => {
+                let id = f.items[f.sel];
+                if !f.checked.remove(&id) {
+                    f.checked.insert(id);
+                }
+            }
+            KeyCode::Enter => {
+                let deps: Vec<u32> = f
+                    .items
+                    .iter()
+                    .copied()
+                    .filter(|d| f.checked.contains(d))
+                    .chain(f.keep.iter().copied())
+                    .collect();
+                let id = f.task;
+                match self.change_tasks(|t| tasks::set_blocked_by(t, id, deps)) {
+                    Ok(()) => {
+                        let list = &tasks::get(&self.tasks, id)
+                            .map_or(Vec::new(), |t| t.blocked_by.clone());
+                        self.info(if list.is_empty() {
+                            format!("Task #{id} has no dependencies")
+                        } else {
+                            let ids: Vec<String> = list.iter().map(|d| format!("#{d}")).collect();
+                            format!("Task #{id} depends on {}", ids.join(", "))
+                        });
+                        return;
+                    }
+                    // The popup stays open so the choice can be fixed.
+                    Err(e) => self.message = Some((format!("{e:#}"), true)),
+                }
+            }
+            _ => {}
+        }
+        self.deps_form = Some(f);
+    }
+
     /// `g`: opens the assign popup for a leaf task.
     fn open_assign(&mut self, id: u32, fresh: bool) {
         let Some(c) = &self.config else { return };
@@ -997,6 +1156,10 @@ impl App {
         }
         if !tasks::children(&self.tasks, id).is_empty() {
             self.message = Some((format!("Task #{id} has subtasks: assign a subtask"), true));
+            return;
+        }
+        if let Err(e) = tasks::check_unblocked(&self.tasks, id) {
+            self.message = Some((format!("{e:#}"), true));
             return;
         }
         let agents = p
@@ -1098,6 +1261,7 @@ impl App {
         if !tasks::children(&all, id).is_empty() {
             return Err(anyhow!("task #{id} has subtasks: assign a subtask"));
         }
+        tasks::check_unblocked(&all, id)?;
         Ok(tasks::prompt_for(&all, t))
     }
 
@@ -1448,6 +1612,14 @@ impl App {
             self.on_assign_key(a, k);
             return;
         }
+        if let Some(f) = self.filter_form.take() {
+            self.on_filter_key(f, k);
+            return;
+        }
+        if let Some(f) = self.deps_form.take() {
+            self.on_deps_key(f, k);
+            return;
+        }
         if let Some(id) = self.confirm_delete_task.take() {
             if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('i')) {
                 match self.change_tasks(|t| tasks::delete(t, id)) {
@@ -1489,6 +1661,12 @@ impl App {
         let n = self.rows().len();
         let node = self.selected_node();
         match k.code {
+            KeyCode::Esc if !self.filter.is_empty() => {
+                let node = self.selected_node();
+                self.filter.clear();
+                self.info("Filter cleared");
+                self.keep_selection(node);
+            }
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
             KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => self.quit = true,
             KeyCode::Char('j') | KeyCode::Down if n > 0 => {
@@ -1704,6 +1882,8 @@ impl App {
                     self.open_result(id);
                 }
             }
+            KeyCode::Char('/') => self.open_filter(),
+            KeyCode::Char('D') => self.open_deps(node),
             KeyCode::Char('g') => match node {
                 Some(Node::Task(_, id)) => self.open_assign(id, false),
                 _ => self.message = Some(("Select a task".into(), true)),
@@ -2491,6 +2671,187 @@ mod task_tests {
         assert!(app.settings.as_ref().unwrap().editing.is_none());
         press(&mut app, KeyCode::Esc);
         assert!(app.settings.is_none());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn task_ids(a: &App) -> Vec<u32> {
+        a.rows()
+            .iter()
+            .filter_map(|n| match n {
+                Node::Task(_, id) => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn deps_popup_toggle_save_and_cycle_error() {
+        let (mut app, base) = app("deps");
+        let a = put(&mut app, "A", None, Priority::None); // 1
+        let b = put(&mut app, "B", None, Priority::None); // 2
+        let c = put(&mut app, "C", None, Priority::None); // 3
+        let sub = tasks::add(&mut app.tasks, "shop", "S", "", Some(a)).unwrap(); // 4
+        tasks::add(&mut app.tasks, "other", "X", "", None).unwrap(); // 5
+        save(&app);
+        // A subtask: message, no popup.
+        app.select(Node::Task(0, sub));
+        press(&mut app, KeyCode::Char('D'));
+        assert!(app.deps_form.is_none() && app.message.as_ref().unwrap().1);
+        // On a non-task row too.
+        app.select(Node::TasksHeader(0));
+        press(&mut app, KeyCode::Char('D'));
+        assert!(app.deps_form.is_none());
+        // B depends on A and C: the popup lists the other top-level tasks only.
+        app.select(Node::Task(0, b));
+        press(&mut app, KeyCode::Char('D'));
+        assert_eq!(app.deps_form.as_ref().unwrap().items, [a, c]);
+        press(&mut app, KeyCode::Char(' ')); // A
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char(' ')); // C
+        press(&mut app, KeyCode::Char(' ')); // C off
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char(' ')); // C on
+        press(&mut app, KeyCode::Enter);
+        assert!(app.deps_form.is_none());
+        assert_eq!(tasks::get(&app.tasks, b).unwrap().blocked_by, [a, c]);
+        assert_eq!(tasks::load(&app.tasks_path).unwrap(), app.tasks);
+        // Prechecked on reopening; Esc changes nothing.
+        press(&mut app, KeyCode::Char('D'));
+        assert_eq!(app.deps_form.as_ref().unwrap().checked.len(), 2);
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(tasks::get(&app.tasks, b).unwrap().blocked_by, [a, c]);
+        // A depends on B: a cycle, the popup stays open with the message.
+        app.select(Node::Task(0, a));
+        press(&mut app, KeyCode::Char('D'));
+        press(&mut app, KeyCode::Char(' ')); // B (first item)
+        press(&mut app, KeyCode::Enter);
+        assert!(app.deps_form.is_some());
+        let (m, is_err) = app.message.clone().unwrap();
+        assert!(is_err && m.contains("cycle"), "{m}");
+        assert!(tasks::get(&app.tasks, a).unwrap().blocked_by.is_empty());
+        press(&mut app, KeyCode::Char(' ')); // B off
+        press(&mut app, KeyCode::Enter); // saves an empty list
+        assert!(app.deps_form.is_none());
+        // Clearing works.
+        app.select(Node::Task(0, b));
+        press(&mut app, KeyCode::Char('D'));
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Enter);
+        assert!(tasks::get(&app.tasks, b).unwrap().blocked_by.is_empty());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn blocked_task_cannot_be_assigned_from_the_popup() {
+        let (mut app, base) = app("blocked-assign");
+        let a = put(&mut app, "A", None, Priority::None);
+        let b = put(&mut app, "B", None, Priority::None);
+        tasks::set_blocked_by(&mut app.tasks, b, vec![a]).unwrap();
+        save(&app);
+        app.select(Node::Task(0, b));
+        press(&mut app, KeyCode::Char('g'));
+        assert!(app.assigning.is_none());
+        assert_eq!(
+            app.message.as_ref().unwrap(),
+            &("task #2 is blocked by #1 (not done yet)".to_string(), true)
+        );
+        // The check is repeated on the fresh file before anything is started.
+        assert!(app.task_prompt(b).is_err());
+        assert!(app.task_prompt(a).is_ok());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn filter_popup_rows_counts_and_esc() {
+        let (mut app, base) = app("filter");
+        let t = day(2026, 12, 5);
+        let a = put(&mut app, "Alpha", Some(t), Priority::High); // 1
+        let a1 = tasks::add(&mut app.tasks, "shop", "login form", "", Some(a)).unwrap(); // 2
+        let a2 = tasks::add(&mut app.tasks, "shop", "logout", "", Some(a)).unwrap(); // 3
+        let b = put(&mut app, "Beta", Some(t), Priority::None); // 4
+        let c = put(&mut app, "Gamma", None, Priority::None); // 5
+        tasks::set_status(&mut app.tasks, c, Status::Done, 0).unwrap();
+        save(&app);
+        assert_eq!(task_ids(&app), [a, a1, a2, b, c]);
+        app.select(Node::Task(0, b));
+        // A bad filter keeps the popup and the old filter.
+        press(&mut app, KeyCode::Char('/'));
+        assert!(app.filter_form.is_some());
+        type_str(&mut app, "is:wat");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.filter_form.is_some() && app.filter.is_empty());
+        assert!(app.message.as_ref().unwrap().1);
+        for _ in 0.."is:wat".len() {
+            press(&mut app, KeyCode::Backspace);
+        }
+        // A subtask match shows its parent with only the matching subtask.
+        type_str(&mut app, "LOGIN");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.filter_form.is_none() && app.filter == "LOGIN");
+        assert_eq!(task_ids(&app), [a, a1]);
+        assert_eq!(app.day_group_view(0, DayGroup::Day(t)), (false, 1));
+        assert!(!app.rows().contains(&Node::DayGroup(0, DayGroup::NoDate)));
+        // The parent itself matches: all its subtasks show. The filter survives a tab switch.
+        press(&mut app, KeyCode::Char('/'));
+        assert_eq!(
+            app.filter_form.as_ref().unwrap().input,
+            "LOGIN",
+            "prefilled"
+        );
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Backspace);
+        }
+        type_str(&mut app, "alpha !high");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(task_ids(&app), [a, a1, a2]);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.filter, "alpha !high");
+        // Archived tasks and the filter work together.
+        app.tab = 0;
+        press(&mut app, KeyCode::Char('/'));
+        for _ in 0.."alpha !high".len() {
+            press(&mut app, KeyCode::Backspace);
+        }
+        type_str(&mut app, "is:done");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(task_ids(&app), [c]);
+        assert_eq!(
+            app.rows().last(),
+            Some(&Node::Task(0, c)),
+            "no empty group headers"
+        );
+        app.select(Node::Task(0, c));
+        press(&mut app, KeyCode::Char('A'));
+        assert!(task_ids(&app).is_empty());
+        press(&mut app, KeyCode::Char('v'));
+        assert_eq!(task_ids(&app), [c]);
+        press(&mut app, KeyCode::Char('v'));
+        // Esc clears the filter first and does not quit; the next Esc quits.
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.quit && app.filter.is_empty());
+        assert_eq!(app.message.as_ref().unwrap().0, "Filter cleared");
+        assert_eq!(task_ids(&app), [a, a1, a2, b]);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.quit);
+        // Empty Enter clears too; `q` quits even with a filter.
+        app.quit = false;
+        app.filter = "x".into();
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.filter.is_empty() && app.message.as_ref().unwrap().0 == "Filter cleared");
+        app.filter = "x".into();
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.quit);
+        // Esc in a popup only cancels it.
+        app.quit = false;
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.filter_form.is_none() && !app.quit && app.filter == "x");
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

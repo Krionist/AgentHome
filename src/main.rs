@@ -155,6 +155,12 @@ enum TaskCmd {
     Today { id: u32 },
     /// Set a top-level task's priority (none, low, med, high)
     Priority { id: u32, priority: String },
+    /// Set what a top-level task depends on (the full list; none: clears it)
+    Depends {
+        id: u32,
+        /// Ids of top-level tasks of the same project that must be done first
+        on: Vec<u32>,
+    },
 }
 
 /// `agenthome task ...`: works on tasks.json only, never loads the config.
@@ -223,6 +229,7 @@ fn run_task(action: TaskCmd) -> Result<()> {
         }
         TaskCmd::Move { id, day } => println!("{}", tasks::cli_move(&path, id, &day, today)?),
         TaskCmd::Today { id } => println!("{}", tasks::cli_move(&path, id, "today", today)?),
+        TaskCmd::Depends { id, on } => println!("{}", tasks::cli_depends(&path, id, on)?),
         TaskCmd::Priority { id, priority } => {
             println!("{}", tasks::cli_priority(&path, id, &priority)?)
         }

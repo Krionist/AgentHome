@@ -156,6 +156,8 @@ shows `#<id>` for its unfinished assigned task.
 | `m` | Move the task to another day: popup with one text field (prefilled with the current day; typing replaces it), `Enter` applies, an invalid day keeps the popup open with the error, `Esc` cancels |
 | `>` / `<` | Move the task one day later / earlier (a task without a day counts from today) |
 | `p` | Cycle the priority: none, `!` low, `!!` med, `!!!` high |
+| `D` | Set what the task depends on (top-level tasks, see Dependencies below) |
+| `/` | Filter / search the tasks (see Filter below) |
 
 `t`, `m`, `>`, `<` and `p` work on top-level tasks only; a subtask follows its parent's day and priority
 (on a subtask they report "use the parent task"). After a change the selection follows the task to its new group.
@@ -174,6 +176,46 @@ Days are written as: `today`, `tomorrow`, `YYYY-MM-DD`, `MM-DD` (this year, next
 `+N` / `-N` (days from today), a weekday (`mon`..`sun` or `monday`..`sunday`: the next such day, never today),
 `none` (no day). They are stored in `tasks.json` as `"day": "YYYY-MM-DD"` and `"priority": "low|med|high"`
 (left out when unset, so old files stay readable: a task without a day is in `No date`).
+
+**Dependencies.** A top-level task can depend on other top-level tasks of the same project (not on itself, a
+subtask or a task of another project; cycles such as A <- B <- A or longer are refused). It is **blocked** while
+at least one of them is not done (a parent's status follows its subtasks; an archived dependency was done, a
+deleted one is ignored). A blocked task cannot be assigned: `task #<id> is blocked by #<n> (not done yet)` (the
+Assign popup, which does not even open, and the CLI/`task_prompt` path show it; a subtask of a blocked parent is
+blocked too; tasks that are already assigned are not touched, and hook delivery does not change). Deleting a task
+removes it from the others' dependencies.
+
+- `D` on a top-level task opens a popup with the project's other non-archived top-level tasks (id, title, status);
+  `j`/`k` move, `Space` ticks/unticks (the current dependencies are ticked), `Enter` saves, `Esc` cancels. A refused
+  choice (cycle) keeps the popup open with the message. On a subtask: "use the parent task".
+- The row of a blocked task shows a dim red ` ⛓ #3` after the title (` ⛓ #3+1`: the first open blocker and how many
+  more). The details panel shows `Blocked by: #3 (todo), #5 (doing)`, `Depends on: #3 ✓` (done ones) and
+  `Blocks: #7, #9` (the tasks that depend on this one).
+- CLI: `agenthome task depends <id> [<on-id>...]` sets the full list (none: clears it); `task list` appends ` ⛓ #3`
+  to blocked tasks, `task show` prints the `Blocked by:` / `Depends on:` / `Blocks:` lines (they are not part of the
+  prompt the agent gets). Stored as `"blocked_by": [3, 5]` in `tasks.json` (left out when empty).
+
+**Filter (`/`).** A one-line popup (prefilled with the current filter): `Enter` applies, an empty `Enter` clears,
+`Esc` cancels; an invalid filter keeps the popup open with the error and does not change the current one. The
+filter is not saved, applies to the Tasks section of every project tab (it stays when you switch tabs) and works
+together with `v` (archived). The Tasks header then reads `── Tasks ──  (filter: <text>)`; day groups show only
+the matching tasks (and count them), empty groups are hidden. A top-level task is listed if it or any of its
+subtasks matches; under a task that matches itself all its subtasks are listed, otherwise only the matching ones.
+Without a filter `Esc` quits as before; with one, `Esc` clears it (`Filter cleared`) instead, `q` always quits.
+
+Space-separated terms, all must hold, case-insensitive:
+
+| Term | Matches |
+|---|---|
+| `word` | the title or description contains it |
+| `@name` | the assignee's id contains it |
+| `!high` `!med` `!low` | the priority (a subtask: its parent's) |
+| `is:open` | not done |
+| `is:todo` `is:doing` `is:review` `is:done` | the (effective) status |
+| `is:blocked` | blocked by an open dependency |
+| `is:unassigned` | no assignee |
+
+An unknown `is:` / `!` term is an error. Example: `@dev is:open !high login`.
 
 **Time tracking.** Each task shows three numbers: `active` (time its agent was `working`), `waiting` (time it
 was `blocked`, i.e. waiting for your approval or answer) and `elapsed` (from the first assignment to done, or to
@@ -250,6 +292,7 @@ agenthome task add <project> <title> [--description <text>] [--parent <id>] [--d
 agenthome task move <id> <day>             # today, tomorrow, YYYY-MM-DD, MM-DD, +N, -N, mon..sun, none (top-level tasks)
 agenthome task today <id>
 agenthome task priority <id> <none|low|med|high>
+agenthome task depends <id> [<on-id>...]   # what a top-level task depends on (full list; none: clears); list shows ` ⛓ #3` on blocked tasks
 ```
 
 An assigned agent's prompt tells it to run `agenthome task result <id>` with a Markdown summary when finished

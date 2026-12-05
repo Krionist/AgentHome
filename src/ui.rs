@@ -172,10 +172,17 @@ pub fn draw(f: &mut Frame, app: &App) {
                     } else {
                         String::new()
                     };
-                    let title = if arch > 0 && !app.show_archived {
-                        "  ── Tasks ──  "
+                    let (title, hint) = if !app.filter.is_empty() {
+                        (
+                            "  ── Tasks ──  ",
+                            format!("(filter: {}) {hint}", app.filter)
+                                .trim_end()
+                                .to_string(),
+                        )
+                    } else if arch > 0 && !app.show_archived {
+                        ("  ── Tasks ──  ", hint)
                     } else {
-                        "  ── Tasks ────────────"
+                        ("  ── Tasks ────────────", hint)
                     };
                     Row::new(vec![
                         Span::raw(""),
@@ -395,10 +402,13 @@ pub fn draw(f: &mut Frame, app: &App) {
             has_result: app.has_result(t.id),
             archived: t.archived,
             top_level: t.parent.is_none(),
+            filtered: false,
         }),
         _ => None,
     };
-    let keys = footer_keys(app.selected_node(), task_info.unwrap_or_default());
+    let mut task_info = task_info.unwrap_or_default();
+    task_info.filtered = !app.filter.is_empty();
+    let keys = footer_keys(app.selected_node(), task_info);
     let mut spans = vec![Span::raw(" ")];
     for (k, d) in keys {
         spans.push(Span::styled(k, Style::new().bold().fg(Color::Cyan)));
@@ -477,6 +487,58 @@ pub fn draw(f: &mut Frame, app: &App) {
                     .borders(Borders::ALL)
                     .title(format!(" Move task #{} to day ", d.task)),
             ),
+            r,
+        );
+    }
+
+    if let Some(d) = &app.deps_form {
+        let h = (d.items.len() as u16 + 4).min(f.area().height);
+        let r = centered(f.area(), 72, h);
+        f.render_widget(Clear, r);
+        let items: Vec<ListItem> = d
+            .items
+            .iter()
+            .filter_map(|&id| tasks::get(&app.tasks, id))
+            .map(|t| {
+                let mark = if d.checked.contains(&t.id) {
+                    "[x]"
+                } else {
+                    "[ ]"
+                };
+                let st = tasks::effective_status(&app.tasks, t);
+                ListItem::new(Line::from(vec![
+                    Span::raw(format!("{mark} #{} {}  ", t.id, t.title)),
+                    Span::styled(st.label(), Style::new().fg(Color::DarkGray)),
+                ]))
+            })
+            .collect();
+        let list = List::new(items)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(" Task #{} depends on ", d.task))
+                    .title_bottom(" j/k: move, Space: toggle, Enter: save, Esc: cancel "),
+            )
+            .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
+            .highlight_symbol("› ");
+        let mut st = ListState::default().with_selected(Some(d.sel));
+        f.render_stateful_widget(list, r, &mut st);
+    }
+
+    if let Some(d) = &app.filter_form {
+        let r = centered(f.area(), 90, 5);
+        f.render_widget(Clear, r);
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(format!("Filter: {}▏", d.input)),
+                Line::from(""),
+                Line::from(
+                    "words, @agent, !high/!med/!low, is:open/todo/doing/review/done/blocked/unassigned. Enter: apply (empty: clear), Esc: cancel"
+                        .dark_gray(),
+                ),
+            ])
+            .wrap(Wrap { trim: false })
+            .block(Block::default().borders(Borders::ALL).title(" Filter tasks ")),
             r,
         );
     }
@@ -647,19 +709,31 @@ pub fn draw(f: &mut Frame, app: &App) {
                 "done top-level task: archive it (archived: restore); on the Tasks header: archive all done tasks",
             ),
             ("v", "show / hide archived tasks"),
+            (
+                "D",
+                "top-level task: set what it depends on (j/k, Space: toggle, Enter: save); blocked tasks cannot be assigned",
+            ),
+            (
+                "/",
+                "filter the tasks: words, @agent, !high|!med|!low, is:open|todo|doing|review|done|blocked|unassigned",
+            ),
+            ("Esc", "clear the active filter (quits when there is none)"),
             ("Other", ""),
             ("E", "edit agents.toml (then R)"),
             ("R", "reload the config"),
             ("S", "settings (config path, editor, viewer, headroom)"),
             ("?", "this help"),
-            ("q / Esc", "quit (agents keep running)"),
+            (
+                "q / Esc",
+                "quit (agents keep running; Esc clears an active filter first)",
+            ),
             (
                 "tmux",
                 "prefix ↑/↓ moves focus between the TUI and the agent pane",
             ),
         ];
         let area = f.area();
-        let w = 86.min(area.width);
+        let w = 112.min(area.width);
         let h = (HELP.len() as u16 + 4).min(area.height);
         let r = Rect::new(
             area.x + (area.width - w) / 2,
@@ -820,6 +894,13 @@ fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
     if !badge.is_empty() {
         spans.push(Span::raw(badge).dark_gray());
     }
+    let blocked = tasks::blocked_badge(&app.tasks, t);
+    if !blocked.is_empty() {
+        spans.push(Span::styled(
+            blocked,
+            Style::new().fg(Color::Red).add_modifier(Modifier::DIM),
+        ));
+    }
     if let Some((d, n)) = tasks::progress(&app.tasks, t.id) {
         spans.push(Span::raw(format!("  {d}/{n}")).dark_gray());
     }
@@ -907,6 +988,13 @@ fn task_details(app: &App, t: &Task) -> Vec<Line<'static>> {
             Span::raw(format!("#{}: {}", p.id, p.title)),
         ]));
     }
+    for line in tasks::dependency_lines(&app.tasks, t) {
+        let (head, rest) = line.split_once(": ").unwrap_or((&line, ""));
+        lines.push(Line::from(vec![
+            format!("{head}: ").bold(),
+            Span::raw(rest.to_string()),
+        ]));
+    }
     if let Some(line) = tasks::time_line(&tasks::time_totals(&app.tasks, t.id, tasks::now())) {
         lines.push(Line::from(line));
     }
@@ -985,6 +1073,8 @@ struct TaskInfo {
     has_result: bool,
     archived: bool,
     top_level: bool,
+    /// A Tasks filter is active.
+    filtered: bool,
 }
 
 /// The keys that make sense for the selected row (the footer shows only these), plus the global ones.
@@ -1015,11 +1105,13 @@ fn footer_keys(node: Option<Node>, task: TaskInfo) -> Vec<(&'static str, &'stati
             ("a", "new task"),
             ("A", "archive done"),
             ("v", "show/hide archived"),
+            ("/", "filter"),
         ],
         Some(Node::DayGroup(..)) => vec![
             ("a", "new task"),
             ("h/l", "collapse"),
             ("v", "show/hide archived"),
+            ("/", "filter"),
         ],
         Some(Node::Task(..)) => {
             let mut v = vec![
@@ -1048,6 +1140,7 @@ fn footer_keys(node: Option<Node>, task: TaskInfo) -> Vec<(&'static str, &'stati
                     ("m", "move"),
                     ("</>", "day"),
                     ("p", "priority"),
+                    ("D", "deps"),
                 ]);
             }
             if task.has_children {
@@ -1059,10 +1152,19 @@ fn footer_keys(node: Option<Node>, task: TaskInfo) -> Vec<(&'static str, &'stati
                 v.push(("A", "archive"));
             }
             v.push(("v", "show/hide archived"));
+            v.push(("/", "filter"));
             v
         }
         Some(Node::ReposHeader(_)) | None => vec![],
     };
+    if task.filtered
+        && matches!(
+            node,
+            Some(Node::TasksHeader(_) | Node::DayGroup(..) | Node::Task(..))
+        )
+    {
+        keys.push(("Esc", "clear filter"));
+    }
     keys.extend([("Tab", "project"), ("?", "help"), ("q", "quit")]);
     keys
 }
@@ -1127,6 +1229,7 @@ mod tests {
                     has_result: false,
                     archived,
                     top_level,
+                    filtered: false,
                 },
             )
         };
@@ -1199,6 +1302,29 @@ mod tests {
         );
         assert!(has(&group, "a") && has(&group, "h/l") && !has(&group, "g") && !has(&group, "t"));
         assert!(group.contains(&("a", "new task")));
+
+        // Dependencies (top-level only) and the filter.
+        let dep = |top_level, filtered, node| {
+            footer_keys(
+                Some(node),
+                TaskInfo {
+                    top_level,
+                    filtered,
+                    ..Default::default()
+                },
+            )
+        };
+        let task = Node::Task(0, 1);
+        assert!(has(&dep(true, false, task), "D") && !has(&dep(false, false, task), "D"));
+        for n in [
+            task,
+            Node::TasksHeader(0),
+            Node::DayGroup(0, DayGroup::NoDate),
+        ] {
+            assert!(has(&dep(true, false, n), "/") && !has(&dep(true, false, n), "Esc"));
+            assert!(has(&dep(true, true, n), "/") && has(&dep(true, true, n), "Esc"));
+        }
+        assert!(!has(&dep(true, true, Node::Repo(0, 0)), "Esc"));
 
         let repo = footer_keys(Some(Node::Repo(0, 0)), TaskInfo::default());
         assert!(has(&repo, "a") && !has(&repo, "g") && !has(&repo, "s"));

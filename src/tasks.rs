@@ -143,6 +143,9 @@ pub struct Task {
     /// Seconds the assignee(s) spent `blocked` (waiting for the user) on the task.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub waiting_secs: u64,
+    /// Ids of top-level tasks of the same project that must be done first (top-level tasks only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by: Vec<u32>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -263,6 +266,7 @@ pub fn add_planned(
         sent_back: false,
         active_secs: 0,
         waiting_secs: 0,
+        blocked_by: Vec::new(),
     });
     Ok(id)
 }
@@ -273,6 +277,11 @@ pub fn delete(tasks: &mut Vec<Task>, id: u32) -> Result<()> {
         bail!("no such task: #{id}");
     }
     tasks.retain(|t| t.id != id && t.parent != Some(id));
+    // Nobody depends on a deleted task any more.
+    let alive: Vec<u32> = tasks.iter().map(|t| t.id).collect();
+    for t in tasks.iter_mut() {
+        t.blocked_by.retain(|d| alive.contains(d));
+    }
     Ok(())
 }
 
@@ -333,10 +342,11 @@ pub fn assign(tasks: &mut [Task], id: u32, agent: &str, notified: bool, now: i64
     if !children(tasks, id).is_empty() {
         bail!("task #{id} has subtasks: assign a subtask");
     }
-    let t = get_mut(tasks, id)?;
-    if t.archived {
+    if get(tasks, id).is_some_and(|t| t.archived) {
         bail!("task is archived");
     }
+    check_unblocked(tasks, id)?;
+    let t = get_mut(tasks, id)?;
     t.assignee = Some(agent.into());
     t.notified = notified;
     t.assigned_at.get_or_insert(now);
@@ -344,6 +354,237 @@ pub fn assign(tasks: &mut [Task], id: u32, agent: &str, notified: bool, now: i64
         t.status = Status::Doing;
     }
     Ok(())
+}
+
+/// Open (not done) dependencies of a task, in `blocked_by` order. A dependency that is done
+/// (effective status), archived (it was done) or deleted does not count.
+pub fn open_blockers(tasks: &[Task], t: &Task) -> Vec<u32> {
+    t.blocked_by
+        .iter()
+        .copied()
+        .filter(|&d| {
+            get(tasks, d).is_some_and(|b| !b.archived && effective_status(tasks, b) != Status::Done)
+        })
+        .collect()
+}
+
+pub fn is_blocked(tasks: &[Task], t: &Task) -> bool {
+    !open_blockers(tasks, t).is_empty()
+}
+
+/// Ids of the tasks that depend on `id`.
+pub fn blocks(tasks: &[Task], id: u32) -> Vec<u32> {
+    tasks
+        .iter()
+        .filter(|t| t.blocked_by.contains(&id))
+        .map(|t| t.id)
+        .collect()
+}
+
+/// Errors if the task (or, for a subtask, its parent) is blocked by an open dependency.
+pub fn check_unblocked(tasks: &[Task], id: u32) -> Result<()> {
+    if let Some(t) = get(tasks, id) {
+        let top = t.parent.and_then(|p| get(tasks, p)).unwrap_or(t);
+        if let Some(b) = open_blockers(tasks, top).first() {
+            bail!("task #{id} is blocked by #{b} (not done yet)");
+        }
+    }
+    Ok(())
+}
+
+/// ` ⛓ #3` (the first open blocker; ` ⛓ #3+1` with more), empty if the task is not blocked.
+pub fn blocked_badge(tasks: &[Task], t: &Task) -> String {
+    match open_blockers(tasks, t).as_slice() {
+        [] => String::new(),
+        [a] => format!(" ⛓ #{a}"),
+        [a, rest @ ..] => format!(" ⛓ #{a}+{}", rest.len()),
+    }
+}
+
+/// `Blocked by: #3 (todo), #5 (doing)`, `Depends on: #3 ✓` (done dependencies) and
+/// `Blocks: #7, #9` lines of a task (those that apply).
+pub fn dependency_lines(tasks: &[Task], t: &Task) -> Vec<String> {
+    let open = open_blockers(tasks, t);
+    let mut out = Vec::new();
+    if !open.is_empty() {
+        let list: Vec<String> = open
+            .iter()
+            .filter_map(|&d| get(tasks, d))
+            .map(|b| format!("#{} ({})", b.id, effective_status(tasks, b).label()))
+            .collect();
+        out.push(format!("Blocked by: {}", list.join(", ")));
+    }
+    let done: Vec<String> = t
+        .blocked_by
+        .iter()
+        .filter(|d| !open.contains(d) && get(tasks, **d).is_some())
+        .map(|d| format!("#{d} ✓"))
+        .collect();
+    if !done.is_empty() {
+        out.push(format!("Depends on: {}", done.join(", ")));
+    }
+    let blocks = blocks(tasks, t.id);
+    if !blocks.is_empty() {
+        let list: Vec<String> = blocks.iter().map(|d| format!("#{d}")).collect();
+        out.push(format!("Blocks: {}", list.join(", ")));
+    }
+    out
+}
+
+/// A path of dependencies from `from` to `target` (both included), if there is one.
+fn dependency_path(tasks: &[Task], from: u32, target: u32) -> Option<Vec<u32>> {
+    fn walk(tasks: &[Task], at: u32, target: u32, seen: &mut Vec<u32>) -> Option<Vec<u32>> {
+        if at == target {
+            return Some(vec![at]);
+        }
+        if seen.contains(&at) {
+            return None;
+        }
+        seen.push(at);
+        for &d in &get(tasks, at)?.blocked_by {
+            if let Some(mut p) = walk(tasks, d, target, seen) {
+                p.insert(0, at);
+                return Some(p);
+            }
+        }
+        None
+    }
+    walk(tasks, from, target, &mut Vec::new())
+}
+
+/// Sets the full dependency list of a top-level task. Every dependency must be another existing
+/// top-level task of the same project; cycles are refused.
+pub fn set_blocked_by(tasks: &mut [Task], id: u32, deps: Vec<u32>) -> Result<()> {
+    let t = get(tasks, id).with_context(|| format!("no such task: #{id}"))?;
+    if t.parent.is_some() {
+        bail!("task #{id} is a subtask: set the dependencies of the parent task");
+    }
+    let project = t.project.clone();
+    let mut list: Vec<u32> = Vec::new();
+    for d in deps {
+        if list.contains(&d) {
+            continue;
+        }
+        if d == id {
+            bail!("task #{id} cannot depend on itself");
+        }
+        let b = get(tasks, d).with_context(|| format!("no such task: #{d}"))?;
+        if b.parent.is_some() {
+            bail!("task #{d} is a subtask: depend on its parent task");
+        }
+        if b.project != project {
+            bail!("task #{d} belongs to another project");
+        }
+        if let Some(path) = dependency_path(tasks, d, id) {
+            let chain: Vec<String> = std::iter::once(id)
+                .chain(path)
+                .map(|n| format!("#{n}"))
+                .collect();
+            bail!(
+                "dependency cycle: {} (each depends on the next)",
+                chain.join(" -> ")
+            );
+        }
+        list.push(d);
+    }
+    get_mut(tasks, id)?.blocked_by = list;
+    Ok(())
+}
+
+/// A parsed search filter of the TUI (all terms must hold; an empty filter matches everything).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Filter {
+    terms: Vec<Term>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Term {
+    /// Lowercase word in the title or description.
+    Text(String),
+    /// Lowercase part of the assignee's id.
+    Agent(String),
+    Priority(Priority),
+    /// Not done.
+    Open,
+    Status(Status),
+    Blocked,
+    Unassigned,
+}
+
+/// Parses `word @agent !high is:open ...` (space separated, case-insensitive).
+pub fn parse_filter(input: &str) -> Result<Filter> {
+    let mut terms = Vec::new();
+    for tok in input.split_whitespace() {
+        let low = tok.to_lowercase();
+        terms.push(if let Some(name) = low.strip_prefix('@') {
+            if name.is_empty() {
+                bail!("empty agent name after '@'");
+            }
+            Term::Agent(name.into())
+        } else if let Some(p) = low.strip_prefix('!') {
+            match p {
+                "high" => Term::Priority(Priority::High),
+                "med" => Term::Priority(Priority::Med),
+                "low" => Term::Priority(Priority::Low),
+                _ => bail!("unknown priority filter '{tok}': use !high, !med or !low"),
+            }
+        } else if let Some(v) = low.strip_prefix("is:") {
+            match v {
+                "open" => Term::Open,
+                "todo" => Term::Status(Status::Todo),
+                "doing" => Term::Status(Status::Doing),
+                "review" => Term::Status(Status::Review),
+                "done" => Term::Status(Status::Done),
+                "blocked" => Term::Blocked,
+                "unassigned" => Term::Unassigned,
+                _ => bail!(
+                    "unknown filter '{tok}': use is:open, is:todo, is:doing, is:review, is:done, is:blocked or is:unassigned"
+                ),
+            }
+        } else {
+            Term::Text(low)
+        });
+    }
+    Ok(Filter { terms })
+}
+
+impl Filter {
+    /// The task itself matches (a subtask uses its parent's priority).
+    pub fn matches(&self, tasks: &[Task], t: &Task) -> bool {
+        let st = effective_status(tasks, t);
+        let prio = t
+            .parent
+            .and_then(|p| get(tasks, p))
+            .map_or(t.priority, |p| p.priority);
+        self.terms.iter().all(|term| match term {
+            Term::Text(w) => {
+                t.title.to_lowercase().contains(w) || t.description.to_lowercase().contains(w)
+            }
+            Term::Agent(n) => t
+                .assignee
+                .as_ref()
+                .is_some_and(|a| a.to_lowercase().contains(n)),
+            Term::Priority(p) => prio == *p,
+            Term::Open => st != Status::Done,
+            Term::Status(s) => st == *s,
+            Term::Blocked => is_blocked(tasks, t),
+            Term::Unassigned => t.assignee.is_none(),
+        })
+    }
+
+    /// A top-level task is shown if it or any of its subtasks matches.
+    pub fn shows(&self, tasks: &[Task], t: &Task) -> bool {
+        self.matches(tasks, t) || children(tasks, t.id).iter().any(|c| self.matches(tasks, c))
+    }
+
+    /// The subtasks shown under a shown top-level task: all if it matches itself, else the matching ones.
+    pub fn visible_children<'a>(&self, tasks: &'a [Task], t: &Task) -> Vec<&'a Task> {
+        let all = self.matches(tasks, t);
+        children(tasks, t.id)
+            .into_iter()
+            .filter(|c| all || self.matches(tasks, c))
+            .collect()
+    }
 }
 
 /// (done, total) of a parent task with subtasks.
@@ -857,6 +1098,10 @@ pub fn cli_show(path: &Path, results: &Path, id: u32, now: i64) -> Result<String
     let v = load(path)?;
     let t = get(&v, id).with_context(|| format!("no such task: #{id}"))?;
     let mut s = prompt_for(&v, t);
+    let deps = dependency_lines(&v, t);
+    if !deps.is_empty() {
+        s.push_str(&format!("\n\n{}", deps.join("\n")));
+    }
     if let Some(line) = time_line(&time_totals(&v, id, now)) {
         s.push_str(&format!("\n\n{line}"));
     }
@@ -938,6 +1183,20 @@ pub fn cli_move(path: &Path, id: u32, day: &str, today: NaiveDate) -> Result<Str
     })
 }
 
+/// `agenthome task depends <id> [<on-id>...]`: sets the full dependency list (empty: clears it).
+pub fn cli_depends(path: &Path, id: u32, deps: Vec<u32>) -> Result<String> {
+    let mut v = load(path)?;
+    set_blocked_by(&mut v, id, deps)?;
+    save(path, &v)?;
+    let list = &get(&v, id).context("task vanished")?.blocked_by;
+    Ok(if list.is_empty() {
+        format!("task #{id} has no dependencies now")
+    } else {
+        let ids: Vec<String> = list.iter().map(|d| format!("#{d}")).collect();
+        format!("task #{id} now depends on {}", ids.join(", "))
+    })
+}
+
 /// `agenthome task priority <id> <p>`.
 pub fn cli_priority(path: &Path, id: u32, priority: &str) -> Result<String> {
     let p = Priority::parse(priority)?;
@@ -1007,12 +1266,13 @@ pub fn cli_list(
             _ => String::new(),
         };
         format!(
-            "{indent}#{} [{mark}] {:<5}  {}  {prio}{}{who}{}",
+            "{indent}#{} [{mark}] {:<5}  {}  {prio}{}{who}{}{}",
             t.id,
             if t.archived { "archived" } else { st.label() },
             t.project,
             t.title,
-            clock_badge(time_totals(&v, t.id, now).active)
+            clock_badge(time_totals(&v, t.id, now).active),
+            blocked_badge(&v, t)
         )
     };
     let tops = v
@@ -2075,5 +2335,259 @@ mod tests {
             "{l:?}"
         );
         std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
+    }
+
+    /// sample() plus #5 "Five" (shop) and #6 in project `other`.
+    fn deps_sample() -> Vec<Task> {
+        let mut v = sample();
+        add(&mut v, "shop", "Five", "", None).unwrap(); // 5
+        add(&mut v, "other", "Foreign", "", None).unwrap(); // 6
+        v
+    }
+
+    fn err(r: Result<()>) -> String {
+        r.unwrap_err().to_string()
+    }
+
+    #[test]
+    fn set_blocked_by_rules() {
+        let mut v = deps_sample();
+        set_blocked_by(&mut v, 4, vec![1, 5, 1]).unwrap();
+        assert_eq!(get(&v, 4).unwrap().blocked_by, [1, 5], "deduplicated");
+        assert!(err(set_blocked_by(&mut v, 4, vec![4])).contains("itself"));
+        assert!(err(set_blocked_by(&mut v, 4, vec![2])).contains("subtask"));
+        assert!(err(set_blocked_by(&mut v, 2, vec![4])).contains("subtask"));
+        assert!(err(set_blocked_by(&mut v, 4, vec![6])).contains("another project"));
+        assert!(err(set_blocked_by(&mut v, 4, vec![99])).contains("no such task"));
+        assert!(err(set_blocked_by(&mut v, 99, vec![])).contains("no such task"));
+        assert_eq!(
+            get(&v, 4).unwrap().blocked_by,
+            [1, 5],
+            "errors change nothing"
+        );
+        set_blocked_by(&mut v, 4, vec![]).unwrap();
+        assert!(get(&v, 4).unwrap().blocked_by.is_empty());
+    }
+
+    #[test]
+    fn set_blocked_by_refuses_cycles() {
+        let mut v = deps_sample();
+        set_blocked_by(&mut v, 1, vec![4]).unwrap(); // 1 <- 4
+        let e = err(set_blocked_by(&mut v, 4, vec![1]));
+        assert!(e.contains("cycle") && e.contains("#4 -> #1 -> #4"), "{e}");
+        set_blocked_by(&mut v, 4, vec![5]).unwrap(); // 4 <- 5
+        let e = err(set_blocked_by(&mut v, 5, vec![1]));
+        assert!(
+            e.contains("cycle") && e.contains("#5 -> #1 -> #4 -> #5"),
+            "{e}"
+        );
+        assert!(get(&v, 5).unwrap().blocked_by.is_empty());
+        // A diamond is fine.
+        set_blocked_by(&mut v, 5, vec![]).unwrap();
+        set_blocked_by(&mut v, 1, vec![4, 5]).unwrap();
+    }
+
+    #[test]
+    fn delete_cleans_dependencies() {
+        let mut v = deps_sample();
+        set_blocked_by(&mut v, 4, vec![1, 5]).unwrap();
+        delete(&mut v, 5).unwrap();
+        assert_eq!(get(&v, 4).unwrap().blocked_by, [1]);
+        delete(&mut v, 1).unwrap();
+        assert!(get(&v, 4).unwrap().blocked_by.is_empty());
+    }
+
+    #[test]
+    fn blockers_ignore_done_archived_and_deleted() {
+        let mut v = deps_sample();
+        set_blocked_by(&mut v, 4, vec![1, 5]).unwrap();
+        let open = |v: &Vec<Task>| open_blockers(v, get(v, 4).unwrap());
+        assert_eq!(open(&v), [1, 5]);
+        assert!(is_blocked(&v, get(&v, 4).unwrap()));
+        // #1 follows its subtasks: done when both are.
+        set_status(&mut v, 2, Status::Done, 1).unwrap();
+        assert_eq!(open(&v), [1, 5]);
+        set_status(&mut v, 3, Status::Done, 1).unwrap();
+        assert_eq!(open(&v), [5]);
+        // Archived: it was done.
+        set_status(&mut v, 5, Status::Done, 1).unwrap();
+        archive(&mut v, 5).unwrap();
+        assert!(open(&v).is_empty());
+        assert!(!is_blocked(&v, get(&v, 4).unwrap()));
+        // Reopen #5 (unarchives it): blocks again; a deleted id never blocks.
+        toggle_done(&mut v, 5, 1).unwrap();
+        assert_eq!(open(&v), [5]);
+        get_mut(&mut v, 4).unwrap().blocked_by.push(77);
+        assert_eq!(open(&v), [5]);
+        assert_eq!(blocked_badge(&v, get(&v, 4).unwrap()), " ⛓ #5");
+        assert_eq!(blocks(&v, 5), [4]);
+    }
+
+    #[test]
+    fn assign_refuses_blocked_task_until_resolved() {
+        let mut v = deps_sample();
+        set_blocked_by(&mut v, 4, vec![5, 1]).unwrap();
+        let e = err(assign(&mut v, 4, "shop/dev", true, 1));
+        assert_eq!(e, "task #4 is blocked by #5 (not done yet)");
+        assert_eq!(get(&v, 4).unwrap().assignee, None);
+        assert_eq!(blocked_badge(&v, get(&v, 4).unwrap()), " ⛓ #5+1");
+        set_status(&mut v, 5, Status::Done, 1).unwrap();
+        // Still blocked by #1; a subtask of a blocked parent is blocked too.
+        set_blocked_by(&mut v, 1, vec![5]).unwrap();
+        assign(&mut v, 2, "shop/dev", true, 1).unwrap();
+        set_status(&mut v, 2, Status::Done, 1).unwrap();
+        set_status(&mut v, 3, Status::Done, 1).unwrap();
+        assign(&mut v, 4, "shop/dev", true, 1).unwrap();
+        assert_eq!(get(&v, 4).unwrap().status, Status::Doing);
+        // A blocked parent's subtask cannot be assigned.
+        let mut w = deps_sample();
+        set_blocked_by(&mut w, 1, vec![4]).unwrap();
+        let e = err(assign(&mut w, 2, "shop/dev", true, 1));
+        assert!(e.contains("task #2 is blocked by #4"), "{e}");
+        // pending_for is not affected by dependencies.
+        let mut x = deps_sample();
+        assign(&mut x, 4, "shop/dev", false, 1).unwrap();
+        set_blocked_by(&mut x, 4, vec![5]).unwrap();
+        assert_eq!(pending_for(&x, "shop/dev").len(), 1);
+    }
+
+    #[test]
+    fn blocked_by_serialization() {
+        let v = deps_sample();
+        assert!(!serde_json::to_string(&v).unwrap().contains("blocked_by"));
+        let old = r#"[{"id":1,"project":"p","title":"t","status":"todo"}]"#;
+        assert!(
+            serde_json::from_str::<Vec<Task>>(old).unwrap()[0]
+                .blocked_by
+                .is_empty()
+        );
+        let mut v = v;
+        set_blocked_by(&mut v, 4, vec![5]).unwrap();
+        let json = serde_json::to_string(&v).unwrap();
+        assert!(json.contains("\"blocked_by\":[5]"));
+        assert_eq!(serde_json::from_str::<Vec<Task>>(&json).unwrap(), v);
+    }
+
+    #[test]
+    fn dependency_lines_text() {
+        let mut v = deps_sample();
+        set_blocked_by(&mut v, 4, vec![1, 5]).unwrap();
+        set_status(&mut v, 5, Status::Doing, 1).unwrap();
+        let t4 = |v: &Vec<Task>| dependency_lines(v, get(v, 4).unwrap());
+        assert_eq!(t4(&v), ["Blocked by: #1 (todo), #5 (doing)"]);
+        set_status(&mut v, 2, Status::Done, 1).unwrap();
+        set_status(&mut v, 3, Status::Done, 1).unwrap();
+        assert_eq!(t4(&v), ["Blocked by: #5 (doing)", "Depends on: #1 ✓"]);
+        assert_eq!(dependency_lines(&v, get(&v, 5).unwrap()), ["Blocks: #4"]);
+        assert!(dependency_lines(&v, get(&v, 6).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn cli_depends_list_and_show() {
+        let f = temp_store("depends");
+        save(&f, &deps_sample()).unwrap();
+        let t0 = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        assert_eq!(
+            cli_depends(&f, 4, vec![5, 1]).unwrap(),
+            "task #4 now depends on #5, #1"
+        );
+        let e = cli_depends(&f, 5, vec![4]).unwrap_err().to_string();
+        assert!(e.contains("cycle"), "{e}");
+        let e = cli_depends(&f, 4, vec![6]).unwrap_err().to_string();
+        assert!(e.contains("another project"), "{e}");
+        assert_eq!(
+            load(&f).unwrap()[3].blocked_by,
+            [5, 1],
+            "errors do not save"
+        );
+        let l = cli_list(&f, Some("shop"), false, t0, 0).unwrap();
+        assert!(
+            l.iter()
+                .any(|x| x.contains("Solo") && x.ends_with(" ⛓ #5+1")),
+            "{l:?}"
+        );
+        assert!(!l.iter().any(|x| x.contains("Five") && x.contains('⛓')));
+        let show = cli_show(&f, &res(&f), 4, 0).unwrap();
+        assert!(show.contains("Blocked by: #5 (todo), #1 (todo)"), "{show}");
+        let five = cli_show(&f, &res(&f), 5, 0).unwrap();
+        assert!(five.contains("Blocks: #4"), "{five}");
+        // Not part of the prompt the agent gets.
+        assert!(
+            !prompt_for(&load(&f).unwrap(), get(&load(&f).unwrap(), 4).unwrap())
+                .contains("Blocked")
+        );
+        assert_eq!(
+            cli_depends(&f, 4, vec![]).unwrap(),
+            "task #4 has no dependencies now"
+        );
+        assert!(!cli_show(&f, &res(&f), 4, 0).unwrap().contains("Blocked"));
+        std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn filter_parsing() {
+        assert!(parse_filter("  ").unwrap().terms.is_empty());
+        assert_eq!(
+            parse_filter("Foo @Dev !HIGH is:Open is:blocked")
+                .unwrap()
+                .terms,
+            vec![
+                Term::Text("foo".into()),
+                Term::Agent("dev".into()),
+                Term::Priority(Priority::High),
+                Term::Open,
+                Term::Blocked
+            ]
+        );
+        for bad in ["is:nope", "!urgent", "!", "@", "is:"] {
+            assert!(parse_filter(bad).is_err(), "{bad}");
+        }
+        let e = parse_filter("is:nope").unwrap_err().to_string();
+        assert!(e.contains("is:nope") && e.contains("is:open"), "{e}");
+    }
+
+    #[test]
+    fn filter_matching() {
+        let mut v = deps_sample();
+        edit(&mut v, 4, "Solo Task", "Needs the Database").unwrap();
+        set_priority(&mut v, 1, Priority::High).unwrap();
+        assign(&mut v, 2, "shop/be/Dev", true, 1).unwrap(); // 2 doing
+        set_status(&mut v, 3, Status::Review, 1).unwrap();
+        set_blocked_by(&mut v, 4, vec![5]).unwrap();
+        let m = |q: &str, id: u32| parse_filter(q).unwrap().matches(&v, get(&v, id).unwrap());
+        // Text: title or description, case-insensitive; all words must match.
+        assert!(m("solo", 4) && m("DATABASE", 4) && m("solo database", 4));
+        assert!(!m("solo nothing", 4) && !m("solo", 5));
+        // Agent.
+        assert!(m("@dev", 2) && m("@be/dev", 2) && !m("@dev", 3) && !m("@dev", 4));
+        // Priority: a subtask uses its parent's.
+        assert!(m("!high", 1) && m("!high", 2) && m("!high", 3) && !m("!high", 4));
+        assert!(!m("!low", 1) && !m("!med", 4));
+        // Status.
+        assert!(m("is:doing", 2) && m("is:review", 3) && m("is:todo", 4) && !m("is:done", 4));
+        assert!(m("is:open", 1) && m("is:open", 4));
+        set_status(&mut v, 5, Status::Done, 1).unwrap();
+        let m = |q: &str, id: u32| parse_filter(q).unwrap().matches(&v, get(&v, id).unwrap());
+        assert!(m("is:done", 5) && !m("is:open", 5) && !m("is:blocked", 4));
+        set_status(&mut v, 5, Status::Todo, 1).unwrap();
+        let m = |q: &str, id: u32| parse_filter(q).unwrap().matches(&v, get(&v, id).unwrap());
+        assert!(m("is:blocked", 4) && !m("is:blocked", 5));
+        assert!(m("is:unassigned", 4) && !m("is:unassigned", 2));
+        // Combinations; the empty filter matches all.
+        assert!(m("is:open !high @dev", 2) && !m("is:open !high @dev", 3));
+        assert!(m("", 4));
+        // Visibility: a parent is shown for a matching subtask, which alone is listed.
+        let f = parse_filter("@dev").unwrap();
+        assert!(f.shows(&v, get(&v, 1).unwrap()) && !f.shows(&v, get(&v, 4).unwrap()));
+        let ids = |f: &Filter| {
+            f.visible_children(&v, get(&v, 1).unwrap())
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&f), [2]);
+        // The parent matches itself: all its subtasks are listed.
+        assert_eq!(ids(&parse_filter("!high").unwrap()), [2, 3]);
+        assert_eq!(ids(&Filter::default()), [2, 3]);
     }
 }
