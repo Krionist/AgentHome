@@ -37,6 +37,12 @@ impl State {
         }
     }
 
+    /// Whether a line may be typed into the agent's session: only when it waits for input
+    /// (a working/blocked agent might be showing an approval prompt).
+    pub fn should_wake(self) -> bool {
+        matches!(self, State::Idle | State::Done)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             State::Invalid => "invalid",
@@ -403,6 +409,22 @@ pub fn hook(file: &Path) {
         let _ = fs::write(file, state);
     }
     write_info(&file.with_file_name("info.json"), hook_info(&v));
+    let event = v
+        .get("hook_event_name")
+        .and_then(|e| e.as_str())
+        .unwrap_or("");
+    if let Some(id) = agent_id_of(file)
+        && matches!(event, "UserPromptSubmit" | "PostToolUse")
+        && let Some(out) = crate::tasks::deliver(&crate::tasks::default_path(), &id, event)
+    {
+        println!("{out}");
+    }
+}
+
+/// Agent id from the status file path (`state_dir()/<instance_id>/status`).
+fn agent_id_of(file: &Path) -> Option<String> {
+    let rel = file.parent()?.strip_prefix(state_dir()).ok()?;
+    Some(rel.to_str()?.to_string())
 }
 
 fn write_mcp_json(agent: &Agent, dir: &Path) -> Result<PathBuf> {
@@ -543,6 +565,28 @@ rev = "skills/rev"
         .into();
         assert_eq!(extra_instances(&cfg, a, &running), vec![2, 3]);
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn wakes_only_idle_or_done() {
+        use State::*;
+        for (st, w) in [
+            (Idle, true),
+            (Done, true),
+            (Working, false),
+            (Blocked, false),
+            (Stopped, false),
+            (Invalid, false),
+        ] {
+            assert_eq!(st.should_wake(), w, "{st:?}");
+        }
+    }
+
+    #[test]
+    fn agent_id_from_status_path() {
+        let f = state_dir().join("p/r/dev/status");
+        assert_eq!(agent_id_of(&f).as_deref(), Some("p/r/dev"));
+        assert_eq!(agent_id_of(Path::new("/elsewhere/status")), None);
     }
 
     #[test]

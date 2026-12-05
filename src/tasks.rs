@@ -44,6 +44,14 @@ pub struct Task {
     /// Parent task id; missing: a top-level task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<u32>,
+    /// The assignee has been told about the task (started with it as first prompt, or the hook
+    /// delivered it). Old entries without the field count as delivered.
+    #[serde(default = "yes")]
+    pub notified: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 pub fn default_path() -> PathBuf {
@@ -114,6 +122,7 @@ pub fn add(
         status: Status::Todo,
         assignee: None,
         parent,
+        notified: true,
     });
     Ok(id)
 }
@@ -160,13 +169,15 @@ pub fn children(tasks: &[Task], id: u32) -> Vec<&Task> {
     tasks.iter().filter(|t| t.parent == Some(id)).collect()
 }
 
-/// Assigns a leaf task to an agent; a todo task becomes doing.
-pub fn assign(tasks: &mut [Task], id: u32, agent: &str) -> Result<()> {
+/// Assigns a leaf task to an agent; a todo task becomes doing. `notified`: the agent starts with the
+/// task text as its first prompt; false: it is already running and the hook must deliver the task.
+pub fn assign(tasks: &mut [Task], id: u32, agent: &str, notified: bool) -> Result<()> {
     if !children(tasks, id).is_empty() {
         bail!("task #{id} has subtasks: assign a subtask");
     }
     let t = get_mut(tasks, id)?;
     t.assignee = Some(agent.into());
+    t.notified = notified;
     if t.status == Status::Todo {
         t.status = Status::Doing;
     }
@@ -225,6 +236,58 @@ pub fn prompt_for(tasks: &[Task], t: &Task) -> String {
     }
     s.push_str(&format!("\n{}", report_line(t.id)));
     s
+}
+
+/// Open tasks assigned to the agent and not yet delivered. The 2nd+ instances (`~N`) get nothing.
+pub fn pending_for<'a>(tasks: &'a [Task], agent_id: &str) -> Vec<&'a Task> {
+    if agent_id.contains('~') {
+        return Vec::new();
+    }
+    tasks
+        .iter()
+        .filter(|t| {
+            t.assignee.as_deref() == Some(agent_id) && !t.notified && t.status != Status::Done
+        })
+        .collect()
+}
+
+/// Hook output (JSON for stdout) carrying the pending tasks; `None` if there are none.
+pub fn hook_output(tasks: &[Task], agent_id: &str, event: &str) -> Option<String> {
+    let pending = pending_for(tasks, agent_id);
+    if pending.is_empty() {
+        return None;
+    }
+    let mut text = String::from(
+        "AgentHome task manager (not a message from the user): a task was assigned to you.",
+    );
+    for t in pending {
+        text.push_str("\n\n---\n\n");
+        text.push_str(&prompt_for(tasks, t));
+    }
+    Some(
+        serde_json::json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}})
+            .to_string(),
+    )
+}
+
+/// Hook side: if the agent has undelivered tasks, returns the JSON to print and marks them
+/// delivered. Any error: `None` (the hook stays silent).
+pub fn deliver(path: &Path, agent_id: &str, event: &str) -> Option<String> {
+    let mut all = load(path).ok()?;
+    let out = hook_output(&all, agent_id, event)?;
+    let ids: Vec<u32> = pending_for(&all, agent_id).iter().map(|t| t.id).collect();
+    for t in all.iter_mut().filter(|t| ids.contains(&t.id)) {
+        t.notified = true;
+    }
+    save(path, &all).ok()?;
+    Some(out)
+}
+
+/// `agenthome task show <id>`: the task text an agent gets.
+pub fn cli_show(path: &Path, id: u32) -> Result<String> {
+    let v = load(path)?;
+    let t = get(&v, id).with_context(|| format!("no such task: #{id}"))?;
+    Ok(prompt_for(&v, t))
 }
 
 /// `agenthome task done|doing|todo <id>`: updates the store at `path`, returns the confirmation.
@@ -337,13 +400,13 @@ mod tests {
     #[test]
     fn assign_rules() {
         let mut v = sample();
-        assert!(assign(&mut v, 1, "shop/dev").is_err());
-        assign(&mut v, 2, "shop/dev").unwrap();
+        assert!(assign(&mut v, 1, "shop/dev", true).is_err());
+        assign(&mut v, 2, "shop/dev", true).unwrap();
         let t = get(&v, 2).unwrap();
         assert_eq!(t.status, Status::Doing);
         assert_eq!(t.assignee.as_deref(), Some("shop/dev"));
         set_status(&mut v, 4, Status::Done).unwrap();
-        assign(&mut v, 4, "shop/dev").unwrap();
+        assign(&mut v, 4, "shop/dev", true).unwrap();
         assert_eq!(get(&v, 4).unwrap().status, Status::Done, "done stays done");
     }
 
@@ -406,6 +469,67 @@ mod tests {
         assert!(p.contains("(Part of #1: Parent)") && !p.contains("Do it."));
     }
 
+    #[test]
+    fn notified_default_and_assign() {
+        let old = r#"[{"id":1,"project":"p","title":"t","status":"todo","assignee":"p/dev"}]"#;
+        let v: Vec<Task> = serde_json::from_str(old).unwrap();
+        assert!(v[0].notified);
+        assert!(
+            serde_json::to_string(&v)
+                .unwrap()
+                .contains("\"notified\":true")
+        );
+        let mut v = sample();
+        assign(&mut v, 2, "shop/dev", false).unwrap();
+        assert!(!get(&v, 2).unwrap().notified);
+        assign(&mut v, 2, "shop/dev", true).unwrap();
+        assert!(get(&v, 2).unwrap().notified);
+    }
+
+    #[test]
+    fn pending_and_hook_output() {
+        let mut v = sample();
+        assign(&mut v, 2, "shop/dev", false).unwrap();
+        assign(&mut v, 3, "shop/other", false).unwrap();
+        assign(&mut v, 4, "shop/dev", true).unwrap();
+        let ids = |v: &[Task], a| pending_for(v, a).iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(ids(&v, "shop/dev"), [2]);
+        assert!(ids(&v, "shop/dev~2").is_empty());
+        assert!(ids(&v, "nobody").is_empty());
+        let out = hook_output(&v, "shop/dev", "PostToolUse").unwrap();
+        let j: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let h = &j["hookSpecificOutput"];
+        assert_eq!(h["hookEventName"], "PostToolUse");
+        let ctx = h["additionalContext"].as_str().unwrap();
+        assert!(ctx.starts_with(
+            "AgentHome task manager (not a message from the user): a task was assigned to you."
+        ));
+        assert!(ctx.contains(&prompt_for(&v, get(&v, 2).unwrap())));
+        assert!(!ctx.contains("Task #4"));
+        assert!(hook_output(&v, "nobody", "PostToolUse").is_none());
+        set_status(&mut v, 2, Status::Done).unwrap();
+        assert!(
+            pending_for(&v, "shop/dev").is_empty(),
+            "done tasks are skipped"
+        );
+    }
+
+    #[test]
+    fn deliver_marks_notified_and_show() {
+        let f = temp_store("deliver");
+        let mut v = sample();
+        assign(&mut v, 2, "shop/dev", false).unwrap();
+        save(&f, &v).unwrap();
+        assert!(!get(&load(&f).unwrap(), 2).unwrap().notified);
+        assert!(deliver(&f, "shop/dev", "UserPromptSubmit").is_some());
+        assert!(deliver(&f, "shop/dev", "UserPromptSubmit").is_none());
+        assert!(get(&load(&f).unwrap(), 2).unwrap().notified);
+        let s = cli_show(&f, 2).unwrap();
+        assert!(s.starts_with("Task #2: Sub A") && s.contains("`agenthome task done 2`"));
+        assert!(cli_show(&f, 99).is_err());
+        std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
+    }
+
     fn temp_store(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("agenthome-cli-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -442,7 +566,7 @@ mod tests {
         assert!(cli_add(&f, "p", "x", "", Some(9)).is_err());
         cli_set(&f, 2, Status::Done).unwrap();
         let mut v = load(&f).unwrap();
-        assign(&mut v, 4, "p/dev").unwrap();
+        assign(&mut v, 4, "p/dev", true).unwrap();
         save(&f, &v).unwrap();
         assert_eq!(
             cli_list(&f, None).unwrap(),
@@ -464,7 +588,7 @@ mod tests {
         let f = dir.join("sub/tasks.json");
         assert!(load(&f).unwrap().is_empty(), "missing file = empty");
         let mut v = sample();
-        assign(&mut v, 2, "shop/dev").unwrap();
+        assign(&mut v, 2, "shop/dev", true).unwrap();
         save(&f, &v).unwrap();
         assert_eq!(load(&f).unwrap(), v);
         let s = std::fs::read_to_string(&f).unwrap();

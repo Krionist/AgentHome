@@ -152,7 +152,7 @@ After a new task is created, the assign popup opens right away (`Esc` leaves the
 request to report the result) is the agent's first prompt:
 
 - stopped agent: started (not attached) with the task as first prompt;
-- running agent: only assigned, nothing is sent to it (automatic delivery is not implemented yet);
+- running agent: assigned and delivered, see below;
 - new agent: created with the task text as its stored first prompt, so it gets the text again whenever it is
   restarted, and started (not attached).
 
@@ -161,6 +161,7 @@ request to report the result) is the agent's first prompt:
 ```
 agenthome task list [--project <name>]     # #id [x|~| ] status  project  title  (assignee); subtasks indented
 agenthome task done|doing|todo <id>        # a task with subtasks: error, its status follows its subtasks
+agenthome task show <id>                   # the task text (title, description, parent, how to finish)
 agenthome task add <project> <title> [--description <text>] [--parent <id>]
 ```
 
@@ -168,7 +169,16 @@ An assigned agent's prompt tells it to run `agenthome task done <id>` when finis
 itself (the TUI reloads the file). `Bash(agenthome task:*)` is pre-approved in the generated agent settings, so
 no confirmation is needed; `agenthome` must be on the `PATH` in the agent's environment.
 
-Not done yet (later phases): MCP tools for tasks and delivering a task to a running agent.
+**Delivery to a running agent.** The task is stored as not yet delivered. The agent's hook (`UserPromptSubmit`
+and `PostToolUse` only) injects the text as additional context at its next event and marks the task delivered.
+Additionally, if the agent is `idle` or `done`, AgentHome types one line into its tmux session
+(`task #<id> was assigned to you: <title>. Run agenthome task show <id> ...`) and presses Enter, so it starts
+right away. A `working` or `blocked` agent gets no keystrokes (they could answer an approval prompt); it sees the
+task at its next step. `agenthome task show <id>` prints the task text and is the fallback if the hook does not
+deliver. Only the first instance of an agent (not `~N`) receives tasks. Hooks are generated at launch, so restart
+an agent that was started before this feature.
+
+Not done yet (later phases): MCP tools for tasks.
 
 ## Instances
 

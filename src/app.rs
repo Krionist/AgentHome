@@ -187,6 +187,19 @@ fn state_mtime() -> Option<SystemTime> {
     mtime(&config::state_dir().join("agents.json"))
 }
 
+/// The line typed into an idle agent's session (one line, title cut to ~80 chars).
+fn wake_line(id: u32, title: &str) -> String {
+    let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = if title.chars().count() > 80 {
+        format!("{}...", title.chars().take(77).collect::<String>())
+    } else {
+        title
+    };
+    format!(
+        "AgentHome: task #{id} was assigned to you: {title}. Run `agenthome task show {id}` for the details."
+    )
+}
+
 impl App {
     pub fn new(config_path: PathBuf, prefs: Prefs, warning: Option<String>) -> App {
         let mut app = Self::blank(config_path, prefs, tasks::default_path());
@@ -806,19 +819,34 @@ impl App {
             ));
         }
         let running = self.is_running(a, 1);
-        if !running {
+        let mut wake = None;
+        let mut state = None;
+        if running {
+            let st = launch::State::of(cfg, a, 1, &self.running);
+            state = Some(st);
+            if st.should_wake() {
+                let title = tasks::get(&tasks::load(&self.tasks_path)?, task)
+                    .map(|t| t.title.clone())
+                    .unwrap_or_default();
+                wake = Some((cfg.instance_session(a, 1), wake_line(task, &title)));
+            }
+        } else {
             let mut a = a.clone();
             a.prompt = Some(text);
             launch::start(cfg, &a, 1)?;
         }
-        self.change_tasks(|t| tasks::assign(t, task, agent))?;
+        self.change_tasks(|t| tasks::assign(t, task, agent, !running))?;
         self.refresh();
-        Ok(if running {
-            format!(
-                "Task #{task} assigned to {agent} (it is running: automatic delivery comes in a later version; tell it about the task yourself)"
-            )
-        } else {
-            format!("Task #{task} assigned to {agent} and started")
+        Ok(match (state, wake) {
+            (None, _) => format!("Task #{task} assigned to {agent} and started"),
+            (Some(_), Some((session, line))) => {
+                tmux::send_line(&session, &line)?;
+                format!("Task #{task} assigned to {agent} and delivered (the agent was woken up)")
+            }
+            (Some(st), None) => format!(
+                "Task #{task} assigned to {agent} (it is {}: it will see the task at its next step)",
+                st.label()
+            ),
         })
     }
 
@@ -838,7 +866,7 @@ impl App {
         )?;
         self.reload();
         let started = self.with_instance(&id, launch::start);
-        self.change_tasks(|t| tasks::assign(t, a.task, &id))?;
+        self.change_tasks(|t| tasks::assign(t, a.task, &id, true))?;
         self.refresh();
         Ok(match started {
             Ok(_) => (
@@ -1368,6 +1396,16 @@ mod nav_tests {
 #[cfg(test)]
 mod task_tests {
     use super::*;
+
+    #[test]
+    fn wake_line_is_one_short_line() {
+        assert_eq!(
+            wake_line(3, "Fix\nthe  bug"),
+            "AgentHome: task #3 was assigned to you: Fix the bug. Run `agenthome task show 3` for the details."
+        );
+        let l = wake_line(1, &"x".repeat(200));
+        assert!(l.contains(&format!("{}...", "x".repeat(77))) && !l.contains('\n'));
+    }
 
     fn press(app: &mut App, code: KeyCode) {
         app.on_key(KeyEvent::new(code, KeyModifiers::NONE));

@@ -26,6 +26,24 @@ fn exact(session: &str) -> String {
     format!("={session}")
 }
 
+/// tmux argument lists that type `text` (literally) into the session and press Enter.
+fn send_line_args(session: &str, text: &str) -> [Vec<String>; 2] {
+    let t = exact(session);
+    let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+    [
+        a(&["send-keys", "-t", &t, "-l", text]),
+        a(&["send-keys", "-t", &t, "Enter"]),
+    ]
+}
+
+/// Types one line into the session and presses Enter.
+pub fn send_line(session: &str, text: &str) -> Result<()> {
+    for args in send_line_args(session, &text.replace(['\n', '\r'], " ")) {
+        run(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    }
+    Ok(())
+}
+
 /// Names of all running tmux sessions (empty if there is no tmux server).
 pub fn sessions() -> HashSet<String> {
     run(&["list-sessions", "-F", "#{session_name}"])
@@ -132,4 +150,16 @@ pub fn attach_blocking(session: &str) -> Result<()> {
         bail!("tmux attach sikertelen ({status})");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_line_builds_literal_then_enter() {
+        let [a, b] = send_line_args("s-dev", "hi `x`");
+        assert_eq!(a, ["send-keys", "-t", "=s-dev", "-l", "hi `x`"]);
+        assert_eq!(b, ["send-keys", "-t", "=s-dev", "Enter"]);
+    }
 }

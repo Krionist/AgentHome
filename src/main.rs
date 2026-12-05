@@ -108,6 +108,8 @@ enum TaskCmd {
     Doing { id: u32 },
     /// Mark a task todo
     Todo { id: u32 },
+    /// Show a task's text (what an assigned agent should do)
+    Show { id: u32 },
     /// Add a task
     Add {
         project: String,
@@ -131,6 +133,7 @@ fn run_task(action: TaskCmd) -> Result<()> {
         TaskCmd::Done { id } => println!("{}", tasks::cli_set(&path, id, Status::Done)?),
         TaskCmd::Doing { id } => println!("{}", tasks::cli_set(&path, id, Status::Doing)?),
         TaskCmd::Todo { id } => println!("{}", tasks::cli_set(&path, id, Status::Todo)?),
+        TaskCmd::Show { id } => println!("{}", tasks::cli_show(&path, id)?),
         TaskCmd::Add {
             project,
             title,
