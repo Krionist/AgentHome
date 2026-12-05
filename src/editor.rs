@@ -1,6 +1,7 @@
 //! Opens an editor in the agent's working directory, or on `agents.toml`.
 
 use crate::config::{Agent, Config, EditorMode, Project, Repo, Settings};
+use crate::tasks::Worktree;
 use crate::tmux;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -184,6 +185,22 @@ pub fn open_viewer(prefix: &str, configured: Option<&str>, file: &Path, id: u32)
     if !tmux::has_session(&session) {
         tmux::new_session(&session, dir, &cmd)?;
     }
+    Ok(Opened::Session(session))
+}
+
+/// Shows a task's diff (`<prefix>-diff-<id>` tmux session for terminal commands, run in the repo).
+pub fn open_diff(prefix: &str, configured: Option<&str>, wt: &Worktree, id: u32) -> Result<Opened> {
+    let cmd = crate::worktree::diff_argv(configured, &wt.base, &crate::worktree::branch(id));
+    if is_gui(&cmd[0], None) {
+        spawn_gui(&cmd, &wt.repo)?;
+        return Ok(Opened::Gui(cmd[0].clone()));
+    }
+    let session = format!("{prefix}-diff-{id}");
+    // A finished diff may linger (a pager still open): always show the current one.
+    if tmux::has_session(&session) {
+        tmux::kill_session(&session)?;
+    }
+    tmux::new_session(&session, &wt.repo, &cmd)?;
     Ok(Opened::Session(session))
 }
 

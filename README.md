@@ -100,6 +100,9 @@ Attaching (inside tmux, by the **Open mode** setting, `S`; default `popup`). The
   `bat`, `less` found on `PATH`. Same validation as the editor command; applies immediately; stored as `viewer`
   in `prefs.json` (left out when unset). See Tasks below.
 
+- **Diff command**: shows a worktree task's diff (`w` on a task). Empty = `git diff` in a pager. `{base}` / `{branch}`
+  placeholders, else `base...branch` is appended; same validation as the editor command; applies immediately; stored as
+  `diff` in `prefs.json` (left out when unset). See Worktrees below.
 - **Open mode**: `popup` (default), `window` or `pane`, see Attaching above. Enter/Space cycles
   popup, window, pane; applies immediately; stored as `open_mode` in `prefs.json` (left out when unset).
   Leaving `pane` closes the bottom pane.
@@ -145,19 +148,20 @@ calling agent wrote. Claude Code asks you to approve the tool calls themselves.
 Each project tab has a third section, `── Tasks ──`, below the project agents and the repos. Tasks live in
 `~/.local/state/agenthome/tasks.json` (`$XDG_STATE_HOME`); the TUI reloads the file when it changes.
 
-A task has a title, an optional description and a status (todo / doing / review / done). A top-level task can
+A task has a title, an optional description and a status (todo / doing / review / merge / done). A top-level task can
 have subtasks (two levels at most). A task with subtasks shows `done/total` (only done subtasks count) and its
 status follows its subtasks (any doing: doing; else any in review: review; else all done: done; some done:
 doing); only leaf tasks are toggled or assigned.
-Marks: `[ ]` todo, `[~]` doing, `[?]` review (magenta), `[x]` done; the assignee is shown dimmed after the title, and an agent's row
+Marks: `[ ]` todo, `[~]` doing, `[?]` review (magenta), `[M]` merge (blue), `[x]` done; the assignee is shown dimmed after the title, and an agent's row
 shows `#<id>` for its unfinished assigned task.
 
 | Key (on a task row) | Action |
 |---|---|
 | `a` | New subtask (on a subtask: a sibling); on the Tasks header: new top-level task for today; on a day group header: new top-level task on that day (Overdue: today, No date: no day). Title, then description (optional) |
 | `Enter` | Edit title and description |
-| `Space` | Toggle done (leaf tasks); a task in review: approve it (done) |
-| `b` | Send a task in review or done back to its agent (doing again, see Review below) |
+| `Space` | Toggle done (leaf tasks); a task in review: approve it (done); in merge: approve the merge (see Worktrees below) |
+| `w` | Worktree task: show the diff of its branch against main (see Worktrees below) |
+| `b` | Send a task in review, merge or done back to its agent (doing again, see Review below) |
 | `o` | Open the task's Markdown result in the viewer (`Task #<id> has no result yet` if there is none) |
 | `h` / `l` | Collapse / expand the subtasks |
 | `g` | Assign to an agent |
@@ -223,7 +227,7 @@ Space-separated terms, all must hold, case-insensitive:
 | `@name` | the assignee's id contains it |
 | `!high` `!med` `!low` | the priority (a subtask: its parent's) |
 | `is:open` | not done |
-| `is:todo` `is:doing` `is:review` `is:done` | the (effective) status |
+| `is:todo` `is:doing` `is:review` `is:merge` `is:done` | the (effective) status |
 | `is:blocked` | blocked by an open dependency |
 | `is:unassigned` | no assignee |
 
@@ -280,6 +284,22 @@ After a new task is created, the assign popup opens right away (`Esc` leaves the
   changes (`Task #<id> sent back (no running agent to notify)`). A task with subtasks: use a subtask.
 - Time tracking only counts `doing`: time in `review` is not credited to `active`/`waiting` (it still shows in `elapsed`).
 
+**Worktrees.** In the new/edit task popup `Tab` moves between title, description and the **separate worktree**
+checkbox (`Space` toggles it, `Enter` saves). Such a task gets its own git worktree when it is first assigned:
+`<repo>/../<repo>-wt/task-<id>` on a new branch `task-<id>` created from `main` (else `master`), so nothing needs
+to be git-ignored. Only repo-level agents of a git repo qualify (otherwise: `Task #<id> needs a worktree: pick a
+repo-level agent…` / `… is not a git repository…`). The agent's prompt names the worktree ("work ONLY in …"); a
+stopped agent also gets it as `--add-dir`. The worktree is stored in `tasks.json` (`worktree`, `wt`; left out when unset).
+- When the agent submits its result (`agenthome task result`) the task becomes `merge` (`[M]`, blue, `is:merge`)
+  instead of `review`; `Enter`/`o` open the result like in review.
+- `Space` on a `merge` task approves the merge: the task is `doing` again and the agent gets (like `b`: hook text, plus a
+  typed line for an idle agent) the instructions to check out main in the repo, `git merge task-<id>` (resolving
+  conflicts itself, or reporting back with `agenthome task result`), remove the worktree and branch, and run
+  `agenthome task done <id>`. `b` sends it back for rework instead.
+- `w` shows the diff `git diff main...task-<id>` in the open mode (own tmux session `<prefix>-diff-<id>`, run in the
+  repo; default `git -c core.pager="less -R" diff --color=always`). The **Diff command** setting (`S`, `diff` in
+  `prefs.json`) replaces it, e.g. `delta`, `lazygit`, `git difftool -d`: `{base}` / `{branch}` are replaced by the
+  branch names, without them `base...branch` is appended (`git difftool {base} {branch}`). Words are split on spaces.
 **Result viewer (`o`).** Terminal viewers run in their own tmux session `<prefix>-view-<id>` (shown in the bottom
 pane like the editor; the session ends when you quit the viewer with `q`): `glow -p <file>`, `mdcat -p <file>`,
 `bat --paging=always -l md <file>`, `less <file>`. Without the **Markdown viewer** setting (`S`) the first

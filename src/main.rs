@@ -8,6 +8,7 @@ mod store;
 mod tasks;
 mod tmux;
 mod ui;
+mod worktree;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};

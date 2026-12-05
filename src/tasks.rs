@@ -14,6 +14,32 @@ fn report_line(id: u32) -> String {
     )
 }
 
+/// Closing part for a worktree task: the result goes to merge approval, the agent merges itself.
+fn merge_report_line(id: u32) -> String {
+    format!(
+        "When you have finished, commit everything on the task branch, do NOT mark the task done yourself and do NOT merge yet. Submit your result as a short Markdown summary (what you did, what to check) by running:\n\nagenthome task result {id} <<'EOF'\n<your summary>\nEOF\n\nThis moves the task to merge; the user approves the merge."
+    )
+}
+
+/// Worktree part of a task prompt: where to work.
+fn worktree_line(id: u32, wt: &Worktree) -> String {
+    format!(
+        "This task has its own git worktree: work ONLY in {} (branch task-{id}, created from {}); `cd` there first and keep every edit, build and commit inside it.",
+        wt.path.display(),
+        wt.base
+    )
+}
+
+/// The merge instructions an agent gets when the user approved a worktree task.
+pub fn merge_line(id: u32, wt: &Worktree) -> String {
+    format!(
+        "The user approved task #{id}: merge it now. In the main repository {repo}: check out {base}, run `git merge task-{id}` and resolve any conflicts yourself (if you cannot, submit the problem with `agenthome task result {id}`). Then remove the worktree and the branch (`git worktree remove {path}`, `git branch -d task-{id}`) and finally run `agenthome task done {id}`.",
+        repo = wt.repo.display(),
+        base = wt.base,
+        path = wt.path.display()
+    )
+}
+
 /// Added to the delivered prompt of a task that was sent back.
 fn sent_back_line(id: u32) -> String {
     format!(
@@ -28,6 +54,8 @@ pub enum Status {
     Doing,
     /// The agent submitted a result; the user approves (done) or sends it back (doing).
     Review,
+    /// A worktree task: the agent submitted its result; the user approves the merge.
+    Merge,
     Done,
 }
 
@@ -37,9 +65,21 @@ impl Status {
             Status::Todo => "todo",
             Status::Doing => "doing",
             Status::Review => "review",
+            Status::Merge => "merge",
             Status::Done => "done",
         }
     }
+}
+
+/// The git worktree of a task (created when it is first assigned).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Worktree {
+    /// The worktree directory (branch `task-<id>`).
+    pub path: PathBuf,
+    /// The repository it belongs to.
+    pub repo: PathBuf,
+    /// The branch it was created from (and is merged into).
+    pub base: String,
 }
 
 /// Task priority; the order is the sort order (High is the greatest).
@@ -137,6 +177,15 @@ pub struct Task {
     /// The task was sent back for rework and the agent has not been told yet.
     #[serde(default, skip_serializing_if = "is_false")]
     pub sent_back: bool,
+    /// The task asks for its own git worktree (made when it is assigned).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub worktree: bool,
+    /// The worktree, once created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wt: Option<Worktree>,
+    /// The merge was approved: the agent merges, removes the worktree and marks the task done.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub merging: bool,
     /// Seconds the assignee(s) spent `working` on the task (several agents add up).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub active_secs: u64,
@@ -197,7 +246,7 @@ pub fn get(tasks: &[Task], id: u32) -> Option<&Task> {
     tasks.iter().find(|t| t.id == id)
 }
 
-fn get_mut(tasks: &mut [Task], id: u32) -> Result<&mut Task> {
+pub fn get_mut(tasks: &mut [Task], id: u32) -> Result<&mut Task> {
     tasks
         .iter_mut()
         .find(|t| t.id == id)
@@ -273,6 +322,9 @@ pub fn add_planned(
         assigned_at: None,
         done_at: None,
         sent_back: false,
+        worktree: false,
+        wt: None,
+        merging: false,
         active_secs: 0,
         waiting_secs: 0,
         blocked_by: Vec::new(),
@@ -331,6 +383,7 @@ fn sync_done_at(t: &mut Task, now: i64) {
     if t.status == Status::Done {
         t.done_at.get_or_insert(now);
         t.sent_back = false;
+        t.merging = false;
     } else {
         t.done_at = None;
     }
@@ -546,11 +599,12 @@ pub fn parse_filter(input: &str) -> Result<Filter> {
                 "todo" => Term::Status(Status::Todo),
                 "doing" => Term::Status(Status::Doing),
                 "review" => Term::Status(Status::Review),
+                "merge" => Term::Status(Status::Merge),
                 "done" => Term::Status(Status::Done),
                 "blocked" => Term::Blocked,
                 "unassigned" => Term::Unassigned,
                 _ => bail!(
-                    "unknown filter '{tok}': use is:open, is:todo, is:doing, is:review, is:done, is:blocked or is:unassigned"
+                    "unknown filter '{tok}': use is:open, is:todo, is:doing, is:review, is:merge, is:done, is:blocked or is:unassigned"
                 ),
             }
         } else {
@@ -610,7 +664,7 @@ pub fn progress(tasks: &[Task], id: u32) -> Option<(usize, usize)> {
     })
 }
 
-/// A parent task's status follows its subtasks (any doing: doing; else any review: review; else
+/// A parent task's status follows its subtasks (any doing: doing; else any review: review; else any merge: merge; else
 /// all done: done; some done: doing; else todo); a leaf's is its own.
 pub fn effective_status(tasks: &[Task], t: &Task) -> Status {
     let c = children(tasks, t.id);
@@ -622,6 +676,8 @@ pub fn effective_status(tasks: &[Task], t: &Task) -> Status {
         Status::Doing
     } else if c.iter().any(|s| s.status == Status::Review) {
         Status::Review
+    } else if c.iter().any(|s| s.status == Status::Merge) {
+        Status::Merge
     } else if done == c.len() {
         Status::Done
     } else if done > 0 {
@@ -722,13 +778,36 @@ pub fn send_back(tasks: &mut [Task], id: u32) -> Result<()> {
     if t.archived {
         bail!("task #{id} is archived");
     }
-    if !matches!(t.status, Status::Review | Status::Done) {
-        bail!("only tasks in review or done can be sent back");
+    if !matches!(t.status, Status::Review | Status::Merge | Status::Done) {
+        bail!("only tasks in review, merge or done can be sent back");
     }
     t.status = Status::Doing;
     t.notified = false;
     t.sent_back = true;
+    t.merging = false;
     t.done_at = None;
+    Ok(())
+}
+
+/// Asks (or stops asking) for a git worktree; a created one stays.
+pub fn set_worktree(tasks: &mut [Task], id: u32, value: bool) -> Result<()> {
+    let t = get_mut(tasks, id)?;
+    if !value && t.wt.is_some() {
+        bail!("task #{id} already has a worktree");
+    }
+    t.worktree = value;
+    Ok(())
+}
+
+/// Approves a task in merge: doing again with the merge instructions to be delivered.
+pub fn approve_merge(tasks: &mut [Task], id: u32) -> Result<()> {
+    let t = get_mut(tasks, id)?;
+    if t.status != Status::Merge || t.wt.is_none() {
+        bail!("task #{id} is not waiting for a merge");
+    }
+    t.status = Status::Doing;
+    t.notified = false;
+    t.merging = true;
     Ok(())
 }
 
@@ -1219,7 +1298,14 @@ pub fn prompt_for(tasks: &[Task], t: &Task) -> String {
     if let Some(p) = t.parent.and_then(|pid| get(tasks, pid)) {
         s.push_str(&format!("\n(Part of #{}: {})\n", p.id, p.title));
     }
-    s.push_str(&format!("\n{}", report_line(t.id)));
+    if let Some(wt) = &t.wt {
+        s.push_str(&format!("\n{}\n", worktree_line(t.id, wt)));
+    }
+    match &t.wt {
+        Some(wt) if t.merging => s.push_str(&format!("\n{}", merge_line(t.id, wt))),
+        Some(_) => s.push_str(&format!("\n{}", merge_report_line(t.id))),
+        None => s.push_str(&format!("\n{}", report_line(t.id))),
+    }
     s
 }
 
@@ -1325,11 +1411,20 @@ pub fn cli_result(path: &Path, results: &Path, id: u32, input: &str) -> Result<S
         .and_then(|_| std::fs::write(&file, text))
         .with_context(|| format!("not writable: {}", file.display()))?;
     let t = get_mut(&mut v, id)?;
-    t.status = Status::Review;
+    let status = if t.wt.is_some() {
+        Status::Merge
+    } else {
+        Status::Review
+    };
+    t.status = status;
     t.done_at = None;
     t.sent_back = false;
+    t.merging = false;
     save(path, &v)?;
-    Ok(format!("task #{id} result saved, moved to review"))
+    Ok(format!(
+        "task #{id} result saved, moved to {}",
+        status.label()
+    ))
 }
 
 /// `agenthome task done|doing|todo <id>`: updates the store at `path`, returns the confirmation.
@@ -1440,6 +1535,7 @@ pub fn cli_list(
             Status::Todo => ' ',
             Status::Doing => '~',
             Status::Review => '?',
+            Status::Merge => 'M',
             Status::Done => 'x',
         };
         let who = t
@@ -2975,5 +3071,73 @@ mod tests {
         assert!(!cli_show(&f, &res, 1, 5000).unwrap().contains("Tokens"));
         // the agent's prompt carries no token line
         assert!(!prompt_for(&v, get(&v, 4).unwrap()).contains("Tokens"));
+    }
+
+    fn with_wt(v: &mut [Task], id: u32) {
+        let t = get_mut(v, id).unwrap();
+        t.worktree = true;
+        t.wt = Some(Worktree {
+            path: "/c/app-wt/task-2".into(),
+            repo: "/c/app".into(),
+            base: "main".into(),
+        });
+    }
+
+    #[test]
+    fn merge_status_storage_filter_and_flow() {
+        assert_eq!(serde_json::to_string(&Status::Merge).unwrap(), "\"merge\"");
+        assert_eq!(Status::Merge.label(), "merge");
+        // Old files (no worktree fields) load, and the new fields are not written when unset.
+        let old = r#"[{"id":1,"project":"p","title":"t","status":"doing"}]"#;
+        let v: Vec<Task> = serde_json::from_str(old).unwrap();
+        assert!(!v[0].worktree && v[0].wt.is_none() && !v[0].merging);
+        let out = serde_json::to_string(&v).unwrap();
+        assert!(!out.contains("worktree") && !out.contains("merging") && !out.contains("\"wt\""));
+        // is:merge filter and the parent's status (review wins over merge, merge over done).
+        let mut v = sample();
+        v[1].status = Status::Merge;
+        let f = parse_filter("is:merge").unwrap();
+        assert!(f.matches(&v, &v[1]) && !f.matches(&v, &v[3]));
+        assert_eq!(effective_status(&v, &v[0]), Status::Merge);
+        // A worktree task: the result moves it to merge, not review; others still go to review.
+        let dir = std::env::temp_dir().join(format!("agenthome-merge-{}", std::process::id()));
+        let f = dir.join("tasks.json");
+        let mut v = sample();
+        with_wt(&mut v, 2);
+        save(&f, &v).unwrap();
+        cli_result(&f, &res(&f), 2, "done").unwrap();
+        assert_eq!(get(&load(&f).unwrap(), 2).unwrap().status, Status::Merge);
+        let m = cli_result(&f, &res(&f), 3, "done").unwrap();
+        assert!(m.ends_with("moved to review"), "{m}");
+        // Approving: doing again with the merge instructions to deliver; only from merge.
+        let mut v = load(&f).unwrap();
+        assert!(approve_merge(&mut v, 3).is_err());
+        approve_merge(&mut v, 2).unwrap();
+        let t = get(&v, 2).unwrap();
+        assert!(t.status == Status::Doing && !t.notified && t.merging);
+        let p = prompt_for(&v, t);
+        assert!(
+            p.contains("git merge task-2") && p.contains("/c/app-wt/task-2"),
+            "{p}"
+        );
+        assert!(p.contains("agenthome task done 2") && !p.contains("do NOT merge yet"));
+        get_mut(&mut v, 2).unwrap().assignee = Some("p/r/a".into());
+        let h = hook_output(&v, "p/r/a", "Stop").unwrap();
+        assert!(h.contains("git merge task-2") && !h.contains("sent back for rework"));
+        // A merge status can be sent back; done clears the flag.
+        let mut w = load(&f).unwrap();
+        send_back(&mut w, 2).unwrap();
+        assert_eq!(get(&w, 2).unwrap().status, Status::Doing);
+        set_status(&mut v, 2, Status::Done, 5).unwrap();
+        assert!(!get(&v, 2).unwrap().merging);
+        // The worktree flag cannot be dropped once the worktree exists.
+        assert!(set_worktree(&mut v, 2, false).is_err());
+        set_worktree(&mut v, 3, true).unwrap();
+        assert!(get(&v, 3).unwrap().worktree);
+        let mut open = sample();
+        with_wt(&mut open, 2);
+        let p = prompt_for(&open, get(&open, 2).unwrap());
+        assert!(p.contains("work ONLY in /c/app-wt/task-2") && p.contains("do NOT merge yet"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

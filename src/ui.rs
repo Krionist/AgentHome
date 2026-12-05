@@ -432,7 +432,11 @@ pub fn draw(f: &mut Frame, app: &App) {
         Some(Node::Task(_, id)) => tasks::get(&app.tasks, id).map(|t| TaskInfo {
             has_children: !tasks::children(&app.tasks, id).is_empty(),
             done: tasks::effective_status(&app.tasks, t) == Status::Done,
-            review: tasks::effective_status(&app.tasks, t) == Status::Review,
+            review: matches!(
+                tasks::effective_status(&app.tasks, t),
+                Status::Review | Status::Merge
+            ),
+            worktree: t.wt.is_some(),
             has_result: app.has_result(t.id),
             archived: t.archived,
             top_level: t.parent.is_none(),
@@ -574,7 +578,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 Line::from(format!("Filter: {}▏", d.input)),
                 Line::from(""),
                 Line::from(
-                    "words, @agent, !high/!med/!low, is:open/todo/doing/review/done/blocked/unassigned. Enter: apply (empty: clear), Esc: cancel"
+                    "words, @agent, !high/!med/!low, is:open/todo/doing/review/merge/done/blocked/unassigned. Enter: apply (empty: clear), Esc: cancel"
                         .dark_gray(),
                 ),
             ])
@@ -585,7 +589,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
 
     if let Some(t) = &app.task_form {
-        let r = centered(f.area(), 90, 18);
+        let r = centered(f.area(), 90, 19);
         f.render_widget(Clear, r);
         let cursor = |on: bool| if on { "▏" } else { "" };
         let title = match (t.edit, t.parent) {
@@ -601,9 +605,10 @@ pub fn draw(f: &mut Frame, app: &App) {
         let inner = Block::default().borders(Borders::ALL).title(title);
         let body = inner.inner(r);
         f.render_widget(inner, r);
-        let [title_a, desc_a, help_a] = Layout::vertical([
+        let [title_a, desc_a, wt_a, help_a] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(3),
+            Constraint::Length(1),
             Constraint::Length(1),
         ])
         .areas(body);
@@ -614,6 +619,19 @@ pub fn draw(f: &mut Frame, app: &App) {
                 cursor(t.field == TaskField::Title)
             )),
             title_a,
+        );
+        let wt_on = t.field == TaskField::Worktree;
+        f.render_widget(
+            Paragraph::new(format!(
+                "{} separate worktree (Tab to this field, Space: toggle)",
+                if t.worktree { "[x]" } else { "[ ]" }
+            ))
+            .style(if wt_on {
+                Style::new().cyan()
+            } else {
+                Style::new()
+            }),
+            wt_a,
         );
         let on = t.field == TaskField::Description;
         f.render_widget(
@@ -633,7 +651,8 @@ pub fn draw(f: &mut Frame, app: &App) {
         );
         f.render_widget(
             Paragraph::new(
-                "Enter: next / save, Ctrl+E: edit description in $EDITOR, Esc: cancel".dark_gray(),
+                "Enter: next / save, Tab: next field, Ctrl+E: edit description in $EDITOR, Esc: cancel"
+                    .dark_gray(),
             ),
             help_a,
         );
@@ -748,7 +767,10 @@ pub fn draw(f: &mut Frame, app: &App) {
                 "a",
                 "on the Tasks header: new task; on a task: new subtask (then pick an agent, Esc to skip)",
             ),
-            ("Enter", "edit the task (in review: open its result)"),
+            (
+                "Enter",
+                "edit the task (in review or merge: open its result)",
+            ),
             ("t", "top-level task: move it to today"),
             (
                 "m",
@@ -763,11 +785,15 @@ pub fn draw(f: &mut Frame, app: &App) {
             ),
             (
                 "Space",
-                "task: toggle done; a task in review: approve it (done)",
+                "task: toggle done; a task in review: approve it (done); in merge: approve the merge (the agent merges, then it is done)",
             ),
             (
                 "b",
-                "send a task in review or done back to its agent (doing again)",
+                "send a task in review, merge or done back to its agent (doing again)",
+            ),
+            (
+                "w",
+                "worktree task: show the diff task branch vs main (S: set the diff command)",
             ),
             (
                 "o",
@@ -787,7 +813,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             ),
             (
                 "/",
-                "filter the tasks: words, @agent, !high|!med|!low, is:open|todo|doing|review|done|blocked|unassigned",
+                "filter the tasks: words, @agent, !high|!med|!low, is:open|todo|doing|review|merge|done|blocked|unassigned",
             ),
             ("Esc", "clear the active filter (quits when there is none)"),
             ("Other", ""),
@@ -797,7 +823,10 @@ pub fn draw(f: &mut Frame, app: &App) {
                 "config file menu: pick a toml to edit (j/k, Enter; reloads when saved)",
             ),
             ("R", "reload the config"),
-            ("S", "settings (config path, editor, viewer, headroom)"),
+            (
+                "S",
+                "settings (config path, editor, viewer, diff, headroom)",
+            ),
             ("?", "this help"),
             (
                 "q / Esc",
@@ -887,8 +916,8 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     if let Some(m) = &app.settings {
         let area = f.area();
-        let w = 72.min(area.width);
-        let h = 11.min(area.height);
+        let w = 100.min(area.width);
+        let h = 15.min(area.height);
         let r = Rect::new(
             area.x + (area.width - w) / 2,
             area.y + (area.height - h) / 2,
@@ -921,6 +950,13 @@ pub fn draw(f: &mut Frame, app: &App) {
                 app.prefs.editor.as_deref().unwrap_or("(from config)")
             ),
         };
+        let diff = match (&m.editing, m.sel) {
+            (Some(t), 5) => format!("Diff command: {t}▏"),
+            _ => format!(
+                "Diff command: {}",
+                app.prefs.diff.as_deref().unwrap_or("(git diff in a pager)")
+            ),
+        };
         let viewer = match (&m.editing, m.sel) {
             (Some(t), 3) => format!("Markdown viewer: {t}▏"),
             _ => format!(
@@ -949,11 +985,16 @@ pub fn draw(f: &mut Frame, app: &App) {
             Line::from(editor),
             Line::from(viewer),
             Line::from(format!("Open mode: {} ({})", mode.name(), mode.describe())),
+            Line::from(diff),
         ];
         lines[m.sel] = std::mem::take(&mut lines[m.sel]).patch_style(hl);
         lines.push(Line::from(""));
         lines.push(Line::from(
-            "Editor, viewer and open mode apply at once; Headroom for agents started afterwards."
+            "Editor, viewer, diff and open mode apply at once; Headroom for agents started afterwards."
+                .dark_gray(),
+        ));
+        lines.push(Line::from(
+            "Diff (w on a worktree task): e.g. `delta`, `lazygit`, `git difftool {base} {branch}`; without {base}/{branch} `base...branch` is appended."
                 .dark_gray(),
         ));
         lines.push(Line::from(
@@ -965,7 +1006,9 @@ pub fn draw(f: &mut Frame, app: &App) {
             .dark_gray(),
         ));
         f.render_widget(
-            Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" Settings ")),
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(Block::default().borders(Borders::ALL).title(" Settings ")),
             r,
         );
     }
@@ -998,6 +1041,7 @@ fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
         Status::Todo => ("[ ]", Color::Reset),
         Status::Doing => ("[~]", Color::Yellow),
         Status::Review => ("[?]", Color::Magenta),
+        Status::Merge => ("[M]", Color::Blue),
         Status::Done => ("[x]", Color::DarkGray),
     };
     let indent = if t.parent.is_some() { "      " } else { "    " };
@@ -1047,6 +1091,7 @@ fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
         Status::Todo => Color::DarkGray,
         Status::Doing => Color::Yellow,
         Status::Review => Color::Magenta,
+        Status::Merge => Color::Blue,
         Status::Done => Color::Cyan,
     };
     Row::new::<Vec<Cell>>(vec![
@@ -1235,6 +1280,8 @@ struct TaskInfo {
     review: bool,
     /// The task has a result file.
     has_result: bool,
+    /// The task has a git worktree (`w` shows its diff).
+    worktree: bool,
     archived: bool,
     top_level: bool,
     /// A Tasks filter is active.
@@ -1308,6 +1355,9 @@ fn footer_keys(node: Option<Node>, task: TaskInfo) -> Vec<(&'static str, &'stati
             }
             if task.has_result {
                 v.push(("o", "view result"));
+            }
+            if task.worktree && !task.done {
+                v.push(("w", "diff"));
             }
             if task.top_level {
                 v.extend([
@@ -1410,6 +1460,7 @@ mod tests {
                     done,
                     review: false,
                     has_result: false,
+                    worktree: false,
                     archived,
                     top_level,
                     filtered: false,
@@ -1445,6 +1496,19 @@ mod tests {
         let o = info(false, false, false);
         assert!(!has(&o, "b") && !has(&o, "o") && space(&o) == Some("done/undone"));
         assert!(has(&info(false, false, true), "o"));
+        let wt = |worktree, done| {
+            footer_keys(
+                Some(Node::Task(0, 1)),
+                TaskInfo {
+                    worktree,
+                    done,
+                    top_level: true,
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(has(&wt(true, false), "w") && !has(&wt(false, false), "w"));
+        assert!(!has(&wt(true, true), "w"), "no diff once done");
         let parent = footer_keys(
             Some(Node::Task(0, 1)),
             TaskInfo {

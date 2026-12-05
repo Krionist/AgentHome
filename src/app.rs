@@ -3,7 +3,7 @@
 use crate::config::{self, Agent, Config, Settings, types_path};
 use crate::prefs::{self, OpenMode, Prefs};
 use crate::tasks::{self, DayGroup, Priority, Status, Task};
-use crate::{editor, launch, tmux};
+use crate::{editor, launch, tmux, worktree};
 use anyhow::{Result, anyhow};
 use chrono::NaiveDate;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -95,6 +95,8 @@ pub struct Create {
 pub enum TaskField {
     Title,
     Description,
+    /// The "separate worktree" checkbox.
+    Worktree,
 }
 
 /// State of the new/edit task popup.
@@ -109,6 +111,8 @@ pub struct TaskForm {
     pub description: String,
     /// New top-level task: its day.
     pub day: Option<NaiveDate>,
+    /// The task gets its own git worktree when assigned.
+    pub worktree: bool,
 }
 
 /// State of the "move task to another day" popup (one text field).
@@ -164,9 +168,10 @@ pub struct Assign {
 
 /// State of the settings popup.
 pub struct SettingsMenu {
-    /// 0 = config file, 1 = Headroom, 2 = editor command, 3 = Markdown viewer, 4 = open mode.
+    /// 0 = config file, 1 = Headroom, 2 = editor command, 3 = Markdown viewer, 4 = open mode,
+    /// 5 = diff command.
     pub sel: usize,
-    /// Text being typed for the config file, editor or viewer row.
+    /// Text being typed for the config file, editor, viewer or diff row.
     pub editing: Option<String>,
 }
 
@@ -269,6 +274,14 @@ fn wake_line(id: u32, title: &str) -> String {
 fn rework_line(id: u32, title: &str) -> String {
     format!(
         "AgentHome: task #{id} was sent back for rework: {}. Run `agenthome task show {id}` for the details.",
+        short_title(title)
+    )
+}
+
+/// The line typed into an idle agent's session when its worktree task may be merged.
+fn merge_wake_line(id: u32, title: &str) -> String {
+    format!(
+        "AgentHome: task #{id} was approved for merge: {}. Run `agenthome task show {id}` for the instructions.",
         short_title(title)
     )
 }
@@ -888,6 +901,7 @@ impl App {
             title: String::new(),
             description: String::new(),
             day,
+            worktree: false,
         });
     }
 
@@ -907,16 +921,28 @@ impl App {
             title: t.title.clone(),
             description: t.description.clone(),
             day: t.day,
+            worktree: t.worktree,
         });
     }
 
     fn on_task_form_key(&mut self, mut f: TaskForm, k: KeyEvent) {
+        let mut none = String::new();
         let text = match f.field {
             TaskField::Title => &mut f.title,
             TaskField::Description => &mut f.description,
+            TaskField::Worktree => &mut none,
         };
         match (f.field, k.code) {
             (_, KeyCode::Esc) => return,
+            (_, KeyCode::Tab) => {
+                f.field = match f.field {
+                    TaskField::Title => TaskField::Description,
+                    TaskField::Description => TaskField::Worktree,
+                    TaskField::Worktree => TaskField::Title,
+                }
+            }
+            (TaskField::Worktree, KeyCode::Char(' ')) => f.worktree = !f.worktree,
+            (TaskField::Worktree, KeyCode::Char(_)) => {}
             (TaskField::Description, KeyCode::Char('e'))
                 if k.modifiers.contains(KeyModifiers::CONTROL) =>
             {
@@ -933,12 +959,14 @@ impl App {
                     f.field = TaskField::Description;
                 }
             }
-            (TaskField::Description, KeyCode::Enter) => {
+            (TaskField::Description | TaskField::Worktree, KeyCode::Enter) => {
                 let r = match f.edit {
-                    Some(id) => self
-                        .change_tasks(|t| tasks::edit(t, id, &f.title, &f.description).map(|_| id)),
+                    Some(id) => self.change_tasks(|t| {
+                        tasks::edit(t, id, &f.title, &f.description)?;
+                        tasks::set_worktree(t, id, f.worktree).map(|_| id)
+                    }),
                     None => self.change_tasks(|t| {
-                        tasks::add_planned(
+                        let id = tasks::add_planned(
                             t,
                             &f.project,
                             &f.title,
@@ -946,7 +974,8 @@ impl App {
                             f.parent,
                             f.day,
                             Priority::None,
-                        )
+                        )?;
+                        tasks::set_worktree(t, id, f.worktree).map(|_| id)
                     }),
                 };
                 match r {
@@ -1355,9 +1384,42 @@ impl App {
         Ok(tasks::prompt_for(&all, t))
     }
 
+    /// A worktree task gets its git worktree + branch (once) before its agent is told about it.
+    /// Only for repo-level agents (`project/repo/agent`) of a git repo; returns the path.
+    fn prepare_worktree(&mut self, task: u32, agent_or_scope: &str) -> Result<Option<PathBuf>> {
+        let Some(t) = tasks::get(&self.tasks, task).filter(|t| t.worktree) else {
+            return Ok(None);
+        };
+        if let Some(wt) = &t.wt {
+            return Ok(Some(wt.path.clone()));
+        }
+        let repo = self
+            .config
+            .as_ref()
+            .and_then(|c| {
+                c.projects.iter().flat_map(|p| &p.repos).find(|r| {
+                    r.id == agent_or_scope || r.agents.iter().any(|a| a.id == agent_or_scope)
+                })
+            })
+            .map(|r| r.path.clone())
+            .ok_or_else(|| {
+                anyhow!(
+                    "Task #{task} needs a worktree: pick a repo-level agent (a project-level agent has no repo)"
+                )
+            })?;
+        let wt = worktree::create(&repo, task)?;
+        let path = wt.path.clone();
+        self.change_tasks(|t| {
+            tasks::get_mut(t, task)?.wt = Some(wt);
+            Ok(())
+        })?;
+        Ok(Some(path))
+    }
+
     /// Assigns the task to an existing agent: a stopped one is started with the task as its
     /// first prompt (no attach); a running one is only assigned.
     fn assign_existing(&mut self, task: u32, agent: &str) -> Result<String> {
+        let wt_dir = self.prepare_worktree(task, agent)?;
         let text = self.task_prompt(task)?;
         let cfg = self
             .config
@@ -1372,6 +1434,7 @@ impl App {
         let running = self.is_running(a, 1);
         if !running {
             let mut a = a.clone();
+            a.extra_dirs.extend(wt_dir);
             a.prompt = Some(text);
             a.prompt_is_task = true; // passed even when the saved session is resumed
             launch::start(cfg, &a, 1)?;
@@ -1428,7 +1491,11 @@ impl App {
 
     /// `Space` on a task: done <-> todo, a task in review is approved.
     fn space_task(&mut self, pi: usize, id: u32) {
-        let review = tasks::get(&self.tasks, id).is_some_and(|t| t.status == Status::Review);
+        let status = tasks::get(&self.tasks, id).map(|t| t.status);
+        if status == Some(Status::Merge) {
+            return self.approve_merge(pi, id);
+        }
+        let review = status == Some(Status::Review);
         match self.change_tasks(|t| tasks::toggle_done(t, id, tasks::now())) {
             Ok(()) => {
                 self.follow_task(pi, id);
@@ -1449,30 +1516,69 @@ impl App {
         }
         self.follow_task(pi, id);
         let line = rework_line(id, &self.task_title(id));
+        self.notify_agent(id, agent, "sent back", &line);
+    }
+
+    /// `Space` on a task in merge: the agent is told to merge the branch into main, remove the
+    /// worktree and branch, and mark the task done.
+    fn approve_merge(&mut self, pi: usize, id: u32) {
+        let agent = tasks::get(&self.tasks, id).and_then(|t| t.assignee.clone());
+        if let Err(e) = self.change_tasks(|t| tasks::approve_merge(t, id)) {
+            self.message = Some((format!("{e:#}"), true));
+            return;
+        }
+        self.follow_task(pi, id);
+        let line = merge_wake_line(id, &self.task_title(id));
+        self.notify_agent(id, agent, "approved for merge", &line);
+    }
+
+    /// Delivers `line` to the task's agent and reports it as `Task #id <what> ...`.
+    fn notify_agent(&mut self, id: u32, agent: Option<String>, what: &str, line: &str) {
         let delivery = match agent {
-            Some(a) => self.deliver_running(&a, &line),
+            Some(a) => self.deliver_running(&a, line),
             None => Ok(None),
         };
         self.message = Some(match delivery {
             Ok(None) => (
-                format!("Task #{id} sent back (no running agent to notify)"),
+                format!("Task #{id} {what} (no running agent to notify)"),
                 false,
             ),
             Ok(Some(Delivery::Woken)) => (
-                format!("Task #{id} sent back and delivered (the agent was woken up)"),
+                format!("Task #{id} {what} and delivered (the agent was woken up)"),
                 false,
             ),
             Ok(Some(Delivery::Pending(st))) => (
-                format!(
-                    "Task #{id} sent back (the agent is {st}: it will see it at its next step)"
-                ),
+                format!("Task #{id} {what} (the agent is {st}: it will see it at its next step)"),
                 false,
             ),
             Err(e) => (
-                format!("Task #{id} sent back, but the agent could not be woken: {e:#}"),
+                format!("Task #{id} {what}, but the agent could not be woken: {e:#}"),
                 true,
             ),
         });
+    }
+
+    /// `w` on a task: shows the diff of its branch against main (diff command setting).
+    fn diff_task(&mut self, id: u32) {
+        let Some(t) = tasks::get(&self.tasks, id) else {
+            return;
+        };
+        let Some(wt) = t.wt.clone().filter(|_| t.status != Status::Done) else {
+            self.info(format!("Task #{id} has no open worktree"));
+            return;
+        };
+        let prefix = self.config.as_ref().map_or_else(
+            || Settings::default().tmux_prefix,
+            |c| c.settings.tmux_prefix.clone(),
+        );
+        match editor::open_diff(&prefix, self.prefs.diff.as_deref(), &wt, id) {
+            Ok(editor::Opened::Session(s)) => {
+                self.pending_attach = Some(s);
+                self.refresh();
+            }
+            Ok(editor::Opened::Gui(name)) => self.info(format!("Opened in {name}")),
+            Err(e) => self.message = Some((format!("{e:#}"), true)),
+        }
     }
 
     /// `o` on a task: opens its Markdown result in the viewer.
@@ -1505,6 +1611,7 @@ impl App {
     /// Creates an agent (the task text is its stored first prompt), starts it and assigns the task.
     /// Returns (status message, is_error).
     fn create_and_assign(&mut self, a: &Assign) -> Result<(String, bool)> {
+        self.prepare_worktree(a.task, &a.scopes[a.scope_sel])?;
         let text = self.task_prompt(a.task)?;
         let cfg = self
             .config
@@ -1600,6 +1707,7 @@ impl App {
                     let r = match s.sel {
                         2 => self.set_editor(text.trim()),
                         3 => self.set_viewer(text.trim()),
+                        5 => self.set_diff(text.trim()),
                         _ => self.set_config_path(text.trim()),
                     };
                     if let Err(e) = r {
@@ -1616,9 +1724,9 @@ impl App {
             KeyCode::Esc => return,
             KeyCode::Char('j' | 'k') | KeyCode::Down | KeyCode::Up => {
                 s.sel = if matches!(k.code, KeyCode::Char('j') | KeyCode::Down) {
-                    (s.sel + 1) % 5
+                    (s.sel + 1) % 6
                 } else {
-                    (s.sel + 4) % 5
+                    (s.sel + 5) % 6
                 }
             }
             KeyCode::Enter | KeyCode::Char(' ') if s.sel == 4 => self.cycle_open_mode(),
@@ -1627,6 +1735,7 @@ impl App {
                     s.editing = Some(match s.sel {
                         2 => self.prefs.editor.clone().unwrap_or_default(),
                         3 => self.prefs.viewer.clone().unwrap_or_default(),
+                        5 => self.prefs.diff.clone().unwrap_or_default(),
                         _ => self
                             .prefs
                             .config_path
@@ -1700,6 +1809,19 @@ impl App {
             return Err(e);
         }
         self.info("Markdown viewer saved");
+        Ok(())
+    }
+
+    /// Validates and saves the diff command (empty = `git diff`). Takes effect at once.
+    fn set_diff(&mut self, input: &str) -> Result<()> {
+        prefs::validate_diff(input).map_err(anyhow::Error::msg)?;
+        let new = (!input.is_empty()).then(|| input.to_string());
+        let old = std::mem::replace(&mut self.prefs.diff, new);
+        if let Err(e) = self.prefs.save() {
+            self.prefs.diff = old;
+            return Err(e);
+        }
+        self.info("Diff command saved");
         Ok(())
     }
 
@@ -2020,8 +2142,10 @@ impl App {
             }
             KeyCode::Enter if matches!(node, Some(Node::Task(..))) => {
                 if let Some(Node::Task(pi, id)) = node {
-                    // In review, Enter opens the result (like `o`); edit otherwise.
-                    if tasks::get(&self.tasks, id).is_some_and(|t| t.status == Status::Review) {
+                    // In review or merge, Enter opens the result (like `o`); edit otherwise.
+                    if tasks::get(&self.tasks, id)
+                        .is_some_and(|t| matches!(t.status, Status::Review | Status::Merge))
+                    {
                         self.open_result(id);
                         return;
                     }
@@ -2072,6 +2196,11 @@ impl App {
             KeyCode::Char('b') if matches!(node, Some(Node::Task(..))) => {
                 if let Some(Node::Task(pi, id)) = node {
                     self.back_task(pi, id);
+                }
+            }
+            KeyCode::Char('w') if matches!(node, Some(Node::Task(..))) => {
+                if let Some(Node::Task(_, id)) = node {
+                    self.diff_task(id);
                 }
             }
             KeyCode::Char('o') if matches!(node, Some(Node::Task(..))) => {
@@ -2889,7 +3018,8 @@ mod task_tests {
         config::STATE_DIR_OVERRIDE.with(|o| *o.borrow_mut() = Some(base.join("state")));
         assert_eq!(app.open_mode(), OpenMode::Popup, "default");
         press(&mut app, KeyCode::Char('S'));
-        press(&mut app, KeyCode::Char('k')); // wraps to the last row
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Char('k')); // wraps to the last row, then up to open mode
         assert_eq!(app.settings.as_ref().unwrap().sel, 4);
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.open_mode(), OpenMode::Window);
@@ -2925,10 +3055,11 @@ mod task_tests {
             press(&mut app, KeyCode::Char('j'));
         }
         assert_eq!(app.settings.as_ref().unwrap().sel, 3);
-        press(&mut app, KeyCode::Char('j'));
-        press(&mut app, KeyCode::Char('j')); // wraps to the first row
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Char('j')); // 4, 5, wraps to the first row
+        }
         assert_eq!(app.settings.as_ref().unwrap().sel, 0);
-        for _ in 0..2 {
+        for _ in 0..3 {
             press(&mut app, KeyCode::Char('k')); // and back to the viewer
         }
         press(&mut app, KeyCode::Enter);
@@ -3250,6 +3381,74 @@ mod task_tests {
             "other agents are untouched"
         );
         assert!(app.config.as_ref().unwrap().agents().next().is_none());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn worktree_checkbox_merge_approval_and_diff_key() {
+        let (mut app, base) = app("worktree");
+        app.selected = 3; // Tasks header
+        press(&mut app, KeyCode::Char('a'));
+        type_str(&mut app, "Wt");
+        press(&mut app, KeyCode::Tab); // description
+        press(&mut app, KeyCode::Tab); // checkbox
+        assert!(app.task_form.as_ref().unwrap().field == TaskField::Worktree);
+        type_str(&mut app, "x"); // ignored
+        press(&mut app, KeyCode::Char(' '));
+        assert!(app.task_form.as_ref().unwrap().worktree);
+        press(&mut app, KeyCode::Tab); // back to the title
+        assert!(app.task_form.as_ref().unwrap().field == TaskField::Title);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Enter); // saves from the checkbox
+        press(&mut app, KeyCode::Esc); // leave unassigned
+        let t = app.tasks[0].clone();
+        assert!(t.worktree && t.wt.is_none() && t.title == "Wt");
+        // A project-level agent has no repo: the worktree cannot be made.
+        let e = app
+            .prepare_worktree(1, "shop/lead")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("repo-level agent"), "{e}");
+        // `w` without a worktree: just a message.
+        app.select(Node::Task(0, 1));
+        press(&mut app, KeyCode::Char('w'));
+        assert!(app.message.as_ref().unwrap().0.contains("no open worktree"));
+        // A task in merge: Space approves the merge (doing, flagged), `b` would send it back.
+        app.tasks[0].wt = Some(tasks::Worktree {
+            path: base.join("be-wt/task-1"),
+            repo: base.join("be"),
+            base: "main".into(),
+        });
+        app.tasks[0].status = Status::Merge;
+        app.tasks[0].assignee = Some("shop/be/dev".into());
+        save(&app);
+        press(&mut app, KeyCode::Char(' '));
+        let t = tasks::get(&app.tasks, 1).unwrap();
+        assert!(t.status == Status::Doing && t.merging && !t.notified);
+        assert_eq!(
+            app.message.as_ref().unwrap(),
+            &(
+                "Task #1 approved for merge (no running agent to notify)".into(),
+                false
+            )
+        );
+        assert!(merge_wake_line(1, "Wt").contains("approved for merge"));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn settings_diff_row_validates() {
+        let (mut app, base) = app("diff-setting");
+        press(&mut app, KeyCode::Char('S'));
+        press(&mut app, KeyCode::Char('k')); // wraps to the last row: the diff command
+        assert_eq!(app.settings.as_ref().unwrap().sel, 5);
+        press(&mut app, KeyCode::Enter);
+        type_str(&mut app, "no-such-differ-xyz");
+        press(&mut app, KeyCode::Enter);
+        let (m, err) = app.message.clone().unwrap();
+        assert!(err && m.contains("diff command not found"), "{m}");
+        assert_eq!(app.prefs.diff, None);
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

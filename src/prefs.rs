@@ -58,6 +58,10 @@ pub struct Prefs {
     /// Markdown viewer command for task results; unset: the first of glow, mdcat, bat, less on `PATH`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub viewer: Option<String>,
+    /// Diff command for worktree tasks (`{base}` / `{branch}` placeholders; without them
+    /// `base...branch` is appended); unset: `git diff` in a pager.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
     /// How sessions are opened inside tmux; unset = popup.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_mode: Option<OpenMode>,
@@ -142,6 +146,11 @@ pub fn validate_viewer(input: &str) -> Result<(), String> {
     validate_command(input, "viewer")
 }
 
+/// Same for the diff command.
+pub fn validate_diff(input: &str) -> Result<(), String> {
+    validate_command(input, "diff command")
+}
+
 fn validate_command(input: &str, what: &str) -> Result<(), String> {
     if input.is_empty() {
         return Ok(());
@@ -194,6 +203,7 @@ mod tests {
             headroom: true,
             editor: Some("hx -w".into()),
             viewer: Some("glow -p".into()),
+            diff: Some("delta".into()),
             open_mode: Some(OpenMode::Window),
         };
         p.save_to(&f).unwrap();
