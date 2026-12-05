@@ -40,9 +40,9 @@ pub struct Create {
 
 /// State of the settings popup.
 pub struct SettingsMenu {
-    /// 0 = config file, 1 = Headroom.
+    /// 0 = config file, 1 = Headroom, 2 = editor command.
     pub sel: usize,
-    /// Text being typed for the config file row.
+    /// Text being typed for the config file or editor row.
     pub editing: Option<String>,
 }
 
@@ -288,11 +288,11 @@ impl App {
         }
     }
 
-    /// Editor for the selected repo (global editor setting) or agent (its own override, if any).
+    /// Editor for the selected repo (global editor setting).
     fn open_editor(&mut self) {
         let r = match (&self.config, self.selected_node()) {
             (Some(c), Some(Node::Repo(pi, ri))) => editor::open_repo(c, &c.projects[pi].repos[ri]),
-            _ => self.with_selected(|c, a, _| editor::open(c, a)),
+            _ => return,
         };
         match r {
             Ok(Some(s)) => {
@@ -406,7 +406,12 @@ impl App {
                     s.editing = Some(text);
                 }
                 KeyCode::Enter => {
-                    if let Err(e) = self.set_config_path(text.trim()) {
+                    let r = if s.sel == 2 {
+                        self.set_editor(text.trim())
+                    } else {
+                        self.set_config_path(text.trim())
+                    };
+                    if let Err(e) = r {
                         self.message = Some((format!("{e:#}"), true));
                         s.editing = Some(text);
                     }
@@ -418,16 +423,24 @@ impl App {
         }
         match k.code {
             KeyCode::Esc => return,
-            KeyCode::Char('j' | 'k') | KeyCode::Down | KeyCode::Up => s.sel = 1 - s.sel,
-            KeyCode::Enter | KeyCode::Char(' ') if s.sel == 0 => {
+            KeyCode::Char('j' | 'k') | KeyCode::Down | KeyCode::Up => {
+                s.sel = if matches!(k.code, KeyCode::Char('j') | KeyCode::Down) {
+                    (s.sel + 1) % 3
+                } else {
+                    (s.sel + 2) % 3
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') if s.sel != 1 => {
                 if k.code == KeyCode::Enter {
-                    s.editing = Some(
+                    s.editing = Some(if s.sel == 2 {
+                        self.prefs.editor.clone().unwrap_or_default()
+                    } else {
                         self.prefs
                             .config_path
                             .as_ref()
                             .map(|p| p.display().to_string())
-                            .unwrap_or_default(),
-                    );
+                            .unwrap_or_default()
+                    });
                 }
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
@@ -450,6 +463,20 @@ impl App {
             _ => {}
         }
         self.settings = Some(s);
+    }
+
+    /// Validates and saves the editor command (empty = back to `projects.toml` / `nvim`). Nothing changes on error.
+    fn set_editor(&mut self, input: &str) -> Result<()> {
+        prefs::validate_editor(input).map_err(anyhow::Error::msg)?;
+        let new = (!input.is_empty()).then(|| input.to_string());
+        let old = std::mem::replace(&mut self.prefs.editor, new);
+        if let Err(e) = self.prefs.save() {
+            self.prefs.editor = old;
+            return Err(e);
+        }
+        self.reload();
+        self.info("Editor command saved");
+        Ok(())
     }
 
     /// Validates and saves a new config path (empty = back to the default). Nothing changes on error.
@@ -618,7 +645,6 @@ impl App {
                     Err(e) => self.message = Some((format!("{e:#}"), true)),
                 }
             }
-            KeyCode::Char('e') => self.open_editor(),
             KeyCode::Char('a') => {
                 let (
                     Some(c),

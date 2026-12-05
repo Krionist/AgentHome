@@ -53,7 +53,7 @@ agenthome --config <projects.toml> ...  # another config
 
 TUI keys: `j`/`k` or arrows move, `Tab`/`Shift+Tab` switch project tab, `h`/`l` (←/→) collapse/expand, `Enter` on a
 repo opens the editor (`[settings] editor` in `projects.toml`), on an agent attaches (starting it first if not running), `s` start, `x` stop (y/n), `n` new instance of the selected agent, `r` restart
-(re-reading the config), `e` editor (repo or agent), `a` new agent for the repo, `d` delete agent (y/n), `E` edit agents.toml, `R` reload config, `S` settings, `q` quit.
+(re-reading the config), `a` new agent for the repo, `d` delete agent (y/n), `E` edit agents.toml, `R` reload config, `S` settings, `q` quit.
 Agents keep running on quit; the TUI finds them again when restarted.
 
 Attaching:
@@ -73,8 +73,11 @@ Attaching:
 - **Use Headroom**: starts agents as `headroom wrap claude -- <args>` (the `claude_bin` setting is ignored then).
   Greyed out when `headroom` is not on `PATH`. If it is enabled but missing, plain claude starts and
   `headroom not found, starting plain claude` is shown (TUI status line / CLI stderr).
+- **Editor command**: editor used by `Enter` on a repo and `E`. Overrides `[settings] editor` of `projects.toml`
+  (default `nvim`); the first word must be on `PATH` or an existing executable, otherwise it is not saved.
+  Empty input restores the `projects.toml` value. Applies immediately.
 
-Changes apply to agents started afterwards; running agents are not touched.
+Headroom applies to agents started afterwards; running agents are not touched.
 
 ## What the agent gets at launch
 

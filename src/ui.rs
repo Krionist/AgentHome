@@ -285,7 +285,6 @@ pub fn draw(f: &mut Frame, app: &App) {
         ("r", "restart"),
         ("⏎", "repo: editor / agent: start+attach"),
         ("n", "new instance"),
-        ("e", "editor"),
         ("a", "new agent"),
         ("d", "delete"),
         ("E", "types"),
@@ -356,7 +355,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Some(m) = &app.settings {
         let area = f.area();
         let w = 72.min(area.width);
-        let h = 8.min(area.height);
+        let h = 9.min(area.height);
         let r = Rect::new(
             area.x + (area.width - w) / 2,
             area.y + (area.height - h) / 2,
@@ -366,8 +365,8 @@ pub fn draw(f: &mut Frame, app: &App) {
         f.render_widget(Clear, r);
         let installed = prefs::headroom_installed();
         let file = match &m.editing {
-            Some(t) => format!("Config file: {t}▏"),
-            None => format!(
+            Some(t) if m.sel == 0 => format!("Config file: {t}▏"),
+            _ => format!(
                 "Config file: {}",
                 app.prefs
                     .config_path
@@ -382,11 +381,28 @@ pub fn draw(f: &mut Frame, app: &App) {
             Line::from("[ ] Use Headroom (not installed)".dark_gray())
         };
         let hl = Style::new().add_modifier(Modifier::REVERSED);
-        let mut lines = vec![Line::from(file), headroom];
+        let editor = match (&m.editing, m.sel) {
+            (Some(t), 2) => format!("Editor command: {t}▏"),
+            _ => format!(
+                "Editor command: {}",
+                app.prefs.editor.as_deref().unwrap_or("(from config)")
+            ),
+        };
+        let file = match (&m.editing, m.sel) {
+            (Some(_), 2) => format!(
+                "Config file: {}",
+                app.prefs
+                    .config_path
+                    .as_ref()
+                    .map_or_else(|| "(default)".to_string(), |p| pretty(p))
+            ),
+            _ => file,
+        };
+        let mut lines = vec![Line::from(file), headroom, Line::from(editor)];
         lines[m.sel] = std::mem::take(&mut lines[m.sel]).patch_style(hl);
         lines.push(Line::from(""));
         lines.push(Line::from(
-            "Takes effect for agents started afterwards.".dark_gray(),
+            "Editor command applies at once; Headroom for agents started afterwards.".dark_gray(),
         ));
         lines.push(Line::from(
             if m.editing.is_some() {

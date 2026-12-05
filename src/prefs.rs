@@ -13,6 +13,8 @@ pub struct Prefs {
     pub config_path: Option<PathBuf>,
     /// Start agents through `headroom wrap claude --`.
     pub headroom: bool,
+    /// Overrides `[settings] editor` of `projects.toml`.
+    pub editor: Option<String>,
 }
 
 pub const HEADROOM_MISSING: &str = "headroom not found, starting plain claude";
@@ -53,6 +55,9 @@ impl Prefs {
     /// Sets the config's headroom flag. Returns a warning if headroom is wanted but missing.
     pub fn apply(&self, cfg: &mut Config) -> Option<&'static str> {
         cfg.headroom = self.headroom && headroom_installed();
+        if let Some(e) = &self.editor {
+            cfg.settings.editor = e.clone();
+        }
         (self.headroom && !cfg.headroom).then_some(HEADROOM_MISSING)
     }
 }
@@ -60,15 +65,41 @@ impl Prefs {
 /// True if an executable `headroom` is on `PATH`.
 pub fn headroom_installed() -> bool {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    in_dirs(std::env::split_paths(&path))
+    in_dirs("headroom", std::env::split_paths(&path))
 }
 
-fn in_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> bool {
+fn in_dirs(name: &str, dirs: impl IntoIterator<Item = PathBuf>) -> bool {
+    dirs.into_iter().any(|d| is_exec(&d.join(name)))
+}
+
+fn is_exec(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    dirs.into_iter().any(|d| {
-        std::fs::metadata(d.join("headroom"))
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    })
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// True if the first word of `cmd` is an executable file (when it contains `/`) or is found in `dirs`.
+pub fn command_exists(cmd: &str, dirs: impl IntoIterator<Item = PathBuf>) -> bool {
+    match cmd.split_whitespace().next() {
+        None => false,
+        Some(prog) if prog.contains('/') => is_exec(Path::new(prog)),
+        Some(prog) => in_dirs(prog, dirs),
+    }
+}
+
+/// Checks an editor command typed in the settings: non-blank, runnable (uses `PATH`).
+pub fn validate_editor(input: &str) -> Result<(), String> {
+    if input.is_empty() {
+        return Ok(());
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if command_exists(input, std::env::split_paths(&path)) {
+        Ok(())
+    } else {
+        Err(format!(
+            "editor not found: {}",
+            input.split_whitespace().next().unwrap_or("")
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -88,6 +119,7 @@ mod tests {
         let p = Prefs {
             config_path: Some("/x/projects.toml".into()),
             headroom: true,
+            editor: Some("hx -w".into()),
         };
         p.save_to(&f).unwrap();
         assert_eq!(load_from(&f).unwrap(), p);
@@ -96,6 +128,12 @@ mod tests {
             load_from(&f).unwrap(),
             Prefs::default(),
             "empty object = default"
+        );
+        std::fs::write(&f, r#"{"headroom":true,"config_path":"/a"}"#).unwrap();
+        let old = load_from(&f).unwrap();
+        assert!(
+            old.headroom && old.editor.is_none(),
+            "old file without editor"
         );
         std::fs::write(&f, "not json").unwrap();
         assert!(load_from(&f).is_err());
@@ -106,12 +144,31 @@ mod tests {
     fn finds_headroom_in_given_dirs() {
         let dir = std::env::temp_dir().join(format!("agenthome-path-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(!in_dirs([dir.clone()]));
+        assert!(!in_dirs("headroom", [dir.clone()]));
         let bin = dir.join("headroom");
         std::fs::write(&bin, "#!/bin/sh\n").unwrap();
-        assert!(!in_dirs([dir.clone()]), "not executable");
+        assert!(!in_dirs("headroom", [dir.clone()]), "not executable");
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(in_dirs([PathBuf::from("/nonexistent"), dir.clone()]));
+        assert!(in_dirs(
+            "headroom",
+            [PathBuf::from("/nonexistent"), dir.clone()]
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn command_exists_checks_first_word() {
+        let dir = std::env::temp_dir().join(format!("agenthome-cmd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("myed");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let d = || [dir.clone()];
+        assert!(command_exists("myed -w --flag", d()));
+        assert!(!command_exists("other", d()));
+        assert!(!command_exists("   ", d()));
+        assert!(command_exists(&format!("{} x", bin.display()), []));
+        assert!(!command_exists("/nonexistent/ed", []));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
