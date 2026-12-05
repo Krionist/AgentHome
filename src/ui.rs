@@ -2,14 +2,15 @@
 
 use crate::app::{App, Node, Step};
 use crate::config::{Agent, pretty};
-use crate::launch::State;
+use crate::launch::{self, State};
 use crate::prefs;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Tabs, Wrap,
+    Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState,
+    Tabs, Wrap,
 };
 
 pub fn draw(f: &mut Frame, app: &App) {
@@ -108,7 +109,12 @@ pub fn draw(f: &mut Frame, app: &App) {
                     Row::new(vec![
                         group_mark(r.error.is_some(), &agents),
                         Span::raw(format!("  {}{}", arrow(&r.id), r.name)),
-                        Span::raw(pretty(&r.path)).dark_gray(),
+                        Span::raw(
+                            r.path
+                                .file_name()
+                                .map_or_else(String::new, |f| f.to_string_lossy().into_owned()),
+                        )
+                        .dark_gray(),
                         Span::raw(""),
                         Span::raw(""),
                         Span::raw(""),
@@ -118,27 +124,27 @@ pub fn draw(f: &mut Frame, app: &App) {
                 Node::Agent(pi, ri, ai) => {
                     let a = &c.projects[pi].repos[ri].agents[ai];
                     let st = app.state(a, 1);
-                    Row::new(vec![
-                        mark(st),
-                        Span::raw(format!("      {}", a.name)).bold(),
-                        Span::raw(pretty(&a.dir)),
-                        Span::raw(a.model.clone().unwrap_or_else(|| "-".into())),
-                        Span::raw(format!("{} MCP", a.mcp.len())),
-                        Span::raw(format!("{} skill", a.skills.len())),
-                        Span::styled(st.label(), style(st)),
+                    Row::new::<Vec<Cell>>(vec![
+                        mark(st).into(),
+                        Span::raw(format!("      {}", a.name)).bold().into(),
+                        info_line(a, 1, st),
+                        Span::raw(a.model.clone().unwrap_or_else(|| "-".into())).into(),
+                        Span::raw(format!("{} MCP", a.mcp.len())).into(),
+                        Span::raw(format!("{} skill", a.skills.len())).into(),
+                        Span::styled(st.label(), style(st)).into(),
                     ])
                 }
                 Node::Instance(pi, ri, ai, n) => {
                     let a = &c.projects[pi].repos[ri].agents[ai];
                     let st = app.state(a, n);
-                    Row::new(vec![
-                        mark(st),
-                        Span::raw(format!("        {}~{n}", a.name)),
-                        Span::raw(""),
-                        Span::raw(""),
-                        Span::raw(""),
-                        Span::raw(""),
-                        Span::styled(st.label(), style(st)),
+                    Row::new::<Vec<Cell>>(vec![
+                        mark(st).into(),
+                        Span::raw(format!("        {}~{n}", a.name)).into(),
+                        info_line(a, n, st),
+                        Span::raw("").into(),
+                        Span::raw("").into(),
+                        Span::raw("").into(),
+                        Span::styled(st.label(), style(st)).into(),
                     ])
                 }
             })
@@ -209,6 +215,14 @@ pub fn draw(f: &mut Frame, app: &App) {
                 "State: ".bold(),
                 Span::styled(st.label(), style(st)),
             ]));
+            let info = launch::info(a, n);
+            if st != State::Stopped {
+                for (k, v) in [("Task: ", info.task), ("Activity: ", info.activity)] {
+                    if let Some(v) = v {
+                        lines.push(Line::from(vec![k.bold(), Span::raw(v)]));
+                    }
+                }
+            }
             let role = match (&a.role, &a.role_file) {
                 (Some(r), _) => r.trim().lines().next().unwrap_or("").to_string(),
                 (None, Some(f)) => format!("(file) {f}"),
@@ -387,6 +401,23 @@ pub fn draw(f: &mut Frame, app: &App) {
             r,
         );
     }
+}
+
+/// Table cell with the agent's task and current activity (empty when not running).
+fn info_line(a: &Agent, n: u32, st: State) -> Cell<'static> {
+    if matches!(st, State::Stopped | State::Invalid) {
+        return Cell::default();
+    }
+    let info = launch::info(a, n);
+    let Some(task) = info.task else {
+        return Cell::default();
+    };
+    let mut spans = vec![Span::raw(task)];
+    if let Some(act) = info.activity {
+        spans.push(Span::raw(" · ").dark_gray());
+        spans.push(Span::raw(act).dark_gray());
+    }
+    Cell::from(Line::from(spans))
 }
 
 /// Number of running instances (including additional ones).

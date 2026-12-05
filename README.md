@@ -111,6 +111,12 @@ At launch the agent gets a few AgentHome hooks alongside its own hooks (`Session
 Project and repo rows show the most important state among their children (blocked > working > done).
 After an Esc interrupt there is no `Stop` event, so "working" stays until the next prompt.
 
+The same hooks also write an `info.json` next to the `status` file. In the tree, a running agent's
+row shows its task (first line of the last prompt) and, dimmed after ` · `, its current activity
+(the in-progress `TodoWrite` item, or the tool in use such as `Bash: cargo test` or `Edit app.rs`);
+the activity clears on `Stop`. Both also appear in the Details panel. The file is deleted when the
+agent is (re)started. Repo rows show only the repo's folder name; the full path is in Details.
+
 Generated files live in `~/.local/state/agenthome/<project>/<repo>/<agent>/` (`$XDG_STATE_HOME`), regenerated on
 every launch. The skill plugin is named `agenthome-<agent>`, so skills
 appear in Claude Code as `agenthome-<agent>:<skill>`.

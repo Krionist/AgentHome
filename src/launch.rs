@@ -58,6 +58,36 @@ pub fn status_file(agent: &Agent, n: u32) -> PathBuf {
     agent_dir(agent, n).join("status")
 }
 
+/// What the agent is doing, written by the hooks to `info.json` next to the status file.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Info {
+    pub task: Option<String>,
+    pub activity: Option<String>,
+}
+
+/// Reads the instance's `info.json`; a missing or broken file means empty.
+// ponytail: read on every draw like `State::of`; cache if it ever shows.
+pub fn info(agent: &Agent, n: u32) -> Info {
+    read_info(&agent_dir(agent, n).join("info.json"))
+}
+
+fn read_info(file: &Path) -> Info {
+    let v: serde_json::Value = fs::read_to_string(file)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let get = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    Info {
+        task: get("task"),
+        activity: get("activity"),
+    }
+}
+
 /// Numbers of the running extra instances (2, 3, …), ascending. Excludes instance 1.
 pub fn extra_instances(cfg: &Config, agent: &Agent, running: &HashSet<String>) -> Vec<u32> {
     let prefix = format!("{}~", cfg.session_name(agent));
@@ -133,6 +163,7 @@ pub fn prepare_in(cfg: &Config, agent: &Agent, n: u32, dir: &Path) -> Result<Vec
     };
 
     let _ = fs::remove_file(dir.join("status")); // don't show stale state
+    let _ = fs::remove_file(dir.join("info.json")); // nor a stale task
     cmd.push("--settings".into());
     cmd.push(write_settings(dir)?.display().to_string());
 
@@ -235,17 +266,134 @@ fn hook_state(input: &serde_json::Value) -> Option<&'static str> {
     }
 }
 
+/// Change of one `info.json` field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Change {
+    Keep,
+    Set(String),
+    Clear,
+}
+
+/// Change of the `info.json` fields caused by a hook event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InfoUpdate {
+    task: Change,
+    activity: Change,
+}
+
+/// First line of `s` that is not blank, trimmed and cut to `max` chars (`…` if cut).
+fn first_line(s: &str, max: usize) -> String {
+    let line = s
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if line.chars().count() > max {
+        let cut: String = line.chars().take(max.saturating_sub(1)).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        line.to_string()
+    }
+}
+
+/// Task / activity change based on the hook event (stdin JSON).
+fn hook_info(input: &serde_json::Value) -> InfoUpdate {
+    let s = |v: &serde_json::Value, k: &str| {
+        v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+    };
+    let keep = InfoUpdate {
+        task: Change::Keep,
+        activity: Change::Keep,
+    };
+    match s(input, "hook_event_name").as_str() {
+        "UserPromptSubmit" => InfoUpdate {
+            task: match first_line(&s(input, "prompt"), 120) {
+                t if t.is_empty() => Change::Keep,
+                t => Change::Set(t),
+            },
+            activity: Change::Clear,
+        },
+        "Stop" => InfoUpdate {
+            activity: Change::Clear,
+            ..keep
+        },
+        "PreToolUse" => {
+            let tool = s(input, "tool_name");
+            let ti = input.get("tool_input").cloned().unwrap_or_default();
+            let text = if tool == "TodoWrite" {
+                let todos = ti.get("todos").and_then(|t| t.as_array());
+                let cur = todos
+                    .into_iter()
+                    .flatten()
+                    .find(|t| t.get("status").and_then(|x| x.as_str()) == Some("in_progress"));
+                match cur {
+                    Some(t) => {
+                        let a = s(t, "activeForm");
+                        if a.is_empty() { s(t, "content") } else { a }
+                    }
+                    None => return keep,
+                }
+            } else {
+                let base = |p: String| p.rsplit('/').next().unwrap_or("").to_string();
+                match tool.as_str() {
+                    "Bash" => format!("Bash: {}", first_line(&s(&ti, "command"), 80)),
+                    "Edit" | "Write" | "Read" | "MultiEdit" | "NotebookEdit" => {
+                        let p = if tool == "NotebookEdit" {
+                            "notebook_path"
+                        } else {
+                            "file_path"
+                        };
+                        format!("{tool} {}", base(s(&ti, p)))
+                    }
+                    "Grep" | "Glob" => format!("{tool} {}", s(&ti, "pattern")),
+                    "WebFetch" => format!("WebFetch {}", s(&ti, "url")),
+                    "Task" | "Agent" => format!("Agent: {}", s(&ti, "description")),
+                    _ => tool.clone(),
+                }
+            };
+            let text = first_line(&text, 80);
+            if text.is_empty() {
+                return keep;
+            }
+            InfoUpdate {
+                activity: Change::Set(text),
+                ..keep
+            }
+        }
+        _ => keep,
+    }
+}
+
+/// Applies the update to the `info.json` at `file`.
+fn write_info(file: &Path, u: InfoUpdate) {
+    if u.task == Change::Keep && u.activity == Change::Keep {
+        return;
+    }
+    let old = read_info(file);
+    let pick = |c: Change, old: Option<String>| match c {
+        Change::Keep => old,
+        Change::Set(s) => Some(s),
+        Change::Clear => None,
+    };
+    let new = json!({
+        "task": pick(u.task, old.task).unwrap_or_default(),
+        "activity": pick(u.activity, old.activity).unwrap_or_default(),
+    });
+    let _ = fs::write(file, new.to_string());
+}
+
 /// `agenthome hook <file>`: entry point of the Claude Code hook. Never fails, so it doesn't disturb the agent.
+/// `<file>` is the status file; `info.json` is written next to it.
 pub fn hook(file: &Path) {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
-    if let Some(state) = serde_json::from_str(&input)
-        .ok()
-        .as_ref()
-        .and_then(hook_state)
-    {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&input) else {
+        return;
+    };
+    if let Some(state) = hook_state(&v) {
         let _ = fs::write(file, state);
     }
+    write_info(&file.with_file_name("info.json"), hook_info(&v));
 }
 
 fn write_mcp_json(agent: &Agent, dir: &Path) -> Result<PathBuf> {
@@ -419,5 +567,76 @@ rev = "skills/rev"
         assert_eq!(st(json!({"hook_event_name": "Stop"})), Some("done"));
         assert_eq!(st(json!({"hook_event_name": "SessionEnd"})), None);
         assert_eq!(sh_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn maps_hook_info() {
+        use Change::*;
+        let set = |s: &str| Set(s.to_string());
+        let pre = |tool: &str, ti: serde_json::Value| {
+            hook_info(
+                &json!({"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": ti}),
+            )
+        };
+        let u = hook_info(
+            &json!({"hook_event_name": "UserPromptSubmit", "prompt": "\n  fix the bug  \nmore"}),
+        );
+        assert_eq!((u.task, u.activity), (set("fix the bug"), Clear));
+        let long = "é".repeat(200);
+        let u = hook_info(&json!({"hook_event_name": "UserPromptSubmit", "prompt": long}));
+        let Set(t) = u.task else { panic!() };
+        assert_eq!(t.chars().count(), 120);
+        assert!(t.ends_with('…'));
+
+        let u = pre("Bash", json!({"command": "cargo test\nfoo"}));
+        assert_eq!((u.task, u.activity), (Keep, set("Bash: cargo test")));
+        assert_eq!(
+            pre("Edit", json!({"file_path": "/a/b/c.rs"})).activity,
+            set("Edit c.rs")
+        );
+        assert_eq!(
+            pre("Grep", json!({"pattern": "foo"})).activity,
+            set("Grep foo")
+        );
+        assert_eq!(
+            pre("Task", json!({"description": "look"})).activity,
+            set("Agent: look")
+        );
+        assert_eq!(pre("Mystery", json!({})).activity, set("Mystery"));
+        let todos = json!({"todos": [
+            {"content": "A", "status": "completed"},
+            {"content": "Do B", "activeForm": "Doing B", "status": "in_progress"}]});
+        assert_eq!(pre("TodoWrite", todos).activity, set("Doing B"));
+        let none = json!({"todos": [{"content": "A", "status": "pending"}]});
+        assert_eq!(pre("TodoWrite", none).activity, Keep);
+
+        let u = hook_info(&json!({"hook_event_name": "Stop"}));
+        assert_eq!((u.task, u.activity), (Keep, Clear));
+        let u = hook_info(&json!({"hook_event_name": "PostToolUse"}));
+        assert_eq!((u.task, u.activity), (Keep, Keep));
+    }
+
+    #[test]
+    fn writes_info_file() {
+        let f = std::env::temp_dir().join(format!("agenthome-info-{}.json", std::process::id()));
+        write_info(
+            &f,
+            hook_info(&json!({"hook_event_name": "UserPromptSubmit", "prompt": "t"})),
+        );
+        write_info(
+            &f,
+            hook_info(
+                &json!({"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {"file_path": "x/y"}}),
+            ),
+        );
+        let i = read_info(&f);
+        assert_eq!(
+            (i.task.as_deref(), i.activity.as_deref()),
+            (Some("t"), Some("Read y"))
+        );
+        write_info(&f, hook_info(&json!({"hook_event_name": "Stop"})));
+        assert_eq!(read_info(&f).activity, None);
+        let _ = fs::remove_file(&f);
+        assert_eq!(read_info(&f), Info::default());
     }
 }
