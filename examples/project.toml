@@ -1,0 +1,10 @@
+# Projektfájl: a projekt repói. A relatív útvonalak ehhez a fájlhoz képest értendők.
+# Az agentek típusai: agents.toml (lásd: examples/agents.toml)
+
+[[repo]]
+name = "backend"
+path = "./backend"
+
+[[repo]]
+name = "web"
+path = "~/code/shop-web"

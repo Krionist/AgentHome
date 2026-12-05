@@ -1,18 +1,11 @@
-# AgentHome példakonfig. Másold ide: ~/.config/agenthome/agents.toml
+# Agent-típusok: ~/.config/agenthome/agents.toml (a projects.toml mellett).
+# role_file és a skillek útvonala ehhez a fájlhoz képest értendő.
+# Az agenteket a TUI-ban (repón `a`) vagy `agenthome add <projekt>/<repo> --type <típus>` hozza létre.
 
-[settings]
-editor = "nvim"            # bármilyen parancs, pl. "code", "hx"
-editor_mode = "window"     # "window" = új tmux ablak, "split" = új pane az agent mellett
-tmux_prefix = "agenthome"  # a tmux sessionök nevének előtagja
-claude_bin = "claude"      # a Claude Code parancs
-# editor_gui = true        # grafikus editor (tmux nélkül indul); alapból a név alapján tippel
-
-[[agent]]
-name = "backend"
-workdir = "~/projects/shop/backend"
+[[type]]
+name = "dev"
 role = """
-Te egy tapasztalt Rust backend fejlesztő vagy. Csak a backend mappában dolgozz,
-minden változtatás után futtasd a teszteket.
+Te egy tapasztalt Rust backend fejlesztő vagy. Minden változtatás után futtasd a teszteket.
 """
 mcp = ["postgres", "github"]
 skills = ["rust-review"]
@@ -20,25 +13,20 @@ model = "opus"
 permission_mode = "acceptEdits"
 extra_args = []
 # strict_mcp = false       # true (alap): csak az itt felsorolt MCP-k töltődnek be
+# editor = "code"          # típusonként felülírható
 
-[[agent]]
-name = "frontend"
-workdir = "~/projects/shop/web"
-role_file = "~/.config/agenthome/roles/frontend.md"
-mcp = ["playwright"]
-editor = "code"            # agentenként felülírható
-
-[mcp.postgres]
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-postgres", "postgresql://localhost/shop"]
+[[type]]
+name = "reviewer"
+role_file = "roles/reviewer.md"
+mcp = ["github"]
 
 [mcp.github]
 type = "http"
 url = "https://api.githubcopilot.com/mcp/"
 
-[mcp.playwright]
+[mcp.postgres]
 command = "npx"
-args = ["@playwright/mcp@latest"]
+args = ["-y", "@modelcontextprotocol/server-postgres", "postgresql://localhost/shop"]
 
 [skills]
-rust-review = "~/.config/agenthome/skills/rust-review"
+rust-review = "skills/rust-review"

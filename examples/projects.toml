@@ -1,0 +1,14 @@
+# AgentHome példakonfig. Másold ide: ~/.config/agenthome/projects.toml (mellé: agents.toml)
+# A relatív útvonalak ehhez a fájlhoz képest értendők.
+
+[settings]
+editor = "nvim"            # bármilyen parancs, pl. "code", "hx"
+editor_mode = "window"     # "window" = új tmux ablak, "split" = új pane az agent mellett
+tmux_prefix = "agenthome"  # a tmux sessionök nevének előtagja
+claude_bin = "claude"      # a Claude Code parancs
+# editor_gui = true        # grafikus editor (tmux nélkül indul); alapból a név alapján tippel
+
+# Projektek: mindegyiknek van egy projektfájlja, ami a repóit sorolja fel.
+[[project]]
+name = "shop"
+file = "~/projects/shop/project.toml"   # lásd: examples/project.toml
