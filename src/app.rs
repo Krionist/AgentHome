@@ -7,7 +7,7 @@ use anyhow::{Result, anyhow};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const REFRESH: Duration = Duration::from_secs(2);
 
@@ -72,6 +72,14 @@ pub struct App {
     /// The bottom view pane (inside tmux), if open.
     viewer: Option<String>,
     last_refresh: Instant,
+    /// Modification time of `agents.json` at the last load (None: missing file).
+    state_mtime: Option<SystemTime>,
+}
+
+fn state_mtime() -> Option<SystemTime> {
+    std::fs::metadata(config::state_dir().join("agents.json"))
+        .and_then(|m| m.modified())
+        .ok()
 }
 
 impl App {
@@ -94,6 +102,7 @@ impl App {
             pending_attach: None,
             viewer: None,
             last_refresh: Instant::now(),
+            state_mtime: None,
         };
         app.reload();
         app.refresh();
@@ -184,6 +193,8 @@ impl App {
     }
 
     pub fn reload(&mut self) {
+        // Read before loading: a write in between triggers one more reload instead of being missed.
+        self.state_mtime = state_mtime();
         match Config::load(&self.config_path) {
             Ok(mut c) => {
                 let warn = self.prefs.apply(&mut c);
@@ -263,6 +274,15 @@ impl App {
     }
 
     pub fn refresh(&mut self) {
+        // agents.json changed outside (CLI, MCP): reload quietly, keeping tab and selection valid.
+        if state_mtime() != self.state_mtime {
+            let prev = self.message.take();
+            self.reload();
+            self.message = match &self.load_error {
+                None => Some(("agents.json changed, reloaded".into(), false)),
+                Some(_) => prev,
+            };
+        }
         self.running = tmux::sessions();
         self.last_refresh = Instant::now();
         // The bottom pane may have been closed (e.g. the agent stopped); forget it.

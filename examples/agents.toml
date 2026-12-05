@@ -20,6 +20,18 @@ name = "reviewer"
 role_file = "roles/reviewer.md"
 mcp = ["github"]
 
+[[type]]
+name = "orchestrator"
+role = """
+You coordinate other agents: create, monitor and stop AgentHome agents with the agenthome MCP tools.
+"""
+mcp = ["agenthome"]
+
+# AgentHome's own MCP server. If the TUI runs with a custom config, add "--config", "<path>" to args.
+[mcp.agenthome]
+command = "agenthome"
+args = ["mcp"]
+
 [mcp.github]
 type = "http"
 url = "https://api.githubcopilot.com/mcp/"

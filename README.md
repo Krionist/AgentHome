@@ -90,6 +90,29 @@ Headroom applies to agents started afterwards; running agents are not touched.
 | Other | `--model`, `--permission-mode`, `-n <name>`, `extra_args` |
 | Status | generated `settings.json` with hooks → `--settings <file>` |
 
+## MCP server
+
+`agenthome mcp` is an MCP server (stdio, JSON-RPC 2.0) that lets a Claude Code agent manage AgentHome
+agents. The config (and `--config`, prefs) is reloaded on every tool call; the TUI picks up the changes
+automatically.
+
+| Tool | What it does |
+|---|---|
+| `list_repos` | Repos as `project/repo  <path>` |
+| `list_agent_types` | Agent types with the first line of their role |
+| `list_agents` | All agents/instances with state, task, activity |
+| `agent_status` | Details of one agent or instance (`p/r/agent[~N]`) |
+| `create_agent` | New agent: `repo`, `type`, optional `name`, `prompt`, `start` (default true) |
+| `stop_agent` | Stops an instance (`~N`) or all running instances of an agent |
+| `delete_agent` | Stops all instances and deletes the agent |
+
+Opt-in: define `[mcp.agenthome]` (`command = "agenthome"`, `args = ["mcp"]`; add `"--config", "<path>"` if
+the TUI uses a custom config) in `agents.toml` and list `"agenthome"` in the `mcp` of the types that may
+use it (see the `orchestrator` type in `examples/agents.toml`).
+
+Security: an agent created through MCP starts with its type's `permission_mode` and with the prompt the
+calling agent wrote. Claude Code asks you to approve the tool calls themselves.
+
 ## Instances
 
 An agent can have several instances running (`n` in the TUI, or `agenthome spawn`). Instances

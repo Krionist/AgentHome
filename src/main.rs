@@ -2,6 +2,7 @@ mod app;
 mod config;
 mod editor;
 mod launch;
+mod mcp;
 mod prefs;
 mod store;
 mod tmux;
@@ -80,6 +81,8 @@ enum Cmd {
         /// project/repo/agent
         name: String,
     },
+    /// MCP server on stdio (lets a Claude Code agent manage AgentHome agents)
+    Mcp,
     /// Claude Code hook (internal): updates the status file from the event received on stdin
     #[command(hide = true)]
     Hook { file: PathBuf },
@@ -102,6 +105,7 @@ fn main() {
         .unwrap_or_else(config::default_config_path);
     let res = match cli.cmd {
         Some(Cmd::Hook { .. }) => unreachable!("handled above"),
+        Some(Cmd::Mcp) => mcp::run(&path),
         None => {
             if !tmux::inside_tmux() {
                 reexec_in_tmux(&path);
@@ -185,7 +189,7 @@ fn run_cmd(path: &Path, prefs: &prefs::Prefs, cmd: Cmd) -> Result<()> {
             let (a, n) = cfg.instance(&name)?;
             attach(&cfg.instance_session(a, n))?
         }
-        Cmd::Hook { .. } => unreachable!("handled in main"),
+        Cmd::Hook { .. } | Cmd::Mcp => unreachable!("handled in main"),
         Cmd::Edit { name } => {
             if let Some(s) = editor::open(&cfg, cfg.agent(&name)?)? {
                 attach(&s)?;
