@@ -94,6 +94,25 @@ pub fn open_repo(cfg: &Config, repo: &Repo) -> Result<Option<String>> {
     open_dir(cfg, &repo.path, &repo.id)
 }
 
+/// Opens lazygit in a repo's directory (own `<prefix>-<project>-<repo>-git` tmux session, ends with lazygit).
+pub fn open_lazygit(cfg: &Config, repo: &Repo) -> Result<String> {
+    if !crate::prefs::lazygit_installed() {
+        bail!("lazygit is not installed");
+    }
+    if !repo.path.is_dir() {
+        bail!("the directory does not exist: {}", repo.path.display());
+    }
+    let session = format!(
+        "{}-{}-git",
+        cfg.settings.tmux_prefix,
+        repo.id.replace('/', "-")
+    );
+    if !tmux::has_session(&session) {
+        tmux::new_session(&session, &repo.path, &["lazygit".to_string()])?;
+    }
+    Ok(session)
+}
+
 /// Same for a project's working directory (`<prefix>-<project>-edit` session).
 pub fn open_project(cfg: &Config, project: &Project) -> Result<Option<String>> {
     open_dir(cfg, &project.dir, &project.name)

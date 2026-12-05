@@ -64,7 +64,7 @@ agenthome --config <projects.toml> ...  # another config
 
 TUI keys: `j`/`k` or arrows move, `Tab`/`Shift+Tab` switch project tab, `h`/`l` (←/→) collapse/expand (`Space` toggles), `Enter` on the
 `Project agents` header or a repo opens the editor (`[settings] editor` in `projects.toml`), on an agent attaches (starting it first if not running), `s` start, `x` stop (y/n), `n` new instance of the selected agent, `r` restart
-(re-reading the config; resumes the saved conversation), `F` fresh start (forget the saved conversation), `a` new agent for the project (on the `Project agents` header or a project-level agent) or the repo, `d` delete agent, or stop a running instance / forget a stopped one (y/n), `E` edit agents.toml, `C` config file menu, `P` predefined prompts popup (Enter types one into the selected running agent), `R` reload config, `S` settings, `?` key help popup, `q` quit.
+(re-reading the config; resumes the saved conversation), `F` fresh start (forget the saved conversation), `a` new agent for the project (on the `Project agents` header or a project-level agent) or the repo, `d` delete agent, or stop a running instance / forget a stopped one (y/n), `G` lazygit in the repo (opt-in, see Settings), `E` edit agents.toml, `C` config file menu, `P` predefined prompts popup (Enter types one into the selected running agent), `R` reload config, `S` settings, `?` key help popup, `q` quit.
 Each tab starts with a `Project agents` section header (working directory folder, running count of the project-level agents),
 followed by those agents, then a `Repos` header and the repos with their agents. The `Project agents` header cannot be
 collapsed; the `Repos` header is not selectable (navigation skips it).
@@ -107,6 +107,9 @@ Attaching (inside tmux, by the **Open mode** setting, `S`; default `popup`). The
 - **Open mode**: `popup` (default), `window` or `pane`, see Attaching above. Enter/Space cycles
   popup, window, pane; applies immediately; stored as `open_mode` in `prefs.json` (left out when unset).
   Leaving `pane` closes the bottom pane.
+- **Lazygit**: off by default. When on, `G` on a repo opens `lazygit` in the repo's directory, in the open mode
+  (own tmux session `<prefix>-<project>-<repo>-git`, ends with lazygit). Off or `lazygit` not on `PATH`: a message
+  explains it. Enter/Space toggles; stored as `lazygit` in `prefs.json` (left out when off).
 
 Headroom applies to agents started afterwards; running agents are not touched.
 

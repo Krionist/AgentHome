@@ -169,7 +169,7 @@ pub struct Assign {
 /// State of the settings popup.
 pub struct SettingsMenu {
     /// 0 = config file, 1 = Headroom, 2 = editor command, 3 = Markdown viewer, 4 = open mode,
-    /// 5 = diff command.
+    /// 5 = diff command, 6 = lazygit.
     pub sel: usize,
     /// Text being typed for the config file, editor, viewer or diff row.
     pub editing: Option<String>,
@@ -758,6 +758,25 @@ impl App {
     }
 
     /// Editor for the selected project or repo (global editor setting).
+    /// `G` on a repo: lazygit in its directory (opt-in setting), opened by the open mode.
+    fn open_lazygit(&mut self) {
+        let Some(Node::Repo(pi, ri)) = self.selected_node() else {
+            return;
+        };
+        if !self.prefs.lazygit {
+            self.info("Lazygit integration is off: enable it in the settings (S)");
+            return;
+        }
+        let Some(c) = &self.config else { return };
+        match editor::open_lazygit(c, &c.projects[pi].repos[ri]) {
+            Ok(s) => {
+                self.pending_attach = Some(s);
+                self.refresh();
+            }
+            Err(e) => self.message = Some((format!("{e:#}"), true)),
+        }
+    }
+
     fn open_editor(&mut self) {
         let r = match (&self.config, self.selected_node()) {
             (Some(c), Some(Node::Repo(pi, ri))) => editor::open_repo(c, &c.projects[pi].repos[ri]),
@@ -1755,12 +1774,25 @@ impl App {
             KeyCode::Esc => return,
             KeyCode::Char('j' | 'k') | KeyCode::Down | KeyCode::Up => {
                 s.sel = if matches!(k.code, KeyCode::Char('j') | KeyCode::Down) {
-                    (s.sel + 1) % 6
+                    (s.sel + 1) % 7
                 } else {
-                    (s.sel + 5) % 6
+                    (s.sel + 6) % 7
                 }
             }
             KeyCode::Enter | KeyCode::Char(' ') if s.sel == 4 => self.cycle_open_mode(),
+            KeyCode::Enter | KeyCode::Char(' ') if s.sel == 6 => {
+                self.prefs.lazygit = !self.prefs.lazygit;
+                match self.prefs.save() {
+                    Ok(()) => self.info(format!(
+                        "Lazygit {}",
+                        if self.prefs.lazygit { "on" } else { "off" }
+                    )),
+                    Err(e) => {
+                        self.prefs.lazygit = !self.prefs.lazygit;
+                        self.message = Some((format!("{e:#}"), true));
+                    }
+                }
+            }
             KeyCode::Enter | KeyCode::Char(' ') if s.sel != 1 => {
                 if k.code == KeyCode::Enter {
                     s.editing = Some(match s.sel {
@@ -2091,6 +2123,7 @@ impl App {
             KeyCode::Enter if matches!(node, Some(Node::Project(_) | Node::Repo(..))) => {
                 self.open_editor()
             }
+            KeyCode::Char('G') if matches!(node, Some(Node::Repo(..))) => self.open_lazygit(),
             KeyCode::Char('R') => {
                 self.reload();
                 self.refresh();
@@ -3072,14 +3105,35 @@ mod task_tests {
     }
 
     #[test]
+    fn lazygit_is_opt_in() {
+        let (mut app, base) = app("lazygit");
+        config::STATE_DIR_OVERRIDE.with(|o| *o.borrow_mut() = Some(base.join("state")));
+        app.select(Node::Repo(0, 0));
+        press(&mut app, KeyCode::Char('G'));
+        let (m, err) = app.message.clone().unwrap();
+        assert!(!err && m.contains("off"), "{m}");
+        assert!(app.pending_attach.is_none());
+        press(&mut app, KeyCode::Char('S'));
+        press(&mut app, KeyCode::Char('k')); // wraps to the last row: lazygit
+        assert_eq!(app.settings.as_ref().unwrap().sel, 6);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.prefs.lazygit);
+        assert!(prefs::load().unwrap().lazygit, "saved");
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.prefs.lazygit);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn settings_open_mode_row_cycles_and_saves() {
         let (mut app, base) = app("open-mode");
         // Never touch the real prefs.json.
         config::STATE_DIR_OVERRIDE.with(|o| *o.borrow_mut() = Some(base.join("state")));
         assert_eq!(app.open_mode(), OpenMode::Popup, "default");
         press(&mut app, KeyCode::Char('S'));
-        press(&mut app, KeyCode::Char('k'));
-        press(&mut app, KeyCode::Char('k')); // wraps to the last row, then up to open mode
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Char('k')); // wraps to the last row, then up to open mode
+        }
         assert_eq!(app.settings.as_ref().unwrap().sel, 4);
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.open_mode(), OpenMode::Window);
@@ -3115,11 +3169,11 @@ mod task_tests {
             press(&mut app, KeyCode::Char('j'));
         }
         assert_eq!(app.settings.as_ref().unwrap().sel, 3);
-        for _ in 0..3 {
-            press(&mut app, KeyCode::Char('j')); // 4, 5, wraps to the first row
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Char('j')); // 4, 5, 6, wraps to the first row
         }
         assert_eq!(app.settings.as_ref().unwrap().sel, 0);
-        for _ in 0..3 {
+        for _ in 0..4 {
             press(&mut app, KeyCode::Char('k')); // and back to the viewer
         }
         press(&mut app, KeyCode::Enter);
@@ -3501,7 +3555,8 @@ mod task_tests {
     fn settings_diff_row_validates() {
         let (mut app, base) = app("diff-setting");
         press(&mut app, KeyCode::Char('S'));
-        press(&mut app, KeyCode::Char('k')); // wraps to the last row: the diff command
+        press(&mut app, KeyCode::Char('k')); // wraps to the last row: lazygit
+        press(&mut app, KeyCode::Char('k')); // the diff command
         assert_eq!(app.settings.as_ref().unwrap().sel, 5);
         press(&mut app, KeyCode::Enter);
         type_str(&mut app, "no-such-differ-xyz");

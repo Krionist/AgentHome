@@ -65,6 +65,9 @@ pub struct Prefs {
     /// How sessions are opened inside tmux; unset = popup.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_mode: Option<OpenMode>,
+    /// `G` on a repo opens lazygit there; off by default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lazygit: bool,
 }
 
 pub const HEADROOM_MISSING: &str = "headroom not found, starting plain claude";
@@ -116,6 +119,11 @@ impl Prefs {
 pub fn headroom_installed() -> bool {
     let path = std::env::var_os("PATH").unwrap_or_default();
     in_dirs("headroom", std::env::split_paths(&path))
+}
+
+pub fn lazygit_installed() -> bool {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    in_dirs("lazygit", std::env::split_paths(&path))
 }
 
 fn in_dirs(name: &str, dirs: impl IntoIterator<Item = PathBuf>) -> bool {
@@ -205,6 +213,7 @@ mod tests {
             viewer: Some("glow -p".into()),
             diff: Some("delta".into()),
             open_mode: Some(OpenMode::Window),
+            lazygit: true,
         };
         p.save_to(&f).unwrap();
         assert_eq!(load_from(&f).unwrap(), p);

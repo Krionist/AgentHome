@@ -740,6 +740,10 @@ pub fn draw(f: &mut Frame, app: &App) {
                 "Enter",
                 "agent: start (if needed) + attach; repo / Project row: open the editor",
             ),
+            (
+                "G",
+                "repo: open lazygit in its directory (off by default: enable in S)",
+            ),
             ("s", "start the agent"),
             ("x", "stop (y/n)"),
             (
@@ -829,7 +833,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             ("R", "reload the config"),
             (
                 "S",
-                "settings (config path, editor, viewer, diff, headroom)",
+                "settings (config path, editor, viewer, diff, headroom, lazygit)",
             ),
             ("?", "this help"),
             (
@@ -951,7 +955,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Some(m) = &app.settings {
         let area = f.area();
         let w = 100.min(area.width);
-        let h = 15.min(area.height);
+        let h = 16.min(area.height);
         let r = Rect::new(
             area.x + (area.width - w) / 2,
             area.y + (area.height - h) / 2,
@@ -1020,6 +1024,10 @@ pub fn draw(f: &mut Frame, app: &App) {
             Line::from(viewer),
             Line::from(format!("Open mode: {} ({})", mode.name(), mode.describe())),
             Line::from(diff),
+            Line::from(format!(
+                "{} Lazygit (G on a repo)",
+                if app.prefs.lazygit { "[x]" } else { "[ ]" }
+            )),
         ];
         lines[m.sel] = std::mem::take(&mut lines[m.sel]).patch_style(hl);
         lines.push(Line::from(""));
