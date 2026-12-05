@@ -1,9 +1,10 @@
 //! Rendering.
 
-use crate::app::{App, Node, Step};
+use crate::app::{App, AssignStep, Node, Step, TaskField};
 use crate::config::{Agent, pretty};
 use crate::launch::{self, State};
 use crate::prefs;
+use crate::tasks::{self, Status, Task};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -156,6 +157,23 @@ pub fn draw(f: &mut Frame, app: &App) {
                         Span::raw(format!("{run} running")),
                     ])
                 }
+                Node::TasksHeader(pi) => {
+                    let none = tasks::top_level(&app.tasks, &c.projects[pi].name).is_empty();
+                    Row::new(vec![
+                        Span::raw(""),
+                        Span::raw("  ── Tasks ────────────").dark_gray().bold(),
+                        Span::raw(if none {
+                            "(none — press a to create)"
+                        } else {
+                            ""
+                        })
+                        .dark_gray(),
+                    ])
+                }
+                Node::Task(_, id) => match tasks::get(&app.tasks, id) {
+                    Some(t) => task_row(app, t),
+                    None => Row::new(vec![Span::raw("")]),
+                },
                 Node::Agent(pi, ri, ai) => {
                     agent_row(app, &c.projects[pi].repos[ri].agents[ai], 1, "      ")
                 }
@@ -214,6 +232,21 @@ pub fn draw(f: &mut Frame, app: &App) {
         (None | Some(Node::ReposHeader(_)), _) | (_, None) => vec![Line::from(
             "No projects in the config ([[project]] in projects.toml).".dark_gray(),
         )],
+        (Some(Node::TasksHeader(pi)), Some(c)) => {
+            let n = app
+                .tasks
+                .iter()
+                .filter(|t| t.project == c.projects[pi].name)
+                .count();
+            vec![
+                Line::from(vec!["Tasks: ".bold(), Span::raw(n.to_string())]),
+                Line::from("a: new task".dark_gray()),
+            ]
+        }
+        (Some(Node::Task(_, id)), Some(_)) => match tasks::get(&app.tasks, id) {
+            Some(t) => task_details(app, t),
+            None => Vec::new(),
+        },
         (Some(Node::Repo(pi, ri)), Some(c)) => {
             let r = &c.projects[pi].repos[ri];
             let mut lines: Vec<Line> = r.error.iter().map(|e| err_line(e)).collect();
@@ -322,7 +355,8 @@ pub fn draw(f: &mut Frame, app: &App) {
         ("r", "restart"),
         ("⏎", "project/repo: editor / agent: start+attach"),
         ("n", "new instance"),
-        ("a", "new agent (project agents/repo)"),
+        ("a", "new agent / task"),
+        ("g", "assign task"),
         ("d", "delete"),
         ("E", "types"),
         ("R", "reload config"),
@@ -389,6 +423,106 @@ pub fn draw(f: &mut Frame, app: &App) {
         }
     }
 
+    if let Some(t) = &app.task_form {
+        let r = centered(f.area(), 72, 8);
+        f.render_widget(Clear, r);
+        let cursor = |on: bool| if on { "▏" } else { "" };
+        let title = match (t.edit, t.parent) {
+            (Some(id), _) => format!(" Edit task #{id} "),
+            (None, Some(p)) => format!(" New subtask of #{p}: {} ", t.project),
+            (None, None) => format!(" New task: {} ", t.project),
+        };
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(format!(
+                    "Title:       {}{}",
+                    t.title,
+                    cursor(t.field == TaskField::Title)
+                )),
+                Line::from(format!(
+                    "Description: {}{}",
+                    t.description,
+                    cursor(t.field == TaskField::Description)
+                )),
+                Line::from(""),
+                Line::from(
+                    "Enter: next / save (description may be empty), Esc: cancel".dark_gray(),
+                ),
+            ])
+            .wrap(Wrap { trim: false })
+            .block(Block::default().borders(Borders::ALL).title(title)),
+            r,
+        );
+    }
+
+    if let (Some(a), Some(c)) = (&app.assigning, &app.config) {
+        let h = match a.step {
+            AssignStep::Agent => a.agents.len() + 1,
+            AssignStep::Scope => a.scopes.len(),
+            AssignStep::Type => a.types.len(),
+            AssignStep::Name => 3,
+        } as u16
+            + 3;
+        let r = centered(f.area(), 64, h.max(6));
+        f.render_widget(Clear, r);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(format!(" Assign task #{} ", a.task));
+        let list = |items: Vec<ListItem<'static>>, sel: usize| {
+            let l = List::new(items)
+                .block(block.clone())
+                .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
+                .highlight_symbol("› ");
+            (l, ListState::default().with_selected(Some(sel)))
+        };
+        match a.step {
+            AssignStep::Agent => {
+                let mut items: Vec<ListItem> = a
+                    .agents
+                    .iter()
+                    .map(|id| {
+                        let st = c.agent(id).map_or(State::Invalid, |ag| app.state(ag, 1));
+                        ListItem::new(Line::from(vec![
+                            Span::raw(format!("{id}  ")),
+                            Span::styled(st.label(), style(st)),
+                        ]))
+                    })
+                    .collect();
+                items.push(ListItem::new("+ New agent…"));
+                let (l, mut st) = list(items, a.sel);
+                f.render_stateful_widget(l, r, &mut st);
+            }
+            AssignStep::Scope => {
+                let items = a.scopes.iter().map(|s| ListItem::new(s.clone())).collect();
+                let (l, mut st) = list(items, a.scope_sel);
+                f.render_stateful_widget(
+                    l.block(block.title_bottom(" New agent: scope ")),
+                    r,
+                    &mut st,
+                );
+            }
+            AssignStep::Type => {
+                let items = a.types.iter().map(|s| ListItem::new(s.clone())).collect();
+                let (l, mut st) = list(items, a.type_sel);
+                f.render_stateful_widget(
+                    l.block(block.title_bottom(" New agent: type ")),
+                    r,
+                    &mut st,
+                );
+            }
+            AssignStep::Name => f.render_widget(
+                Paragraph::new(vec![
+                    Line::from(format!("Scope: {}", a.scopes[a.scope_sel])),
+                    Line::from(format!("Type:  {}", a.types[a.type_sel])),
+                    Line::from(format!("Name:  {}▏", a.name)),
+                    Line::from("Enter: create + start + assign, Esc: cancel".dark_gray()),
+                ])
+                .block(block),
+                r,
+            ),
+        }
+    }
+
     if app.help {
         const HELP: &[(&str, &str)] = &[
             ("Navigation", ""),
@@ -410,6 +544,13 @@ pub fn draw(f: &mut Frame, app: &App) {
                 "new agent: on a repo for the repo, on the Project row for the project",
             ),
             ("d", "delete the agent, or stop an instance (y/n)"),
+            ("Tasks", ""),
+            ("a", "on the Tasks header: new task; on a task: new subtask"),
+            ("Enter", "edit the task's title and description"),
+            ("Space", "task: toggle done"),
+            ("h / l", "task: collapse / expand its subtasks"),
+            ("g", "assign the task to an agent (starts it if stopped)"),
+            ("d", "delete the task with its subtasks (y/n)"),
             ("Other", ""),
             ("E", "edit agents.toml (then R)"),
             ("R", "reload the config"),
@@ -518,6 +659,92 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
 }
 
+/// A `w`x`h` rectangle in the middle of `area` (clamped to it).
+fn centered(area: Rect, w: u16, h: u16) -> Rect {
+    let (w, h) = (w.min(area.width), h.min(area.height));
+    Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    )
+}
+
+/// Table row of a task: checkbox in the name column, title (+ progress, assignee) after it.
+fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
+    let st = tasks::effective_status(&app.tasks, t);
+    let (m, color) = match st {
+        Status::Todo => ("[ ]", Color::Reset),
+        Status::Doing => ("[~]", Color::Yellow),
+        Status::Done => ("[x]", Color::DarkGray),
+    };
+    let indent = if t.parent.is_some() { "      " } else { "    " };
+    let fold = match tasks::children(&app.tasks, t.id).is_empty() {
+        true => "",
+        false if app.collapsed.contains(&format!("task:{}", t.id)) => "▸ ",
+        false => "▾ ",
+    };
+    let title_style = if st == Status::Done {
+        Style::new().fg(Color::DarkGray)
+    } else {
+        Style::new()
+    };
+    let mut spans = vec![Span::styled(format!("{fold}{}", t.title), title_style)];
+    if let Some((d, n)) = tasks::progress(&app.tasks, t.id) {
+        spans.push(Span::raw(format!("  {d}/{n}")).dark_gray());
+    }
+    if let Some(a) = &t.assignee {
+        spans.push(Span::raw(format!("  {a}")).dark_gray());
+    }
+    Row::new::<Vec<Cell>>(vec![
+        Cell::default(),
+        Span::styled(format!("{indent}{m}"), Style::new().fg(color)).into(),
+        Line::from(spans).into(),
+    ])
+}
+
+/// Details panel lines of a task.
+fn task_details(app: &App, t: &Task) -> Vec<Line<'static>> {
+    let st = tasks::effective_status(&app.tasks, t);
+    let label = match st {
+        Status::Todo => "todo",
+        Status::Doing => "doing",
+        Status::Done => "done",
+    };
+    let mut lines = vec![
+        Line::from(vec![
+            format!("Task #{}: ", t.id).bold(),
+            Span::raw(t.title.clone()),
+        ]),
+        Line::from(vec![
+            "Description: ".bold(),
+            if t.description.is_empty() {
+                "-".dark_gray()
+            } else {
+                Span::raw(t.description.clone())
+            },
+        ]),
+        Line::from(vec!["Status: ".bold(), Span::raw(label)]),
+    ];
+    if let Some((d, n)) = tasks::progress(&app.tasks, t.id) {
+        lines.push(Line::from(vec![
+            "Progress: ".bold(),
+            Span::raw(format!("{d}/{n} subtasks done")),
+        ]));
+    }
+    lines.push(Line::from(vec![
+        "Assignee: ".bold(),
+        Span::raw(t.assignee.clone().unwrap_or_else(|| "-".into())),
+    ]));
+    if let Some(p) = t.parent.and_then(|id| tasks::get(&app.tasks, id)) {
+        lines.push(Line::from(vec![
+            "Parent: ".bold(),
+            Span::raw(format!("#{}: {}", p.id, p.title)),
+        ]));
+    }
+    lines
+}
+
 /// Table row of an agent (`n` = 1) or an additional instance; `indent` shifts the name.
 fn agent_row<'a>(app: &App, a: &Agent, n: u32, indent: &str) -> Row<'a> {
     let st = app.state(a, n);
@@ -539,7 +766,7 @@ fn agent_row<'a>(app: &App, a: &Agent, n: u32, indent: &str) -> Row<'a> {
     Row::new::<Vec<Cell>>(vec![
         mark(st).into(),
         name,
-        info_line(a, n, st),
+        info_line(app, a, n, st),
         model,
         mcp,
         skills,
@@ -548,18 +775,29 @@ fn agent_row<'a>(app: &App, a: &Agent, n: u32, indent: &str) -> Row<'a> {
 }
 
 /// Table cell with the agent's task and current activity (empty when not running).
-fn info_line(a: &Agent, n: u32, st: State) -> Cell<'static> {
-    if matches!(st, State::Stopped | State::Invalid) {
-        return Cell::default();
+/// For the agent's own row (not instances), the assigned unfinished task is shown as `#id `.
+fn info_line(app: &App, a: &Agent, n: u32, st: State) -> Cell<'static> {
+    let mut spans = Vec::new();
+    if n == 1
+        && let Some(t) = app.tasks.iter().find(|t| {
+            t.assignee.as_deref() == Some(a.id.as_str())
+                && tasks::effective_status(&app.tasks, t) != Status::Done
+        })
+    {
+        spans.push(Span::styled(
+            format!("#{} ", t.id),
+            Style::new().fg(Color::Cyan),
+        ));
     }
-    let info = launch::info(a, n);
-    let Some(task) = info.task else {
-        return Cell::default();
-    };
-    let mut spans = vec![Span::raw(task)];
-    if let Some(act) = info.activity {
-        spans.push(Span::raw(" · ").dark_gray());
-        spans.push(Span::raw(act).dark_gray());
+    if !matches!(st, State::Stopped | State::Invalid) {
+        let info = launch::info(a, n);
+        if let Some(task) = info.task {
+            spans.push(Span::raw(task));
+            if let Some(act) = info.activity {
+                spans.push(Span::raw(" · ").dark_gray());
+                spans.push(Span::raw(act).dark_gray());
+            }
+        }
     }
     Cell::from(Line::from(spans))
 }

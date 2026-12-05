@@ -125,6 +125,37 @@ use it (see the `orchestrator` type in `examples/agents.toml`).
 Security: an agent created through MCP starts with its type's `permission_mode` and with the prompt the
 calling agent wrote. Claude Code asks you to approve the tool calls themselves.
 
+## Tasks
+
+Each project tab has a third section, `── Tasks ──`, below the project agents and the repos. Tasks live in
+`~/.local/state/agenthome/tasks.json` (`$XDG_STATE_HOME`); the TUI reloads the file when it changes.
+
+A task has a title, an optional description and a status (todo / doing / done). A top-level task can have
+subtasks (two levels at most). A task with subtasks shows `done/total` and its status follows its subtasks
+(done when all are done, doing when some are started); only leaf tasks are toggled or assigned.
+Marks: `[ ]` todo, `[~]` doing, `[x]` done; the assignee is shown dimmed after the title, and an agent's row
+shows `#<id>` for its unfinished assigned task.
+
+| Key (on a task row) | Action |
+|---|---|
+| `a` | New subtask (on a subtask: a sibling); on the Tasks header: new top-level task. Title, then description (optional) |
+| `Enter` | Edit title and description |
+| `Space` | Toggle done (leaf tasks) |
+| `h` / `l` | Collapse / expand the subtasks |
+| `g` | Assign to an agent |
+| `d` | Delete with its subtasks (y/n) |
+
+**Assigning (`g`)** lists the project's agents (project-level and every repo's) and `+ New agent…`
+(scope, type, name). The task becomes `doing` and its text (`Task #<id>: <title>`, description, parent, and a
+request to report the result) is the agent's first prompt:
+
+- stopped agent: started (not attached) with the task as first prompt;
+- running agent: only assigned, nothing is sent to it (automatic delivery is not implemented yet);
+- new agent: created with the task text as its stored first prompt, so it gets the text again whenever it is
+  restarted, and started (not attached).
+
+Not done yet (later phases): MCP tools for tasks (e.g. `complete_task`) and delivering a task to a running agent.
+
 ## Instances
 
 An agent can have several instances running (`n` in the TUI, or `agenthome spawn`). Instances
@@ -167,4 +198,4 @@ cargo clippy
 ```
 
 Modules: `config.rs` (config + validation), `prefs.rs` (prefs.json, headroom detection), `launch.rs` (file generation, claude command,
-start/stop), `tmux.rs`, `editor.rs`, `app.rs` (state, keys), `ui.rs` (rendering).
+start/stop), `tasks.rs` (tasks.json, task logic), `tmux.rs`, `editor.rs`, `app.rs` (state, keys), `ui.rs` (rendering).

@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Closing sentence of the task prompt (phase 2 will point it at the MCP `complete_task` tool).
-pub const REPORT_LINE: &str = "When you have finished, report the result clearly and mention task #";
+pub const REPORT_LINE: &str =
+    "When you have finished, report the result clearly and mention task #";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -125,9 +126,19 @@ pub fn edit(tasks: &mut [Task], id: u32, title: &str, description: &str) -> Resu
     Ok(())
 }
 
+// Used by the MCP tools in phase 2.
+#[allow(dead_code)]
 pub fn set_status(tasks: &mut [Task], id: u32, status: Status) -> Result<()> {
     get_mut(tasks, id)?.status = status;
     Ok(())
+}
+
+/// The project's top-level tasks, in id order.
+pub fn top_level<'a>(tasks: &'a [Task], project: &str) -> Vec<&'a Task> {
+    tasks
+        .iter()
+        .filter(|t| t.project == project && t.parent.is_none())
+        .collect()
 }
 
 pub fn children(tasks: &[Task], id: u32) -> Vec<&Task> {

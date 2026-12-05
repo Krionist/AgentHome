@@ -2,6 +2,7 @@
 
 use crate::config::{self, Agent, Config, types_path};
 use crate::prefs::{self, Prefs};
+use crate::tasks::{self, Task};
 use crate::{editor, launch, tmux};
 use anyhow::{Result, anyhow};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -12,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 const REFRESH: Duration = Duration::from_secs(2);
 
 /// A visible row of the tree (indexes into the config).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Node {
     /// The project row (first in the tab); its agents are the project-level ones.
     Project(usize),
@@ -26,6 +27,10 @@ pub enum Node {
     Agent(usize, usize, usize),
     /// An additional (2nd, 3rd, …) running instance of the agent.
     Instance(usize, usize, usize, u32),
+    /// The `Tasks` section header (after the repos); selectable because `a` lives on it.
+    TasksHeader(usize),
+    /// A task (top-level or subtask) of the project, by id.
+    Task(usize, u32),
 }
 
 impl Node {
@@ -33,6 +38,11 @@ impl Node {
     fn selectable(self) -> bool {
         !matches!(self, Node::ReposHeader(_))
     }
+}
+
+/// Key of a collapsed top-level task in `App::collapsed`.
+fn task_key(id: u32) -> String {
+    format!("task:{id}")
 }
 
 /// Next selectable row from `from` in direction `dir` (+1/-1), wrapping around.
@@ -72,6 +82,50 @@ pub struct Create {
     pub prompt: String,
 }
 
+/// Which field of the task popup is being typed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TaskField {
+    Title,
+    Description,
+}
+
+/// State of the new/edit task popup.
+pub struct TaskForm {
+    pub project: String,
+    /// New task: its parent. Edit: unused.
+    pub parent: Option<u32>,
+    /// Some: editing this task.
+    pub edit: Option<u32>,
+    pub field: TaskField,
+    pub title: String,
+    pub description: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AssignStep {
+    /// Pick an existing agent (or `+ New agent…`, the last item).
+    Agent,
+    Scope,
+    Type,
+    Name,
+}
+
+/// State of the assign-task popup.
+pub struct Assign {
+    pub task: u32,
+    pub step: AssignStep,
+    /// Ids of the project's agents.
+    pub agents: Vec<String>,
+    /// `project` and `project/repo` scopes.
+    pub scopes: Vec<String>,
+    pub types: Vec<String>,
+    /// Selected row of the current list (agent, scope or type step).
+    pub sel: usize,
+    pub scope_sel: usize,
+    pub type_sel: usize,
+    pub name: String,
+}
+
 /// State of the settings popup.
 pub struct SettingsMenu {
     /// 0 = config file, 1 = Headroom, 2 = editor command.
@@ -100,6 +154,17 @@ pub struct App {
     pub creating: Option<Create>,
     /// Id of the agent to delete, awaiting confirmation.
     pub confirm_delete: Option<String>,
+    /// The new/edit task popup, if open.
+    pub task_form: Option<TaskForm>,
+    /// The assign-task popup, if open.
+    pub assigning: Option<Assign>,
+    /// Id of the task to delete, awaiting confirmation.
+    pub confirm_delete_task: Option<u32>,
+    /// All tasks (from `tasks.json`).
+    pub tasks: Vec<Task>,
+    tasks_path: PathBuf,
+    /// Modification time of `tasks.json` at the last load (None: missing file).
+    tasks_mtime: Option<SystemTime>,
     /// Collapsed repos (`project/repo`).
     pub collapsed: HashSet<String>,
     pub quit: bool,
@@ -112,15 +177,28 @@ pub struct App {
     state_mtime: Option<SystemTime>,
 }
 
+fn mtime(path: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
 fn state_mtime() -> Option<SystemTime> {
-    std::fs::metadata(config::state_dir().join("agents.json"))
-        .and_then(|m| m.modified())
-        .ok()
+    mtime(&config::state_dir().join("agents.json"))
 }
 
 impl App {
     pub fn new(config_path: PathBuf, prefs: Prefs, warning: Option<String>) -> App {
-        let mut app = App {
+        let mut app = Self::blank(config_path, prefs, tasks::default_path());
+        app.reload();
+        app.refresh();
+        if let Some(w) = warning {
+            app.message = Some((format!("{w} (using default preferences)"), true));
+        }
+        app
+    }
+
+    /// An App with nothing loaded yet (tasks live in `tasks_path`).
+    fn blank(config_path: PathBuf, prefs: Prefs, tasks_path: PathBuf) -> App {
+        App {
             prefs,
             settings: None,
             help: false,
@@ -134,19 +212,19 @@ impl App {
             confirm_stop: None,
             creating: None,
             confirm_delete: None,
+            task_form: None,
+            assigning: None,
+            confirm_delete_task: None,
+            tasks: Vec::new(),
+            tasks_path,
+            tasks_mtime: None,
             collapsed: HashSet::new(),
             quit: false,
             pending_attach: None,
             viewer: None,
             last_refresh: Instant::now(),
             state_mtime: None,
-        };
-        app.reload();
-        app.refresh();
-        if let Some(w) = warning {
-            app.message = Some((format!("{w} (using default preferences)"), true));
         }
-        app
     }
 
     /// Visible rows of the selected project's tree (without children of collapsed repos).
@@ -181,6 +259,17 @@ impl App {
                 );
             }
         }
+        v.push(Node::TasksHeader(pi));
+        for t in tasks::top_level(&self.tasks, &p.name) {
+            v.push(Node::Task(pi, t.id));
+            if !self.collapsed.contains(&task_key(t.id)) {
+                v.extend(
+                    tasks::children(&self.tasks, t.id)
+                        .into_iter()
+                        .map(|c| Node::Task(pi, c.id)),
+                );
+            }
+        }
         v
     }
 
@@ -201,7 +290,11 @@ impl App {
             Node::ProjectInstance(pi, ai, n) => Some((&c.projects[pi].agents[ai], n)),
             Node::Agent(pi, ri, ai) => Some((&c.projects[pi].repos[ri].agents[ai], 1)),
             Node::Instance(pi, ri, ai, n) => Some((&c.projects[pi].repos[ri].agents[ai], n)),
-            Node::Project(_) | Node::ReposHeader(_) | Node::Repo(..) => None,
+            Node::Project(_)
+            | Node::ReposHeader(_)
+            | Node::Repo(..)
+            | Node::TasksHeader(_)
+            | Node::Task(..) => None,
         }
     }
 
@@ -210,6 +303,9 @@ impl App {
         let c = self.config.as_ref()?;
         match n {
             Node::Repo(pi, ri) => Some(c.projects[pi].repos[ri].id.clone()),
+            Node::Task(_, id) => tasks::get(&self.tasks, id)
+                .filter(|t| t.parent.is_none() && !tasks::children(&self.tasks, id).is_empty())
+                .map(|_| task_key(id)),
             _ => None,
         }
     }
@@ -292,7 +388,28 @@ impl App {
         }
         let np = self.config.as_ref().map_or(0, |c| c.projects.len());
         self.tab = self.tab.min(np.saturating_sub(1));
+        self.load_tasks();
         self.clamp_selected();
+    }
+
+    /// Re-reads `tasks.json`. On an error the previous tasks stay and the status line says why.
+    fn load_tasks(&mut self) {
+        // Read before loading: a write in between triggers one more reload instead of being missed.
+        self.tasks_mtime = mtime(&self.tasks_path);
+        match tasks::load(&self.tasks_path) {
+            Ok(t) => self.tasks = t,
+            Err(e) => self.message = Some((format!("{e:#}"), true)),
+        }
+    }
+
+    /// Applies `f` to the freshly loaded tasks and saves them (so outside changes are not lost),
+    /// then reloads. Nothing is written if `f` fails.
+    fn change_tasks<T>(&mut self, f: impl FnOnce(&mut Vec<Task>) -> Result<T>) -> Result<T> {
+        let mut t = tasks::load(&self.tasks_path)?;
+        let r = f(&mut t)?;
+        tasks::save(&self.tasks_path, &t)?;
+        self.load_tasks();
+        Ok(r)
     }
 
     /// Shows the session in the bottom view (opens it if missing). `focus`: focus moves there.
@@ -345,6 +462,12 @@ impl App {
                 None => Some(("agents.json changed, reloaded".into(), false)),
                 Some(_) => prev,
             };
+        }
+        if mtime(&self.tasks_path) != self.tasks_mtime {
+            self.load_tasks();
+            if !self.message.as_ref().is_some_and(|m| m.1) {
+                self.info("tasks.json changed, reloaded");
+            }
         }
         self.running = tmux::sessions();
         self.last_refresh = Instant::now();
@@ -453,6 +576,272 @@ impl App {
             _ => {}
         }
         self.creating = Some(c);
+    }
+
+    /// `a` on the Tasks header (new top-level task) or a task (new subtask / sibling subtask).
+    fn new_task(&mut self, node: Option<Node>) {
+        let Some(p) = self
+            .config
+            .as_ref()
+            .and_then(|c| c.projects.get(self.tab))
+            .map(|p| p.name.clone())
+        else {
+            return;
+        };
+        let parent = match node {
+            Some(Node::Task(_, id)) => tasks::get(&self.tasks, id).map(|t| t.parent.unwrap_or(id)),
+            _ => None,
+        };
+        self.task_form = Some(TaskForm {
+            project: p,
+            parent,
+            edit: None,
+            field: TaskField::Title,
+            title: String::new(),
+            description: String::new(),
+        });
+    }
+
+    /// Enter on a task: edit title and description.
+    fn edit_task(&mut self, pi: usize, id: u32) {
+        let (Some(t), Some(p)) = (
+            tasks::get(&self.tasks, id),
+            self.config.as_ref().and_then(|c| c.projects.get(pi)),
+        ) else {
+            return;
+        };
+        self.task_form = Some(TaskForm {
+            project: p.name.clone(),
+            parent: t.parent,
+            edit: Some(id),
+            field: TaskField::Title,
+            title: t.title.clone(),
+            description: t.description.clone(),
+        });
+    }
+
+    fn on_task_form_key(&mut self, mut f: TaskForm, k: KeyEvent) {
+        let text = match f.field {
+            TaskField::Title => &mut f.title,
+            TaskField::Description => &mut f.description,
+        };
+        match (f.field, k.code) {
+            (_, KeyCode::Esc) => return,
+            (_, KeyCode::Char(ch)) => text.push(ch),
+            (_, KeyCode::Backspace) => {
+                text.pop();
+            }
+            (TaskField::Title, KeyCode::Enter) => {
+                if f.title.trim().is_empty() {
+                    self.message = Some(("The task title must not be empty".into(), true));
+                } else {
+                    f.field = TaskField::Description;
+                }
+            }
+            (TaskField::Description, KeyCode::Enter) => {
+                let r = match f.edit {
+                    Some(id) => self
+                        .change_tasks(|t| tasks::edit(t, id, &f.title, &f.description).map(|_| id)),
+                    None => self.change_tasks(|t| {
+                        tasks::add(t, &f.project, &f.title, &f.description, f.parent)
+                    }),
+                };
+                match r {
+                    Ok(id) => {
+                        if let Some(pid) = f.parent {
+                            self.collapsed.remove(&task_key(pid));
+                        }
+                        self.select(Node::Task(self.tab, id));
+                        let verb = if f.edit.is_some() {
+                            "updated"
+                        } else {
+                            "created"
+                        };
+                        self.info(format!("Task #{id} {verb}"));
+                    }
+                    Err(e) => {
+                        self.message = Some((format!("{e:#}"), true));
+                        self.task_form = Some(f);
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        self.task_form = Some(f);
+    }
+
+    /// `g`: opens the assign popup for a leaf task.
+    fn open_assign(&mut self, id: u32) {
+        let Some(c) = &self.config else { return };
+        let Some(p) = c.projects.get(self.tab) else {
+            return;
+        };
+        if tasks::get(&self.tasks, id).is_none() {
+            return;
+        }
+        if !tasks::children(&self.tasks, id).is_empty() {
+            self.message = Some((format!("Task #{id} has subtasks: assign a subtask"), true));
+            return;
+        }
+        let agents = p
+            .agents
+            .iter()
+            .chain(p.repos.iter().flat_map(|r| &r.agents))
+            .map(|a| a.id.clone())
+            .collect();
+        let scopes = std::iter::once(p.name.clone())
+            .chain(
+                p.repos
+                    .iter()
+                    .filter(|r| r.error.is_none())
+                    .map(|r| r.id.clone()),
+            )
+            .collect();
+        self.assigning = Some(Assign {
+            task: id,
+            step: AssignStep::Agent,
+            agents,
+            scopes,
+            types: c.types.iter().map(|t| t.name.clone()).collect(),
+            sel: 0,
+            scope_sel: 0,
+            type_sel: 0,
+            name: String::new(),
+        });
+    }
+
+    fn on_assign_key(&mut self, mut a: Assign, k: KeyEvent) {
+        let len = match a.step {
+            AssignStep::Agent => a.agents.len() + 1,
+            AssignStep::Scope => a.scopes.len(),
+            AssignStep::Type => a.types.len(),
+            AssignStep::Name => 1,
+        };
+        let sel = match a.step {
+            AssignStep::Scope => &mut a.scope_sel,
+            AssignStep::Type => &mut a.type_sel,
+            _ => &mut a.sel,
+        };
+        match (a.step, k.code) {
+            (_, KeyCode::Esc) => return,
+            (AssignStep::Name, KeyCode::Char(ch)) => a.name.push(ch),
+            (AssignStep::Name, KeyCode::Backspace) => {
+                a.name.pop();
+            }
+            (_, KeyCode::Char('j') | KeyCode::Down) if a.step != AssignStep::Name => {
+                *sel = (*sel + 1) % len
+            }
+            (_, KeyCode::Char('k') | KeyCode::Up) if a.step != AssignStep::Name => {
+                *sel = (*sel + len - 1) % len
+            }
+            (AssignStep::Agent, KeyCode::Enter) if a.sel == a.agents.len() => {
+                if a.types.is_empty() {
+                    self.message = Some(("There are no types in agents.toml".into(), true));
+                } else {
+                    a.step = AssignStep::Scope;
+                }
+            }
+            (AssignStep::Agent, KeyCode::Enter) => {
+                match self.assign_existing(a.task, &a.agents[a.sel]) {
+                    Ok(m) => {
+                        self.info(m);
+                        return;
+                    }
+                    // The popup stays open so another agent can be picked.
+                    Err(e) => self.message = Some((format!("{e:#}"), true)),
+                }
+            }
+            (AssignStep::Scope, KeyCode::Enter) => a.step = AssignStep::Type,
+            (AssignStep::Type, KeyCode::Enter) => {
+                a.name = a.types[a.type_sel].clone();
+                a.step = AssignStep::Name;
+            }
+            (AssignStep::Name, KeyCode::Enter) => match self.create_and_assign(&a) {
+                Ok((m, is_err)) => {
+                    self.message = Some((m, is_err));
+                    return;
+                }
+                // The popup stays on the name step so it can be fixed.
+                Err(e) => self.message = Some((format!("{e:#}"), true)),
+            },
+            _ => {}
+        }
+        self.assigning = Some(a);
+    }
+
+    /// The task and its prompt, freshly read; errors if it is gone or has subtasks.
+    fn task_prompt(&self, id: u32) -> Result<String> {
+        let all = tasks::load(&self.tasks_path)?;
+        let t = tasks::get(&all, id).ok_or_else(|| anyhow!("no such task: #{id}"))?;
+        if !tasks::children(&all, id).is_empty() {
+            return Err(anyhow!("task #{id} has subtasks: assign a subtask"));
+        }
+        Ok(tasks::prompt_for(&all, t))
+    }
+
+    /// Assigns the task to an existing agent: a stopped one is started with the task as its
+    /// first prompt (no attach); a running one is only assigned.
+    fn assign_existing(&mut self, task: u32, agent: &str) -> Result<String> {
+        let text = self.task_prompt(task)?;
+        let cfg = self
+            .config
+            .as_ref()
+            .ok_or_else(|| anyhow!("no config loaded"))?;
+        let a = cfg.agent(agent)?;
+        if !a.is_valid() {
+            return Err(anyhow!(
+                "'{agent}' is invalid (see its details), cannot assign"
+            ));
+        }
+        let running = self.is_running(a, 1);
+        if !running {
+            let mut a = a.clone();
+            a.prompt = Some(text);
+            launch::start(cfg, &a, 1)?;
+        }
+        self.change_tasks(|t| tasks::assign(t, task, agent))?;
+        self.refresh();
+        Ok(if running {
+            format!(
+                "Task #{task} assigned to {agent} (it is running: automatic delivery comes in a later version; tell it about the task yourself)"
+            )
+        } else {
+            format!("Task #{task} assigned to {agent} and started")
+        })
+    }
+
+    /// Creates an agent (the task text is its stored first prompt), starts it and assigns the task.
+    /// Returns (status message, is_error).
+    fn create_and_assign(&mut self, a: &Assign) -> Result<(String, bool)> {
+        let text = self.task_prompt(a.task)?;
+        let cfg = self
+            .config
+            .as_ref()
+            .ok_or_else(|| anyhow!("no config loaded"))?;
+        let id = cfg.add_agent(
+            &a.scopes[a.scope_sel],
+            &a.types[a.type_sel],
+            Some(a.name.trim()),
+            Some(&text),
+        )?;
+        self.reload();
+        let started = self.with_instance(&id, launch::start);
+        self.change_tasks(|t| tasks::assign(t, a.task, &id))?;
+        self.refresh();
+        Ok(match started {
+            Ok(_) => (
+                format!("Task #{} assigned to {id} (new agent) and started", a.task),
+                false,
+            ),
+            Err(e) => (
+                format!(
+                    "Task #{} assigned to {id}, but it failed to start: {e:#}",
+                    a.task
+                ),
+                true,
+            ),
+        })
     }
 
     fn report(&mut self, r: Result<String>) {
@@ -597,6 +986,28 @@ impl App {
             self.on_create_key(c, k);
             return;
         }
+        if let Some(f) = self.task_form.take() {
+            self.on_task_form_key(f, k);
+            return;
+        }
+        if let Some(a) = self.assigning.take() {
+            self.on_assign_key(a, k);
+            return;
+        }
+        if let Some(id) = self.confirm_delete_task.take() {
+            if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('i')) {
+                match self.change_tasks(|t| tasks::delete(t, id)) {
+                    Ok(()) => {
+                        self.clamp_selected();
+                        self.info(format!("Task #{id} deleted"));
+                    }
+                    Err(e) => self.message = Some((format!("{e:#}"), true)),
+                }
+            } else {
+                self.info("Delete cancelled");
+            }
+            return;
+        }
         if let Some(id) = self.confirm_delete.take() {
             if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('i')) {
                 let r = self.with_instance(&id, |c, a, _| {
@@ -666,10 +1077,15 @@ impl App {
                     self.collapsed.extend(self.group_key(parent));
                     self.select(parent);
                 }
+                Some(Node::Task(_, id)) => match self.change_tasks(|t| tasks::toggle_done(t, id)) {
+                    Ok(()) => {}
+                    Err(e) => self.message = Some((format!("{e:#}"), true)),
+                },
                 // The project is not collapsible; its agents have no collapsible parent.
                 Some(
                     Node::Project(_)
                     | Node::ReposHeader(_)
+                    | Node::TasksHeader(_)
                     | Node::ProjectAgent(..)
                     | Node::ProjectInstance(..),
                 )
@@ -680,6 +1096,17 @@ impl App {
                     let parent = Node::Repo(pi, ri);
                     self.collapsed.extend(self.group_key(parent));
                     self.select(parent);
+                }
+                // A subtask collapses its parent.
+                Some(Node::Task(pi, id)) => {
+                    let parent = tasks::get(&self.tasks, id).and_then(|t| t.parent);
+                    match parent {
+                        Some(pid) => {
+                            self.collapsed.insert(task_key(pid));
+                            self.select(Node::Task(pi, pid));
+                        }
+                        None => self.collapsed.extend(self.group_key(Node::Task(pi, id))),
+                    }
                 }
                 Some(n) => self.collapsed.extend(self.group_key(n)),
                 None => {}
@@ -749,6 +1176,14 @@ impl App {
             KeyCode::Enter if matches!(node, Some(Node::ReposHeader(_))) => {
                 self.message = Some(("Select a repo".into(), true));
             }
+            KeyCode::Enter if matches!(node, Some(Node::TasksHeader(_))) => {
+                self.message = Some(("Select a task (a: new task)".into(), true));
+            }
+            KeyCode::Enter if matches!(node, Some(Node::Task(..))) => {
+                if let Some(Node::Task(pi, id)) = node {
+                    self.edit_task(pi, id);
+                }
+            }
             KeyCode::Enter => {
                 // If not running, starts it, then attaches.
                 let r = self.with_selected(|c, a, n| {
@@ -763,6 +1198,13 @@ impl App {
                     Err(e) => self.message = Some((format!("{e:#}"), true)),
                 }
             }
+            KeyCode::Char('a') if matches!(node, Some(Node::TasksHeader(_) | Node::Task(..))) => {
+                self.new_task(node);
+            }
+            KeyCode::Char('g') => match node {
+                Some(Node::Task(_, id)) => self.open_assign(id),
+                _ => self.message = Some(("Select a task".into(), true)),
+            },
             KeyCode::Char('a') => {
                 let (Some(c), Some(node)) = (&self.config, node) else {
                     self.message = Some(("Select a project or repo".into(), true));
@@ -780,7 +1222,7 @@ impl App {
                         let r = &c.projects[pi].repos[ri];
                         (r.id.clone(), r.error.is_some())
                     }
-                    Node::ReposHeader(_) => {
+                    Node::ReposHeader(_) | Node::TasksHeader(_) | Node::Task(..) => {
                         self.message = Some(("Select a repo".into(), true));
                         return;
                     }
@@ -801,6 +1243,17 @@ impl App {
                     name: String::new(),
                     prompt: String::new(),
                 });
+            }
+            KeyCode::Char('d') if matches!(node, Some(Node::Task(..))) => {
+                if let Some(Node::Task(_, id)) = node {
+                    let n = tasks::children(&self.tasks, id).len();
+                    let with = match n {
+                        0 => String::new(),
+                        n => format!(" and its {n} subtask(s)"),
+                    };
+                    self.message = Some((format!("Delete task #{id}{with}? (y/n)"), true));
+                    self.confirm_delete_task = Some(id);
+                }
             }
             KeyCode::Char('d') => match (node, self.selected_instance()) {
                 (Some(Node::Agent(..) | Node::ProjectAgent(..)), Some((a, _))) => {
@@ -898,5 +1351,152 @@ mod nav_tests {
         let rows = [Node::ReposHeader(0), Node::ReposHeader(0)];
         assert_eq!(next_selectable(&rows, 0, 1), 0);
         assert_eq!(next_selectable(&[], 0, 1), 0);
+    }
+}
+
+#[cfg(test)]
+mod task_tests {
+    use super::*;
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn type_str(app: &mut App, s: &str) {
+        s.chars().for_each(|c| press(app, KeyCode::Char(c)));
+    }
+
+    /// An App over a temp config (project `shop`, repo `be`, type `dev`) and a temp tasks file.
+    fn app(tag: &str) -> (App, PathBuf) {
+        let base = std::env::temp_dir().join(format!("agenthome-app-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        config::write(
+            &base.join("projects.toml"),
+            "[[project]]\nname = \"shop\"\nfile = \"shop.toml\"\n",
+        );
+        config::write(
+            &base.join("agents.toml"),
+            "[[type]]\nname = \"dev\"\nrole = \"x\"\n",
+        );
+        config::write(
+            &base.join("shop.toml"),
+            "[[repo]]\nname = \"be\"\npath = \"./be\"\n",
+        );
+        std::fs::create_dir_all(base.join("be")).unwrap();
+        let cfg = Config::load_with(&base.join("projects.toml"), &base.join("state/agents.json"))
+            .unwrap();
+        let tasks_path = base.join("state/tasks.json");
+        let mut app = App::blank(base.join("projects.toml"), Prefs::default(), tasks_path);
+        app.config = Some(cfg);
+        (app, base)
+    }
+
+    #[test]
+    fn tasks_section_in_rows_and_collapse() {
+        let (mut app, base) = app("rows");
+        assert_eq!(
+            app.rows(),
+            vec![
+                Node::Project(0),
+                Node::ReposHeader(0),
+                Node::Repo(0, 0),
+                Node::TasksHeader(0)
+            ]
+        );
+        let mut t = Vec::new();
+        let p = tasks::add(&mut t, "shop", "P", "", None).unwrap();
+        let s = tasks::add(&mut t, "shop", "S", "", Some(p)).unwrap();
+        tasks::add(&mut t, "other", "X", "", None).unwrap();
+        app.tasks = t;
+        let tail = [Node::TasksHeader(0), Node::Task(0, p), Node::Task(0, s)];
+        assert_eq!(app.rows()[3..], tail);
+        // `h` on the subtask collapses and selects the parent; `l` expands.
+        app.selected = 5;
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(app.rows()[3..], tail[..2]);
+        assert_eq!(app.selected_node(), Some(Node::Task(0, p)));
+        press(&mut app, KeyCode::Char('l'));
+        assert_eq!(app.rows()[3..], tail);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn task_keys_create_edit_toggle_delete() {
+        let (mut app, base) = app("keys");
+        app.selected = 3; // Tasks header (selectable)
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Enter); // empty title: the popup stays
+        assert!(app.task_form.is_some());
+        type_str(&mut app, "Top");
+        press(&mut app, KeyCode::Enter);
+        type_str(&mut app, "desc");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.task_form.is_none());
+        assert_eq!(app.selected_node(), Some(Node::Task(0, 1)));
+        // `a` on a task: subtask; on the subtask: sibling under the same parent.
+        press(&mut app, KeyCode::Char('a'));
+        type_str(&mut app, "Sub1");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
+        type_str(&mut app, "Sub2");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.tasks.iter().map(|t| t.parent).collect::<Vec<_>>(),
+            vec![None, Some(1), Some(1)]
+        );
+        // Enter edits (prefilled).
+        app.select(Node::Task(0, 1));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.task_form.as_ref().unwrap().description, "desc");
+        press(&mut app, KeyCode::Char('!'));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.tasks[0].title, "Top!");
+        // Space: the parent refuses, a subtask toggles (and it is persisted).
+        press(&mut app, KeyCode::Char(' '));
+        assert!(app.message.as_ref().unwrap().1);
+        app.select(Node::Task(0, 2));
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.tasks[1].status, tasks::Status::Done);
+        assert_eq!(tasks::load(&app.tasks_path).unwrap(), app.tasks);
+        // `g` on a parent: error, no popup.
+        app.select(Node::Task(0, 1));
+        press(&mut app, KeyCode::Char('g'));
+        assert!(app.assigning.is_none() && app.message.as_ref().unwrap().1);
+        // `d` + y deletes the parent with its subtasks; n cancels.
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.tasks.len(), 3);
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Char('y'));
+        assert!(app.tasks.is_empty());
+        assert!(app.selected < app.rows().len());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn assign_popup_lists_agents_and_new_agent_scopes() {
+        let (mut app, base) = app("assign");
+        let mut t = Vec::new();
+        tasks::add(&mut t, "shop", "T", "", None).unwrap();
+        app.tasks = t;
+        app.select(Node::Task(0, 1));
+        press(&mut app, KeyCode::Char('g'));
+        let a = app.assigning.as_ref().unwrap();
+        assert!(a.agents.is_empty());
+        assert_eq!(a.scopes, vec!["shop", "shop/be"]);
+        press(&mut app, KeyCode::Enter); // "+ New agent…" is the only row
+        assert!(app.assigning.as_ref().unwrap().step == AssignStep::Scope);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.assigning.is_none());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn tasks_header_is_selectable() {
+        let rows = [Node::Repo(0, 0), Node::TasksHeader(0), Node::Task(0, 1)];
+        assert_eq!(next_selectable(&rows, 0, 1), 1);
     }
 }
