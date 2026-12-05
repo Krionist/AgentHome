@@ -179,10 +179,15 @@ pub fn prepare_in(cfg: &Config, agent: &Agent, n: u32, dir: &Path) -> Result<Vec
 
 /// Claude Code settings with the status hooks (loaded alongside the user's own hooks).
 fn write_settings(dir: &Path) -> Result<PathBuf> {
-    let exe = std::env::current_exe().context("cannot determine the agenthome path")?;
+    let exe = std::env::current_exe()
+        .context("cannot determine the agenthome path")?
+        .display()
+        .to_string();
+    // Linux reports `<path> (deleted)` when a rebuild replaced the running binary; the new one is at `<path>`.
+    let exe = exe.strip_suffix(" (deleted)").unwrap_or(&exe);
     let command = format!(
         "{} hook {}",
-        sh_quote(&exe.display().to_string()),
+        sh_quote(exe),
         sh_quote(&dir.join("status").display().to_string())
     );
     let hook = json!([{ "hooks": [{ "type": "command", "command": command }] }]);
