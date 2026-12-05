@@ -84,15 +84,80 @@ enum Cmd {
     },
     /// MCP server on stdio (lets a Claude Code agent manage AgentHome agents)
     Mcp,
+    /// Tasks (for agents too): list, mark done/doing/todo, add
+    Task {
+        #[command(subcommand)]
+        action: TaskCmd,
+    },
     /// Claude Code hook (internal): updates the status file from the event received on stdin
     #[command(hide = true)]
     Hook { file: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum TaskCmd {
+    /// List tasks (subtasks indented under their parent)
+    List {
+        /// Only this project
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Mark a task done
+    Done { id: u32 },
+    /// Mark a task doing
+    Doing { id: u32 },
+    /// Mark a task todo
+    Todo { id: u32 },
+    /// Add a task
+    Add {
+        project: String,
+        title: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Parent task id (makes it a subtask)
+        #[arg(long)]
+        parent: Option<u32>,
+    },
+}
+
+/// `agenthome task ...`: works on tasks.json only, never loads the config.
+fn run_task(action: TaskCmd) -> Result<()> {
+    use tasks::Status;
+    let path = tasks::default_path();
+    match action {
+        TaskCmd::List { project } => tasks::cli_list(&path, project.as_deref())?
+            .iter()
+            .for_each(|l| println!("{l}")),
+        TaskCmd::Done { id } => println!("{}", tasks::cli_set(&path, id, Status::Done)?),
+        TaskCmd::Doing { id } => println!("{}", tasks::cli_set(&path, id, Status::Doing)?),
+        TaskCmd::Todo { id } => println!("{}", tasks::cli_set(&path, id, Status::Todo)?),
+        TaskCmd::Add {
+            project,
+            title,
+            description,
+            parent,
+        } => println!(
+            "{}",
+            tasks::cli_add(&path, &project, &title, &description, parent)?
+        ),
+    }
+    Ok(())
 }
 
 fn main() {
     let cli = Cli::parse();
     if let Some(Cmd::Hook { file }) = &cli.cmd {
         launch::hook(file);
+        return;
+    }
+    if let Some(Cmd::Task { .. }) = &cli.cmd {
+        let Some(Cmd::Task { action }) = cli.cmd else {
+            unreachable!()
+        };
+        if let Err(e) = run_task(action) {
+            eprintln!("Error: {e:#}");
+            std::process::exit(1);
+        }
         return;
     }
     // A broken prefs.json must not stop us: fall back to defaults and say so.
@@ -105,7 +170,7 @@ fn main() {
         .or_else(|| prefs.config_path.clone())
         .unwrap_or_else(config::default_config_path);
     let res = match cli.cmd {
-        Some(Cmd::Hook { .. }) => unreachable!("handled above"),
+        Some(Cmd::Hook { .. } | Cmd::Task { .. }) => unreachable!("handled above"),
         Some(Cmd::Mcp) => mcp::run(&path),
         None => {
             if !tmux::inside_tmux() {
@@ -201,7 +266,7 @@ fn run_cmd(path: &Path, prefs: &prefs::Prefs, cmd: Cmd) -> Result<()> {
             let (a, n) = cfg.instance(&name)?;
             attach(&cfg.instance_session(a, n))?
         }
-        Cmd::Hook { .. } | Cmd::Mcp => unreachable!("handled in main"),
+        Cmd::Hook { .. } | Cmd::Mcp | Cmd::Task { .. } => unreachable!("handled in main"),
         Cmd::Edit { name } => {
             if let Some(s) = editor::open(&cfg, cfg.agent(&name)?)? {
                 attach(&s)?;

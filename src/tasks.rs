@@ -5,9 +5,12 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// Closing sentence of the task prompt (phase 2 will point it at the MCP `complete_task` tool).
-pub const REPORT_LINE: &str =
-    "When you have finished, report the result clearly and mention task #";
+/// Closing sentence of the task prompt: the agent ticks the task off itself.
+fn report_line(id: u32) -> String {
+    format!(
+        "When you have finished, mark this task done by running `agenthome task done {id}`, then report the result clearly."
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -15,6 +18,16 @@ pub enum Status {
     Todo,
     Doing,
     Done,
+}
+
+impl Status {
+    pub fn label(self) -> &'static str {
+        match self {
+            Status::Todo => "todo",
+            Status::Doing => "doing",
+            Status::Done => "done",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -126,9 +139,11 @@ pub fn edit(tasks: &mut [Task], id: u32, title: &str, description: &str) -> Resu
     Ok(())
 }
 
-// Used by the MCP tools in phase 2.
-#[allow(dead_code)]
+/// Sets a leaf task's status. A parent's status follows its subtasks.
 pub fn set_status(tasks: &mut [Task], id: u32, status: Status) -> Result<()> {
+    if !children(tasks, id).is_empty() {
+        bail!("status follows its subtasks");
+    }
     get_mut(tasks, id)?.status = status;
     Ok(())
 }
@@ -208,8 +223,71 @@ pub fn prompt_for(tasks: &[Task], t: &Task) -> String {
     if let Some(p) = t.parent.and_then(|pid| get(tasks, pid)) {
         s.push_str(&format!("\n(Part of #{}: {})\n", p.id, p.title));
     }
-    s.push_str(&format!("\n{REPORT_LINE}{}.", t.id));
+    s.push_str(&format!("\n{}", report_line(t.id)));
     s
+}
+
+/// `agenthome task done|doing|todo <id>`: updates the store at `path`, returns the confirmation.
+pub fn cli_set(path: &Path, id: u32, status: Status) -> Result<String> {
+    let mut v = load(path)?;
+    set_status(&mut v, id, status)?;
+    save(path, &v)?;
+    Ok(format!("task #{id} marked {}", status.label()))
+}
+
+/// `agenthome task add`: returns the confirmation.
+pub fn cli_add(
+    path: &Path,
+    project: &str,
+    title: &str,
+    description: &str,
+    parent: Option<u32>,
+) -> Result<String> {
+    let mut v = load(path)?;
+    let id = add(&mut v, project, title, description, parent)?;
+    save(path, &v)?;
+    Ok(format!("task #{id} added"))
+}
+
+/// `agenthome task list`: one line per task, subtasks indented under their parent.
+pub fn cli_list(path: &Path, project: Option<&str>) -> Result<Vec<String>> {
+    let v = load(path)?;
+    let mut projects: Vec<&str> = Vec::new();
+    for t in &v {
+        if !projects.contains(&t.project.as_str()) {
+            projects.push(&t.project);
+        }
+    }
+    let line = |t: &Task, indent: &str| {
+        let st = effective_status(&v, t);
+        let mark = match st {
+            Status::Todo => ' ',
+            Status::Doing => '~',
+            Status::Done => 'x',
+        };
+        let who = t
+            .assignee
+            .as_ref()
+            .map_or(String::new(), |a| format!("  ({a})"));
+        format!(
+            "{indent}#{} [{mark}] {:<5}  {}  {}{who}",
+            t.id,
+            st.label(),
+            t.project,
+            t.title
+        )
+    };
+    let mut out = Vec::new();
+    for p in projects
+        .into_iter()
+        .filter(|p| project.is_none_or(|q| q == *p))
+    {
+        for t in top_level(&v, p) {
+            out.push(line(t, ""));
+            out.extend(children(&v, t.id).into_iter().map(|c| line(c, "  ")));
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -283,8 +361,8 @@ mod tests {
         assert_eq!(progress(&v, 1), Some((1, 2)));
         set_status(&mut v, 3, Status::Done).unwrap();
         assert_eq!(eff(&v, 1), Status::Done);
-        // The parent's own status field is ignored while it has subtasks.
-        set_status(&mut v, 1, Status::Todo).unwrap();
+        // The parent's own status cannot be set while it has subtasks.
+        assert!(set_status(&mut v, 1, Status::Todo).is_err());
         assert_eq!(eff(&v, 1), Status::Done);
         assert_eq!(eff(&v, 4), Status::Todo);
     }
@@ -313,18 +391,71 @@ mod tests {
     fn prompts() {
         let mut v = sample();
         let p = prompt_for(&v, get(&v, 4).unwrap());
+        assert!(p.contains("`agenthome task done 4`"));
         assert_eq!(
             p,
-            "Task #4: Solo\n\nWhen you have finished, report the result clearly and mention task #4."
+            "Task #4: Solo\n\nWhen you have finished, mark this task done by running `agenthome task done 4`, then report the result clearly."
         );
         edit(&mut v, 2, "Sub A", "Do it.").unwrap();
         let p = prompt_for(&v, get(&v, 2).unwrap());
         assert_eq!(
             p,
-            "Task #2: Sub A\n\nDo it.\n\n(Part of #1: Parent)\n\nWhen you have finished, report the result clearly and mention task #2."
+            "Task #2: Sub A\n\nDo it.\n\n(Part of #1: Parent)\n\nWhen you have finished, mark this task done by running `agenthome task done 2`, then report the result clearly."
         );
         let p = prompt_for(&v, get(&v, 3).unwrap());
         assert!(p.contains("(Part of #1: Parent)") && !p.contains("Do it."));
+    }
+
+    fn temp_store(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("agenthome-cli-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("tasks.json")
+    }
+
+    #[test]
+    fn cli_status_commands() {
+        let f = temp_store("status");
+        save(&f, &sample()).unwrap();
+        assert_eq!(cli_set(&f, 4, Status::Done).unwrap(), "task #4 marked done");
+        assert_eq!(get(&load(&f).unwrap(), 4).unwrap().status, Status::Done);
+        assert_eq!(
+            cli_set(&f, 4, Status::Doing).unwrap(),
+            "task #4 marked doing"
+        );
+        cli_set(&f, 4, Status::Todo).unwrap();
+        assert_eq!(get(&load(&f).unwrap(), 4).unwrap().status, Status::Todo);
+        let e = cli_set(&f, 1, Status::Done).unwrap_err().to_string();
+        assert!(e.contains("status follows its subtasks"));
+        let e = cli_set(&f, 99, Status::Done).unwrap_err().to_string();
+        assert!(e.contains("no such task: #99"));
+        std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn cli_add_and_list() {
+        let f = temp_store("list");
+        assert!(cli_list(&f, None).unwrap().is_empty());
+        assert_eq!(cli_add(&f, "p", "Top", "", None).unwrap(), "task #1 added");
+        cli_add(&f, "p", "Sub", "d", Some(1)).unwrap();
+        cli_add(&f, "q", "Other", "", None).unwrap();
+        cli_add(&f, "p", "Late", "", None).unwrap();
+        assert!(cli_add(&f, "p", "x", "", Some(9)).is_err());
+        cli_set(&f, 2, Status::Done).unwrap();
+        let mut v = load(&f).unwrap();
+        assign(&mut v, 4, "p/dev").unwrap();
+        save(&f, &v).unwrap();
+        assert_eq!(
+            cli_list(&f, None).unwrap(),
+            [
+                "#1 [x] done   p  Top",
+                "  #2 [x] done   p  Sub",
+                "#4 [~] doing  p  Late  (p/dev)",
+                "#3 [ ] todo   q  Other",
+            ]
+        );
+        assert_eq!(cli_list(&f, Some("q")).unwrap().len(), 1);
+        assert!(cli_list(&f, Some("none")).unwrap().is_empty());
+        std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
     }
 
     #[test]

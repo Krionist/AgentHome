@@ -244,7 +244,9 @@ fn write_settings(dir: &Path) -> Result<PathBuf> {
     let path = dir.join("settings.json");
     fs::write(
         &path,
-        serde_json::to_string_pretty(&json!({ "hooks": hooks }))?,
+        serde_json::to_string_pretty(
+            &json!({ "hooks": hooks, "permissions": { "allow": ["Bash(agenthome task:*)"] } }),
+        )?,
     )
     .with_context(|| format!("not writable: {}", path.display()))?;
     Ok(path)
@@ -522,6 +524,10 @@ rev = "skills/rev"
         let hook_cmd = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
             .as_str()
             .unwrap();
+        assert_eq!(
+            settings["permissions"]["allow"][0],
+            "Bash(agenthome task:*)"
+        );
         assert!(hook_cmd.contains(" hook '") && hook_cmd.ends_with("/status'"));
 
         // regeneration works too (old symlinks are removed)

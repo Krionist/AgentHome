@@ -154,7 +154,19 @@ request to report the result) is the agent's first prompt:
 - new agent: created with the task text as its stored first prompt, so it gets the text again whenever it is
   restarted, and started (not attached).
 
-Not done yet (later phases): MCP tools for tasks (e.g. `complete_task`) and delivering a task to a running agent.
+**CLI (`agenthome task`)** works on `tasks.json` only (it does not read the config), so agents can use it:
+
+```
+agenthome task list [--project <name>]     # #id [x|~| ] status  project  title  (assignee); subtasks indented
+agenthome task done|doing|todo <id>        # a task with subtasks: error, its status follows its subtasks
+agenthome task add <project> <title> [--description <text>] [--parent <id>]
+```
+
+An assigned agent's prompt tells it to run `agenthome task done <id>` when finished, so it ticks the task off
+itself (the TUI reloads the file). `Bash(agenthome task:*)` is pre-approved in the generated agent settings, so
+no confirmation is needed; `agenthome` must be on the `PATH` in the agent's environment.
+
+Not done yet (later phases): MCP tools for tasks and delivering a task to a running agent.
 
 ## Instances
 

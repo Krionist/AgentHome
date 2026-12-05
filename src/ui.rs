@@ -696,21 +696,26 @@ fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
     if let Some(a) = &t.assignee {
         spans.push(Span::raw(format!("  {a}")).dark_gray());
     }
+    let st_color = match st {
+        Status::Todo => Color::DarkGray,
+        Status::Doing => Color::Yellow,
+        Status::Done => Color::Cyan,
+    };
     Row::new::<Vec<Cell>>(vec![
         Cell::default(),
         Span::styled(format!("{indent}{m}"), Style::new().fg(color)).into(),
         Line::from(spans).into(),
+        Cell::default(),
+        Cell::default(),
+        Cell::default(),
+        Span::styled(st.label(), Style::new().fg(st_color)).into(),
     ])
 }
 
 /// Details panel lines of a task.
 fn task_details(app: &App, t: &Task) -> Vec<Line<'static>> {
     let st = tasks::effective_status(&app.tasks, t);
-    let label = match st {
-        Status::Todo => "todo",
-        Status::Doing => "doing",
-        Status::Done => "done",
-    };
+    let label = st.label();
     let mut lines = vec![
         Line::from(vec![
             format!("Task #{}: ", t.id).bold(),
