@@ -12,6 +12,7 @@ mod worktree;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -438,6 +439,7 @@ fn attach(session: &str) -> Result<()> {
 
 fn run_tui(path: PathBuf, prefs: prefs::Prefs, warning: Option<String>) -> Result<()> {
     let mut terminal = ratatui::init();
+    execute!(std::io::stdout(), EnableMouseCapture)?;
     let mut app = app::App::new(path, prefs, warning);
     let res = (|| -> Result<()> {
         while !app.quit {
@@ -445,10 +447,10 @@ fn run_tui(path: PathBuf, prefs: prefs::Prefs, warning: Option<String>) -> Resul
             app.tick()?;
             if std::mem::take(&mut app.pending_edit) {
                 disable_raw_mode()?;
-                execute!(std::io::stdout(), LeaveAlternateScreen)?;
+                execute!(std::io::stdout(), DisableMouseCapture, LeaveAlternateScreen)?;
                 app.external_edit();
                 enable_raw_mode()?;
-                execute!(std::io::stdout(), EnterAlternateScreen)?;
+                execute!(std::io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
                 terminal.clear().context("cannot restore the terminal")?;
             }
             if let Some(session) = app.pending_attach.take() {
@@ -461,10 +463,10 @@ fn run_tui(path: PathBuf, prefs: prefs::Prefs, warning: Option<String>) -> Resul
                 } else {
                     // Suspend the TUI while the user is in the tmux session.
                     disable_raw_mode()?;
-                    execute!(std::io::stdout(), LeaveAlternateScreen)?;
+                    execute!(std::io::stdout(), DisableMouseCapture, LeaveAlternateScreen)?;
                     let r = tmux::attach_blocking(&session);
                     enable_raw_mode()?;
-                    execute!(std::io::stdout(), EnterAlternateScreen)?;
+                    execute!(std::io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
                     terminal.clear().context("cannot restore the terminal")?;
                     if let Err(e) = r {
                         app.message = Some((format!("{e:#}"), true));
@@ -475,6 +477,7 @@ fn run_tui(path: PathBuf, prefs: prefs::Prefs, warning: Option<String>) -> Resul
         }
         Ok(())
     })();
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
     res
 }

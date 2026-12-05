@@ -6,7 +6,12 @@ use crate::tasks::{self, DayGroup, Priority, Status, Task};
 use crate::{editor, launch, tmux, worktree};
 use anyhow::{Result, anyhow};
 use chrono::NaiveDate;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
+use ratatui::layout::Rect;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -175,7 +180,17 @@ pub struct SettingsMenu {
     pub editing: Option<String>,
 }
 
+/// Clickable areas of the last frame (filled by `ui::draw`).
+#[derive(Default)]
+pub struct Hits {
+    /// Area of each project tab.
+    pub tabs: Vec<Rect>,
+    /// Row lists: (area with border, first row index, row count, scroll offset).
+    pub lists: Vec<(Rect, usize, usize, usize)>,
+}
+
 pub struct App {
+    pub hits: RefCell<Hits>,
     pub prefs: Prefs,
     /// The settings popup, if open.
     pub settings: Option<SettingsMenu>,
@@ -310,6 +325,7 @@ impl App {
     /// An App with nothing loaded yet (tasks live in `tasks_path`).
     fn blank(config_path: PathBuf, prefs: Prefs, tasks_path: PathBuf) -> App {
         App {
+            hits: RefCell::default(),
             prefs,
             settings: None,
             help: false,
@@ -1675,16 +1691,71 @@ impl App {
 
     /// Waits for an event (up to 250 ms) and handles it.
     pub fn tick(&mut self) -> Result<()> {
-        if event::poll(Duration::from_millis(250))?
-            && let Event::Key(k) = event::read()?
-            && k.kind == KeyEventKind::Press
-        {
-            self.on_key(k);
+        if event::poll(Duration::from_millis(250))? {
+            match event::read()? {
+                Event::Key(k) if k.kind == KeyEventKind::Press => self.on_key(k),
+                Event::Mouse(m) => self.on_mouse(m),
+                _ => {}
+            }
         }
         if self.last_refresh.elapsed() >= REFRESH {
             self.refresh();
         }
         Ok(())
+    }
+
+    /// Left click selects a tab or row, the wheel moves the selection. Ignored while a popup is open.
+    fn on_mouse(&mut self, m: MouseEvent) {
+        let popup = self.settings.is_some()
+            || self.config_menu.is_some()
+            || self.prompt_menu.is_some()
+            || self.help
+            || self.creating.is_some()
+            || self.task_form.is_some()
+            || self.day_form.is_some()
+            || self.assigning.is_some()
+            || self.filter_form.is_some()
+            || self.deps_form.is_some()
+            || self.confirm_delete_task.is_some()
+            || self.confirm_delete.is_some()
+            || self.confirm_stop.is_some()
+            || self.confirm_fresh.is_some()
+            || self.confirm_forget.is_some();
+        if popup {
+            return;
+        }
+        let pos = ratatui::layout::Position::new(m.column, m.row);
+        match m.kind {
+            MouseEventKind::ScrollDown => self.on_key(KeyEvent::from(KeyCode::Down)),
+            MouseEventKind::ScrollUp => self.on_key(KeyEvent::from(KeyCode::Up)),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let hits = self.hits.borrow();
+                if let Some(i) = hits.tabs.iter().position(|r| r.contains(pos)) {
+                    drop(hits);
+                    if i != self.tab {
+                        self.tab = i;
+                        self.selected = 0;
+                        self.clamp_selected();
+                        self.follow();
+                    }
+                    return;
+                }
+                let row = hits.lists.iter().find_map(|&(r, lo, n, off)| {
+                    // Inside the border only.
+                    let inner = r.inner(ratatui::layout::Margin::new(1, 1));
+                    (inner.contains(pos)).then(|| lo + off + (m.row - inner.y) as usize)
+                        .filter(|&i| i < lo + n)
+                });
+                drop(hits);
+                if let Some(i) = row
+                    && self.rows().get(i).is_some_and(|n| n.selectable())
+                {
+                    self.selected = i;
+                    self.follow();
+                }
+            }
+            _ => {}
+        }
     }
 
     fn on_config_menu_key(&mut self, sel: usize, k: KeyEvent) {
@@ -3148,6 +3219,37 @@ mod task_tests {
         assert_eq!(app.open_mode(), OpenMode::Popup);
         assert!(!app.viewer_open());
         config::STATE_DIR_OVERRIDE.with(|o| *o.borrow_mut() = None);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn mouse_click_selects_row_and_wheel_moves() {
+        let (mut app, base) = app("mouse");
+        let click = |app: &mut App, column, row| {
+            app.on_mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        // One list at (0,1) 20x10 whose rows start at index 0; a tab at (0,0) 5x1.
+        *app.hits.borrow_mut() = Hits {
+            tabs: vec![Rect::new(0, 0, 5, 1)],
+            lists: vec![(Rect::new(0, 1, 20, 10), 0, app.rows().len(), 0)],
+        };
+        let target = app.rows().iter().rposition(|n| n.selectable()).unwrap();
+        click(&mut app, 3, 2 + target as u16); // border at y=1, first row at y=2
+        assert_eq!(app.selected, target);
+        click(&mut app, 2, 0); // tab 0
+        assert_eq!(app.tab, 0);
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 3,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_ne!(app.selected, target);
         std::fs::remove_dir_all(&base).unwrap();
     }
 

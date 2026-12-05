@@ -15,6 +15,7 @@ use ratatui::widgets::{
 };
 
 pub fn draw(f: &mut Frame, app: &App) {
+    *app.hits.borrow_mut() = Default::default();
     let tabs_h = u16::from(app.config.is_some());
     // Compact mode: with the bottom agent pane open, hide the details panel and the key help.
     let compact = app.viewer_open();
@@ -49,6 +50,17 @@ pub fn draw(f: &mut Frame, app: &App) {
                 } else {
                     Line::from(t)
                 }
+            })
+            .collect();
+        // Tabs draws each title with one space of padding and a one-column divider.
+        let mut x = tabs_area.x;
+        app.hits.borrow_mut().tabs = titles
+            .iter()
+            .map(|t| {
+                let r = Rect::new(x, tabs_area.y, t.width() as u16 + 2, tabs_area.height)
+                    .intersection(tabs_area);
+                x += t.width() as u16 + 3;
+                r
             })
             .collect();
         f.render_widget(
@@ -258,7 +270,9 @@ pub fn draw(f: &mut Frame, app: &App) {
             .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
             .highlight_symbol("› ");
             let sel = (lo..hi).contains(&app.selected).then(|| app.selected - lo);
-            f.render_stateful_widget(table, area, &mut TableState::default().with_selected(sel));
+            let mut st = TableState::default().with_selected(sel);
+            f.render_stateful_widget(table, area, &mut st);
+            app.hits.borrow_mut().lists.push((area, lo, hi - lo, st.offset()));
         }
     }
 
