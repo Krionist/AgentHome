@@ -291,7 +291,22 @@ impl App {
                         self.reload();
                         self.refresh();
                         self.select_id(&id);
-                        self.info(format!("'{id}' létrehozva, Enter: indítás"));
+                        // Létrehozás után azonnal indul és megnyílik (mint az Enter).
+                        let r = self.with_instance(&id, |cfg, a, n| {
+                            launch::start(cfg, a, n)?;
+                            Ok(cfg.instance_session(a, n))
+                        });
+                        match r {
+                            Ok(s) => {
+                                self.info(format!("'{id}' létrehozva és elindítva"));
+                                self.pending_attach = Some(s);
+                                self.refresh();
+                            }
+                            Err(e) => {
+                                self.message =
+                                    Some((format!("'{id}' létrehozva, de nem indult: {e:#}"), true))
+                            }
+                        }
                     }
                     Err(e) => {
                         // A popup nyitva marad (a névhez visszalépve), hogy ki lehessen javítani.
