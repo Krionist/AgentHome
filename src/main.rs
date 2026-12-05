@@ -5,6 +5,7 @@ mod launch;
 mod mcp;
 mod prefs;
 mod store;
+mod tasks;
 mod tmux;
 mod ui;
 
