@@ -79,6 +79,10 @@ pub struct Agent {
     /// The agent's first prompt (from `agents.json`).
     #[serde(skip)]
     pub prompt: Option<String>,
+    /// `prompt` is a task text given by the caller (not the stored first prompt): it is passed even
+    /// when a saved session is resumed. Loading leaves it false.
+    #[serde(skip)]
+    pub prompt_is_task: bool,
     pub editor: Option<String>,
     pub editor_gui: Option<bool>,
     /// true: only the MCPs listed here are loaded (`--strict-mcp-config`).
@@ -601,8 +605,19 @@ pub fn types_path(config: &Path) -> PathBuf {
     parent(config).join("agents.toml")
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Per-thread state dir for tests (tests run in parallel, so no env var).
+    pub static STATE_DIR_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// `$XDG_STATE_HOME/agenthome`, default `~/.local/state/agenthome`.
 pub fn state_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = STATE_DIR_OVERRIDE.with(|o| o.borrow().clone()) {
+        return p;
+    }
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".local/state"))

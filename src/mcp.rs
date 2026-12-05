@@ -224,7 +224,7 @@ fn instance_line(
     let mut s = format!(
         "{}  {}",
         a.instance_id(n),
-        launch::State::of(cfg, a, n, running).label()
+        launch::state_text(cfg, a, n, running)
     );
     let info = launch::info(a, n);
     if let Some(t) = info.task {
@@ -260,7 +260,7 @@ fn agent_status(cfg: &Config, id: &str) -> Result<String> {
     let info = launch::info(a, n);
     let mut v = vec![
         format!("id: {}", a.instance_id(n)),
-        format!("state: {}", launch::State::of(cfg, a, n, &running).label()),
+        format!("state: {}", launch::state_text(cfg, a, n, &running)),
         format!("running: {is_running}"),
         format!("task: {}", info.task.as_deref().unwrap_or("-")),
         format!("activity: {}", info.activity.as_deref().unwrap_or("-")),
@@ -322,6 +322,7 @@ fn delete_agent(cfg: &Config, id: &str) -> Result<String> {
     let a = cfg.agent(id)?;
     launch::stop_all(cfg, a)?;
     cfg.remove_agent(id)?;
+    launch::clean_agent(a);
     Ok(format!("deleted '{id}'"))
 }
 
@@ -350,6 +351,8 @@ mod tests {
                 "[[repo]]\nname = \"be\"\npath = \"./be\"\n",
             );
             std::fs::create_dir_all(base.join("be")).unwrap();
+            // Agent state (clean-up on delete, saved sessions) stays under the temp dir.
+            config::STATE_DIR_OVERRIDE.with(|o| *o.borrow_mut() = Some(base.join("state")));
             Fx { base }
         }
         fn load(&self) -> Result<Config> {
@@ -442,6 +445,30 @@ mod tests {
             fx.call("list_agent_types", json!({})),
             ("dev  First line.".into(), false)
         );
+    }
+
+    #[test]
+    fn saved_sessions_are_listed_and_cleaned_on_delete() {
+        let fx = Fx::new("sess");
+        let (t, e) = fx.call(
+            "create_agent",
+            json!({"repo":"shop/be","type":"dev","name":"w","start":false}),
+        );
+        assert!(!e, "{t}");
+        let state = fx.base.join("state/shop/be");
+        let tr = fx.base.join("t.jsonl");
+        config::write(&tr, "{}\n");
+        let sess = format!(r#"{{"session_id":"s1","transcript_path":{:?}}}"#, tr);
+        config::write(&state.join("w/session.json"), &sess);
+        config::write(&state.join("w~2/session.json"), &sess);
+        let (t, _) = fx.call("list_agents", json!({}));
+        assert!(t.contains("shop/be/w  stopped (resumable)"), "{t}");
+        assert!(t.contains("shop/be/w~2  stopped (resumable)"), "{t}");
+        let (t, _) = fx.call("agent_status", json!({"id":"shop/be/w~2"}));
+        assert!(t.contains("state: stopped (resumable)"), "{t}");
+        let (t, e) = fx.call("delete_agent", json!({"id":"shop/be/w"}));
+        assert!(!e, "{t}");
+        assert!(!state.join("w").exists() && !state.join("w~2").exists());
     }
 
     #[test]

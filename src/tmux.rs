@@ -3,9 +3,19 @@
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 fn run(args: &[&str]) -> Result<String> {
+    // Tests never touch a real tmux server.
+    #[cfg(test)]
+    bail!("tmux is disabled in tests ({})", args.join(" "));
+    #[cfg(not(test))]
+    run_real(args)
+}
+
+#[cfg(not(test))]
+fn run_real(args: &[&str]) -> Result<String> {
+    use std::process::Stdio;
     let out = Command::new("tmux")
         .args(args)
         .stdin(Stdio::null())

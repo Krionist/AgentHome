@@ -42,6 +42,9 @@ enum Cmd {
         /// Only prints the command (generates the files), does not start
         #[arg(long)]
         dry_run: bool,
+        /// Forget the saved Claude Code session and start a fresh conversation
+        #[arg(long)]
+        fresh: bool,
     },
     /// Stop an agent
     Stop {
@@ -284,6 +287,20 @@ fn main() {
     }
 }
 
+/// State column of `list`: `stopped resume` when a saved session can be resumed.
+fn list_state(
+    cfg: &config::Config,
+    a: &config::Agent,
+    n: u32,
+    running: &std::collections::HashSet<String>,
+) -> String {
+    let st = launch::State::of(cfg, a, n, running);
+    match launch::resumable_session(a, n) {
+        Some(_) if st == launch::State::Stopped => format!("{} resume", st.label()),
+        _ => st.label().to_string(),
+    }
+}
+
 fn run_cmd(path: &Path, prefs: &prefs::Prefs, cmd: Cmd) -> Result<()> {
     let mut cfg = config::Config::load(path)?;
     if matches!(cmd, Cmd::Start { .. } | Cmd::Spawn { .. })
@@ -296,9 +313,9 @@ fn run_cmd(path: &Path, prefs: &prefs::Prefs, cmd: Cmd) -> Result<()> {
             let running = tmux::sessions();
             let print_agents = |agents: &[config::Agent], indent: &str| {
                 for a in agents {
-                    let state = launch::State::of(&cfg, a, 1, &running).label();
+                    let state = list_state(&cfg, a, 1, &running);
                     println!(
-                        "{indent}{:<24} {:<8} {:<36} mcp: {:<20} skills: {}",
+                        "{indent}{:<24} {:<15} {:<36} mcp: {:<20} skills: {}",
                         a.id,
                         state,
                         config::pretty(&a.dir),
@@ -309,7 +326,7 @@ fn run_cmd(path: &Path, prefs: &prefs::Prefs, cmd: Cmd) -> Result<()> {
                         .iter()
                         .for_each(|e| println!("{indent}  error: {e}"));
                     for n in launch::extra_instances(&cfg, a, &running) {
-                        let state = launch::State::of(&cfg, a, n, &running).label();
+                        let state = list_state(&cfg, a, n, &running);
                         println!("{indent}{:<24} {state}", a.instance_id(n));
                     }
                 }
@@ -330,17 +347,25 @@ fn run_cmd(path: &Path, prefs: &prefs::Prefs, cmd: Cmd) -> Result<()> {
                 }
             }
         }
-        Cmd::Start { name, dry_run } => {
+        Cmd::Start {
+            name,
+            dry_run,
+            fresh,
+        } => {
             let (a, n) = cfg.instance(&name)?;
             if dry_run {
-                let cmd = launch::prepare(&cfg, a, n)?;
+                let cmd = launch::prepare(&cfg, a, n, fresh)?;
                 println!("cd {}", a.dir.display());
                 println!("tmux new-session -d -s {} --", cfg.instance_session(a, n));
                 for arg in cmd {
                     println!("  {arg:?}");
                 }
             } else {
-                let s = launch::start(&cfg, a, n)?;
+                let s = if fresh {
+                    launch::start_fresh(&cfg, a, n)?
+                } else {
+                    launch::start(&cfg, a, n)?
+                };
                 println!("'{name}' started: {s}  (attach: agenthome attach {name})");
             }
         }
@@ -375,8 +400,10 @@ fn run_cmd(path: &Path, prefs: &prefs::Prefs, cmd: Cmd) -> Result<()> {
             println!("'{id}' created (start: agenthome start {id})");
         }
         Cmd::Rm { name } => {
-            launch::stop_all(&cfg, cfg.agent(&name)?)?;
+            let a = cfg.agent(&name)?;
+            launch::stop_all(&cfg, a)?;
             cfg.remove_agent(&name)?;
+            launch::clean_agent(a);
             println!("'{name}' deleted");
         }
     }

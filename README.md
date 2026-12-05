@@ -53,6 +53,7 @@ agenthome rm shop/backend/dev           # delete an agent (stops it)
 agenthome list                          # projects, repos, agents with state and errors
 agenthome start shop/backend/dev        # start in tmux
 agenthome start shop/backend/dev --dry-run   # only print the claude command
+agenthome start shop/backend/dev --fresh     # forget the saved session, start a new conversation
 agenthome spawn shop/backend/dev        # new instance: shop/backend/dev~2, ~3, …
 agenthome stop shop/backend/dev~2       # the other commands accept an instance too (~N)
 agenthome attach shop/backend/dev
@@ -62,7 +63,7 @@ agenthome --config <projects.toml> ...  # another config
 
 TUI keys: `j`/`k` or arrows move, `Tab`/`Shift+Tab` switch project tab, `h`/`l` (←/→) collapse/expand (`Space` toggles), `Enter` on the
 `Project agents` header or a repo opens the editor (`[settings] editor` in `projects.toml`), on an agent attaches (starting it first if not running), `s` start, `x` stop (y/n), `n` new instance of the selected agent, `r` restart
-(re-reading the config), `a` new agent for the project (on the `Project agents` header or a project-level agent) or the repo, `d` delete agent, or stop an instance (y/n), `E` edit agents.toml, `R` reload config, `S` settings, `?` key help popup, `q` quit.
+(re-reading the config; resumes the saved conversation), `F` fresh start (forget the saved conversation), `a` new agent for the project (on the `Project agents` header or a project-level agent) or the repo, `d` delete agent, or stop a running instance / forget a stopped one (y/n), `E` edit agents.toml, `R` reload config, `S` settings, `?` key help popup, `q` quit.
 Each tab starts with a `Project agents` section header (working directory folder, running count of the project-level agents),
 followed by those agents, then a `Repos` header and the repos with their agents. The `Project agents` header cannot be
 collapsed; the `Repos` header is not selectable (navigation skips it).
@@ -327,7 +328,42 @@ Not done yet (later phases): MCP tools for tasks.
 An agent can have several instances running (`n` in the TUI, or `agenthome spawn`). Instances
 share the same role/MCP/skill setup and run in their own tmux session (`…-dev~2`) with their own
 status file; they appear under the agent in the project tab, and you can attach to, stop or
-restart them the same way. The config does not change; instances are read from the running tmux sessions.
+restart them the same way. The config does not change; instances are read from the running tmux sessions
+and from the state dirs of stopped instances that have a saved session (see Session persistence).
+
+## Session persistence
+
+AgentHome saves each agent's Claude Code session, so the conversation survives a stop or a machine
+reboot.
+
+- **What saves it:** the hooks (every event except `SessionEnd`) write `session.json`
+  (`{"session_id", "transcript_path"}`) next to the `status` file, in the instance's state dir under
+  `~/.local/state/agenthome/` (not `/tmp`). It is rewritten only when the session changes (e.g. after `/clear`)
+  and, unlike `status`/`info.json`/`clock.json`/`usage.json`, it is **not** deleted when the agent is restarted.
+- **When it resumes:** every launch path (`s`, `Enter`, `r`, task assignment to a stopped agent,
+  MCP `create_agent`, `agenthome start`) adds `--resume <session_id>` when a saved session exists and its
+  transcript file still exists (`transcript_path`, or `~/.claude/projects/*/<session_id>.jsonl` when none is
+  stored; `$CLAUDE_CONFIG_DIR` is honoured). `--settings`, `--append-system-prompt`, `--mcp-config` etc. are
+  regenerated as usual, so `r` re-reads the config and keeps the conversation. Without a saved session or
+  transcript the agent starts a fresh conversation.
+- **Fresh start:** `F` in the TUI (asks `y/n` if the agent is running, then restarts it) or
+  `agenthome start <id> --fresh` forgets the saved session and starts a new conversation.
+- **Display:** a stopped agent or instance with a resumable session shows a dim cyan `resume` instead of
+  `stopped`; Details shows `Session: <first 8 chars> (resumable)`; `agenthome list` prints `stopped resume`;
+  MCP `list_agents` / `agent_status` print `stopped (resumable)`.
+- **Instances (`~2`, `~3`):** a stopped instance with a saved session stays in the tree as `resume`
+  (`Enter`/`s`/`r` resume it). `d` on a running instance stops it (its saved session is kept, so the row stays
+  as `resume`); `d` on a stopped instance asks `Forget saved session of '<id>'? (y/n)`, deletes its state dir
+  and the row disappears. `n` / `agenthome spawn` always start a fresh conversation, on the lowest number that
+  is neither running nor saved.
+- **First prompt:** the first prompt stored in `agents.json` is only sent on a fresh start; when resuming it is
+  left out (the conversation already contains it). A task assigned to a *stopped* agent is still sent when
+  resuming: `claude --resume <id> -- "<task>"`.
+- **Deleting an agent** (`d`, `agenthome rm`, MCP `delete_agent`) also deletes its saved sessions and the files
+  AgentHome created in its state dir and in those of its `~N` instances; it never removes other agents' dirs.
+- **Not done:** no automatic restore when the TUI starts and no "restore everything" key: resuming is per
+  agent, on demand. It relies on Claude Code's `--resume` (no `--fork-session`). Agents started with hooks from
+  before this feature only get their session saved after a restart (the hook is written at launch).
 
 ## Status indicators
 

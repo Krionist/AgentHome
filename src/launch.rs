@@ -97,35 +97,237 @@ fn read_info(file: &Path) -> Info {
     }
 }
 
-/// Numbers of the running extra instances (2, 3, …), ascending. Excludes instance 1.
+/// Numbers of the extra instances (2, 3, …), ascending, excluding instance 1: the running ones,
+/// plus the stopped ones that have a saved session. Which ones are running: `running`.
 pub fn extra_instances(cfg: &Config, agent: &Agent, running: &HashSet<String>) -> Vec<u32> {
+    extra_instances_in(cfg, agent, running, &state_dir())
+}
+
+fn extra_instances_in(
+    cfg: &Config,
+    agent: &Agent,
+    running: &HashSet<String>,
+    root: &Path,
+) -> Vec<u32> {
     let prefix = format!("{}~", cfg.session_name(agent));
     let mut v: Vec<u32> = running
         .iter()
         .filter_map(|s| s.strip_prefix(&prefix)?.parse().ok())
         .filter(|&n| n >= 2)
         .collect();
+    v.extend(instance_dirs_in(root, &agent.id, true));
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Numbers N (>= 2) of the `<name>~N` state dirs next to the agent's own dir (`root/<id>`);
+/// `only_saved`: only those with a `session.json`. Ascending.
+fn instance_dirs_in(root: &Path, id: &str, only_saved: bool) -> Vec<u32> {
+    let own = root.join(id);
+    let (Some(parent), Some(name)) = (own.parent(), own.file_name().and_then(|n| n.to_str()))
+    else {
+        return Vec::new();
+    };
+    let prefix = format!("{name}~");
+    let mut v: Vec<u32> = fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| !only_saved || e.path().join("session.json").is_file())
+        .filter_map(|e| e.file_name().to_str()?.strip_prefix(&prefix)?.parse().ok())
+        .filter(|&n| n >= 2)
+        .collect();
     v.sort_unstable();
     v
 }
 
+/// The Claude Code session of an instance, saved by the hooks in `session.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedSession {
+    pub session_id: String,
+    pub transcript_path: Option<String>,
+}
+
+/// New `session.json` content for a hook event; `None`: nothing to write (no session id, or no change).
+/// A missing `transcript_path` keeps the old one when the session id is the same.
+fn session_update(prev: Option<SavedSession>, input: &serde_json::Value) -> Option<SavedSession> {
+    let field = |k: &str| {
+        input
+            .get(k)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    let session_id = field("session_id")?;
+    let transcript_path = field("transcript_path").or_else(|| {
+        prev.as_ref()
+            .filter(|p| p.session_id == session_id)
+            .and_then(|p| p.transcript_path.clone())
+    });
+    let new = SavedSession {
+        session_id,
+        transcript_path,
+    };
+    (prev.as_ref() != Some(&new)).then_some(new)
+}
+
+fn read_session(file: &Path) -> Option<SavedSession> {
+    let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(file).ok()?).ok()?;
+    let get = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    Some(SavedSession {
+        session_id: get("session_id")?,
+        transcript_path: get("transcript_path"),
+    })
+}
+
+/// Atomic write (temp file + rename); errors are ignored (the hook must not fail).
+fn write_session(file: &Path, s: &SavedSession) {
+    let mut v = json!({"session_id": s.session_id});
+    if let Some(t) = &s.transcript_path {
+        v["transcript_path"] = json!(t);
+    }
+    let tmp = file.with_extension("json.tmp");
+    let _ = fs::write(&tmp, v.to_string()).and_then(|_| fs::rename(&tmp, file));
+}
+
+/// `~/.claude/projects` (or under `$CLAUDE_CONFIG_DIR`), where Claude Code keeps the transcripts.
+fn claude_projects() -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".claude")))
+        .unwrap_or_default()
+        .join("projects")
+}
+
+/// Whether the session can be resumed: its transcript exists (`transcript_path`, or without one
+/// `<projects>/*/<session_id>.jsonl`).
+pub fn resumable(s: &SavedSession) -> bool {
+    resumable_in(s, &claude_projects())
+}
+
+fn resumable_in(s: &SavedSession, projects: &Path) -> bool {
+    if let Some(t) = &s.transcript_path {
+        return Path::new(t).is_file();
+    }
+    // The id becomes a file name: no path tricks.
+    if s.session_id.is_empty() || s.session_id.contains(['/', '\\', '.']) {
+        return false;
+    }
+    let file = format!("{}.jsonl", s.session_id);
+    fs::read_dir(projects)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.path().join(&file).is_file())
+}
+
+/// The instance's saved session, if it can be resumed.
+pub fn resumable_session(agent: &Agent, n: u32) -> Option<SavedSession> {
+    read_session(&agent_dir(agent, n).join("session.json")).filter(resumable)
+}
+
+/// State label for lists (CLI, MCP): `stopped` becomes `stopped (resumable)` with a resumable session.
+pub fn state_text(cfg: &Config, agent: &Agent, n: u32, running: &HashSet<String>) -> String {
+    let st = State::of(cfg, agent, n, running);
+    if st == State::Stopped && resumable_session(agent, n).is_some() {
+        format!("{} (resumable)", st.label())
+    } else {
+        st.label().to_string()
+    }
+}
+
+/// The session part of the command: `--resume <id>` when resuming (then the prompt only if the
+/// caller gave it explicitly: a stored first prompt is already in the conversation), otherwise
+/// the first prompt as usual.
+fn session_args(resume: Option<&str>, prompt: Option<&str>, prompt_is_task: bool) -> Vec<String> {
+    let mut v = Vec::new();
+    if let Some(id) = resume {
+        v.extend(["--resume".to_string(), id.to_string()]);
+    }
+    if let Some(p) = prompt.filter(|_| resume.is_none() || prompt_is_task) {
+        // `--`: so a prompt starting with `-` is not parsed as a flag.
+        v.extend(["--".to_string(), p.to_string()]);
+    }
+    v
+}
+
+/// Files AgentHome writes into an instance's state dir (the plugin dir is handled separately).
+const OWN_FILES: [&str; 8] = [
+    "status",
+    "info.json",
+    "clock.json",
+    "usage.json",
+    "session.json",
+    "session.json.tmp",
+    "settings.json",
+    "mcp.json",
+];
+
+/// Deletes the files AgentHome created in the state dir, then the dir if it is empty.
+// ponytail: never `remove_dir_all` on the dir: a project-level agent `p/a` and a repo `a` clash, so
+// `state/p/a/` can also be the parent of other agents' dirs; those keep their files and the dir.
+fn clean_dir(dir: &Path) {
+    for f in OWN_FILES {
+        let _ = fs::remove_file(dir.join(f));
+    }
+    let plugin = dir.join("plugin");
+    if plugin.join(".claude-plugin").is_dir() {
+        let _ = fs::remove_dir_all(plugin); // symlinks are removed, not followed
+    }
+    let _ = fs::remove_dir(dir);
+}
+
+/// Forgets an instance's saved session and state files (a stopped instance's row disappears).
+pub fn forget_instance(agent: &Agent, n: u32) {
+    clean_dir(&agent_dir(agent, n));
+}
+
+/// State cleanup for a deleted agent: its own dir and its `~N` instance dirs.
+pub fn clean_agent(agent: &Agent) {
+    clean_agent_in(&state_dir(), agent);
+}
+
+fn clean_agent_in(root: &Path, agent: &Agent) {
+    for n in instance_dirs_in(root, &agent.id, false) {
+        clean_dir(&root.join(agent.instance_id(n)));
+    }
+    clean_dir(&root.join(&agent.id));
+}
+
 /// Starts instance `n` of the agent in its own tmux session. Returns the session name.
 pub fn start(cfg: &Config, agent: &Agent, n: u32) -> Result<String> {
+    start_with(cfg, agent, n, false)
+}
+
+/// Like `start`, but forgets the saved session: a fresh conversation.
+pub fn start_fresh(cfg: &Config, agent: &Agent, n: u32) -> Result<String> {
+    start_with(cfg, agent, n, true)
+}
+
+fn start_with(cfg: &Config, agent: &Agent, n: u32, fresh: bool) -> Result<String> {
     let session = cfg.instance_session(agent, n);
     if tmux::has_session(&session) {
         bail!("'{}' is already running ({session})", agent.instance_id(n));
     }
-    let cmd = prepare(cfg, agent, n)?;
+    let cmd = prepare(cfg, agent, n, fresh)?;
     tmux::new_session(&session, &agent.dir, &cmd)?;
     Ok(session)
 }
 
-/// New instance with the lowest free number (from 2). Returns the number and the session.
+/// New instance with the lowest free number (from 2; not running, no saved session): always a
+/// fresh conversation. Returns the number and the session.
 pub fn spawn(cfg: &Config, agent: &Agent) -> Result<(u32, String)> {
+    let saved = instance_dirs_in(&state_dir(), &agent.id, true);
     let n = (2..)
-        .find(|&n| !tmux::has_session(&cfg.instance_session(agent, n)))
+        .find(|&n| !saved.contains(&n) && !tmux::has_session(&cfg.instance_session(agent, n)))
         .expect("a free number exists");
-    Ok((n, start(cfg, agent, n)?))
+    Ok((n, start_fresh(cfg, agent, n)?))
 }
 
 /// Stops the instance's tmux session (leaves any separate editor session alone).
@@ -149,11 +351,18 @@ pub fn stop_all(cfg: &Config, agent: &Agent) -> Result<()> {
 }
 
 /// Generates the instance's files in the state dir and returns the full command (program + arguments).
-pub fn prepare(cfg: &Config, agent: &Agent, n: u32) -> Result<Vec<String>> {
-    prepare_in(cfg, agent, n, &agent_dir(agent, n))
+/// `fresh`: forget the saved session (otherwise a resumable one is resumed).
+pub fn prepare(cfg: &Config, agent: &Agent, n: u32, fresh: bool) -> Result<Vec<String>> {
+    prepare_in(cfg, agent, n, &agent_dir(agent, n), fresh)
 }
 
-pub fn prepare_in(cfg: &Config, agent: &Agent, n: u32, dir: &Path) -> Result<Vec<String>> {
+pub fn prepare_in(
+    cfg: &Config,
+    agent: &Agent,
+    n: u32,
+    dir: &Path,
+    fresh: bool,
+) -> Result<Vec<String>> {
     if !agent.is_valid() {
         bail!(
             "agent '{}' is invalid: {}",
@@ -175,6 +384,11 @@ pub fn prepare_in(cfg: &Config, agent: &Agent, n: u32, dir: &Path) -> Result<Vec
     let _ = fs::remove_file(dir.join("info.json")); // nor a stale task
     let _ = fs::remove_file(dir.join("clock.json")); // nor a stale time-tracking state
     let _ = fs::remove_file(dir.join("usage.json")); // nor a stale transcript offset
+    // session.json is NOT cleaned: it must survive restarts (that is what makes resuming possible).
+    if fresh {
+        let _ = fs::remove_file(dir.join("session.json"));
+    }
+    let resume = read_session(&dir.join("session.json")).filter(resumable);
     cmd.push("--settings".into());
     cmd.push(write_settings(dir)?.display().to_string());
 
@@ -215,11 +429,11 @@ pub fn prepare_in(cfg: &Config, agent: &Agent, n: u32, dir: &Path) -> Result<Vec
     cmd.push("-n".into());
     cmd.push(agent.instance_id(n));
     cmd.extend(agent.extra_args.iter().cloned());
-    if let Some(p) = &agent.prompt {
-        // `--`: so a prompt starting with `-` is not parsed as a flag.
-        cmd.push("--".into());
-        cmd.push(p.clone());
-    }
+    cmd.extend(session_args(
+        resume.as_ref().map(|s| s.session_id.as_str()),
+        agent.prompt.as_deref(),
+        agent.prompt_is_task,
+    ));
     Ok(cmd)
 }
 
@@ -428,7 +642,7 @@ fn write_info(file: &Path, u: InfoUpdate) {
 }
 
 /// `agenthome hook <file>`: entry point of the Claude Code hook. Never fails, so it doesn't disturb the agent.
-/// `<file>` is the status file; `info.json` and `clock.json` are written next to it.
+/// `<file>` is the status file; `info.json`, `clock.json` and `session.json` are written next to it.
 pub fn hook(file: &Path) {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
@@ -439,6 +653,13 @@ pub fn hook(file: &Path) {
         let _ = fs::write(file, state);
     }
     write_info(&file.with_file_name("info.json"), hook_info(&v));
+    // Not on SessionEnd: after a forced restart it could bring back a session that was just forgotten.
+    if v.get("hook_event_name").and_then(|e| e.as_str()) != Some("SessionEnd") {
+        let sf = file.with_file_name("session.json");
+        if let Some(new) = session_update(read_session(&sf), &v) {
+            write_session(&sf, &new);
+        }
+    }
     let now = crate::tasks::now();
     let prev = advance_clock(&file.with_file_name("clock.json"), clock_state(&v), now);
     if let Some((state, ts)) = prev
@@ -584,14 +805,14 @@ rev = "skills/rev"
         let mut cfg = Config::load_with(&base.join("projects.toml"), &state_json).unwrap();
         let state = base.join("state");
         cfg.headroom = true;
-        let hr = prepare_in(&cfg, cfg.agent("p/r/be").unwrap(), 1, &state).unwrap();
+        let hr = prepare_in(&cfg, cfg.agent("p/r/be").unwrap(), 1, &state, false).unwrap();
         assert_eq!(hr[..5], ["headroom", "wrap", "claude", "--", "--settings"]);
         cfg.headroom = false;
         let a = cfg.agent("p/r/be").unwrap();
         assert!(a.is_valid(), "{:?}", a.errors);
         fs::write(state.join("clock.json"), "{}").unwrap();
         fs::write(state.join("usage.json"), "{}").unwrap();
-        let cmd = prepare_in(&cfg, a, 1, &state).unwrap();
+        let cmd = prepare_in(&cfg, a, 1, &state, false).unwrap();
         assert!(!state.join("clock.json").exists());
         assert!(!state.join("usage.json").exists());
         assert_eq!(cmd[0], "claude");
@@ -621,7 +842,7 @@ rev = "skills/rev"
         assert!(hook_cmd.contains(" hook '") && hook_cmd.ends_with("/status'"));
 
         // regeneration works too (old symlinks are removed)
-        let cmd2 = prepare_in(&cfg, a, 2, &state).unwrap();
+        let cmd2 = prepare_in(&cfg, a, 2, &state, false).unwrap();
         assert!(cmd2.contains(&"p/r/be~2".to_string()));
         let running: HashSet<String> = [
             "agenthome-p-r-be",
@@ -631,7 +852,10 @@ rev = "skills/rev"
         ]
         .map(String::from)
         .into();
-        assert_eq!(extra_instances(&cfg, a, &running), vec![2, 3]);
+        assert_eq!(
+            extra_instances_in(&cfg, a, &running, &base.join("nostate")),
+            vec![2, 3]
+        );
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -832,5 +1056,275 @@ rev = "skills/rev"
         // prepare cleanup is by file name: usage.json is the one the hook writes
         assert_eq!(st.file_name().unwrap(), "usage.json");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Config with project `p`, repo `r`, agent `be` (stored prompt "first"); returns it with the base dir.
+    fn fixture(tag: &str) -> (Config, PathBuf) {
+        let base =
+            std::env::temp_dir().join(format!("agenthome-sess-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        write(
+            &base.join("projects.toml"),
+            "[[project]]\nname = \"p\"\nfile = \"p.toml\"\n",
+        );
+        write(
+            &base.join("p.toml"),
+            "[[repo]]\nname = \"r\"\npath = \".\"\n",
+        );
+        write(&base.join("agents.toml"), "[[type]]\nname = \"be\"\n");
+        let state_json = base.join("state-agents.json");
+        write(
+            &state_json,
+            r#"[{"name":"be","type":"be","project":"p","repo":"r","prompt":"first"}]"#,
+        );
+        let cfg = Config::load_with(&base.join("projects.toml"), &state_json).unwrap();
+        (cfg, base)
+    }
+
+    fn saved(id: &str, tp: Option<&str>) -> SavedSession {
+        SavedSession {
+            session_id: id.into(),
+            transcript_path: tp.map(String::from),
+        }
+    }
+
+    #[test]
+    fn session_update_writes_only_changes() {
+        let ev = |v: serde_json::Value| v;
+        let a = session_update(
+            None,
+            &ev(json!({"session_id": "s1", "transcript_path": "/t/s1.jsonl"})),
+        );
+        assert_eq!(a, Some(saved("s1", Some("/t/s1.jsonl"))));
+        // same content: nothing to write
+        assert_eq!(
+            session_update(
+                a.clone(),
+                &ev(json!({"session_id": "s1", "transcript_path": "/t/s1.jsonl"}))
+            ),
+            None
+        );
+        // same id without a transcript path keeps the old path: no change
+        assert_eq!(
+            session_update(a.clone(), &ev(json!({"session_id": "s1"}))),
+            None
+        );
+        // new id replaces (the old path does not carry over)
+        assert_eq!(
+            session_update(a.clone(), &ev(json!({"session_id": "s2"}))),
+            Some(saved("s2", None))
+        );
+        // no / empty id: nothing
+        assert_eq!(
+            session_update(a.clone(), &ev(json!({"hook_event_name": "Stop"}))),
+            None
+        );
+        assert_eq!(session_update(a, &ev(json!({"session_id": ""}))), None);
+        // transcript_path is optional
+        assert_eq!(
+            session_update(None, &ev(json!({"session_id": "s3"}))),
+            Some(saved("s3", None))
+        );
+    }
+
+    #[test]
+    fn session_file_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("agenthome-sfile-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("session.json");
+        assert_eq!(read_session(&f), None);
+        write_session(&f, &saved("s1", Some("/x.jsonl")));
+        assert_eq!(read_session(&f), Some(saved("s1", Some("/x.jsonl"))));
+        write_session(&f, &saved("s2", None));
+        assert_eq!(read_session(&f), Some(saved("s2", None)));
+        assert!(!dir.join("session.json.tmp").exists());
+        fs::write(&f, "garbage").unwrap();
+        assert_eq!(read_session(&f), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resumable_needs_the_transcript() {
+        let dir = std::env::temp_dir().join(format!("agenthome-resum-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let t = dir.join("proj-a/abc123.jsonl");
+        write(&t, "{}\n");
+        let tp = t.display().to_string();
+        assert!(resumable(&saved("abc123", Some(&tp))));
+        assert!(!resumable(&saved(
+            "abc123",
+            Some(&dir.join("gone.jsonl").display().to_string())
+        )));
+        // without a stored path: searched as <projects>/*/<id>.jsonl
+        assert!(resumable_in(&saved("abc123", None), &dir));
+        assert!(!resumable_in(&saved("nope", None), &dir));
+        assert!(!resumable_in(&saved("../x", None), &dir));
+        assert!(!resumable_in(&saved("abc123", None), &dir.join("missing")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_args_cases() {
+        let v = |r, p, t| session_args(r, p, t);
+        assert!(v(None, None, false).is_empty());
+        assert_eq!(v(None, Some("hi"), false), ["--", "hi"]);
+        // a task prompt on a fresh start is passed like any prompt
+        assert_eq!(v(None, Some("hi"), true), ["--", "hi"]);
+        // resuming: the stored first prompt is NOT passed
+        assert_eq!(v(Some("s1"), Some("first"), false), ["--resume", "s1"]);
+        // resuming with an explicit task prompt
+        assert_eq!(
+            v(Some("s1"), Some("-do it"), true),
+            ["--resume", "s1", "--", "-do it"]
+        );
+        assert_eq!(v(Some("s1"), None, true), ["--resume", "s1"]);
+    }
+
+    #[test]
+    fn prepare_resumes_unless_fresh_and_keeps_session_json() {
+        let (mut cfg, base) = fixture("prep");
+        let state = base.join("state");
+        let t = base.join("t.jsonl");
+        write(&t, "{}\n");
+        let sj = state.join("session.json");
+        let a = cfg.agent("p/r/be").unwrap().clone();
+
+        // no saved session: fresh start with the stored prompt
+        let c = prepare_in(&cfg, &a, 1, &state, false).unwrap();
+        assert!(!c.contains(&"--resume".to_string()));
+        assert_eq!(c[c.len() - 2..], ["--", "first"]);
+
+        // saved session + transcript: resume, stored prompt dropped; the other state files are cleaned
+        write_session(&sj, &saved("s1", Some(&t.display().to_string())));
+        fs::write(state.join("status"), "working").unwrap();
+        fs::write(state.join("info.json"), "{}").unwrap();
+        let c = prepare_in(&cfg, &a, 1, &state, false).unwrap();
+        let i = c.iter().position(|x| x == "--resume").unwrap();
+        assert_eq!(c[i + 1], "s1");
+        assert!(!c.contains(&"first".to_string()) && !c.contains(&"--".to_string()));
+        assert!(sj.is_file(), "restart keeps session.json");
+        assert!(!state.join("status").exists() && !state.join("info.json").exists());
+        assert!(c.contains(&"p/r/be".to_string()), "-n name stays");
+        assert!(state.join("settings.json").is_file());
+
+        // with the headroom prefix too
+        cfg.headroom = true;
+        let c = prepare_in(&cfg, &a, 1, &state, false).unwrap();
+        assert_eq!(c[..4], ["headroom", "wrap", "claude", "--"]);
+        assert!(c.contains(&"--resume".to_string()));
+        cfg.headroom = false;
+
+        // explicit task prompt is passed when resuming
+        let mut task = a.clone();
+        task.prompt = Some("do X".into());
+        task.prompt_is_task = true;
+        let c = prepare_in(&cfg, &task, 1, &state, false).unwrap();
+        assert_eq!(c[c.len() - 4..], ["--resume", "s1", "--", "do X"]);
+
+        // missing transcript: fresh start (the file stays)
+        write_session(
+            &sj,
+            &saved("s1", Some(&base.join("gone.jsonl").display().to_string())),
+        );
+        let c = prepare_in(&cfg, &a, 1, &state, false).unwrap();
+        assert!(!c.contains(&"--resume".to_string()));
+        assert_eq!(c[c.len() - 2..], ["--", "first"]);
+
+        // fresh: forgets the session even when it is resumable
+        write_session(&sj, &saved("s1", Some(&t.display().to_string())));
+        let c = prepare_in(&cfg, &a, 1, &state, true).unwrap();
+        assert!(!c.contains(&"--resume".to_string()));
+        assert_eq!(c[c.len() - 2..], ["--", "first"]);
+        assert!(!sj.exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn finds_stopped_instances_with_saved_sessions() {
+        let (cfg, base) = fixture("inst");
+        let root = base.join("state");
+        let a = cfg.agent("p/r/be").unwrap();
+        write(&root.join("p/r/be~2/session.json"), "{}");
+        write(&root.join("p/r/be~5/session.json"), "{}");
+        write(&root.join("p/r/be~4/status"), "idle"); // no saved session
+        write(&root.join("p/r/be~1/session.json"), "{}"); // not an extra instance
+        write(&root.join("p/r/bex~6/session.json"), "{}"); // other agent
+        write(&root.join("p/r/be~x/session.json"), "{}");
+        assert_eq!(instance_dirs_in(&root, &a.id, true), vec![2, 5]);
+        assert_eq!(instance_dirs_in(&root, &a.id, false), vec![2, 4, 5]);
+        // running ones are merged in, no duplicates
+        let running: HashSet<String> = ["agenthome-p-r-be~2", "agenthome-p-r-be~3"]
+            .map(String::from)
+            .into();
+        assert_eq!(extra_instances_in(&cfg, a, &running, &root), vec![2, 3, 5]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn cleans_only_own_files_of_the_agent_and_its_instances() {
+        let (cfg, base) = fixture("clean");
+        let root = base.join("state");
+        let a = cfg.agent("p/r/be").unwrap().clone();
+        // generated state of the agent and of an instance (incl. plugin dir)
+        for d in ["p/r/be", "p/r/be~2"] {
+            for f in OWN_FILES {
+                write(&root.join(d).join(f), "x");
+            }
+            write(
+                &root.join(d).join("plugin/.claude-plugin/plugin.json"),
+                "{}",
+            );
+        }
+        write(&root.join("p/r/be~2/foreign.txt"), "keep"); // not ours: the dir stays
+        write(&root.join("p/r/other/session.json"), "{}"); // another agent
+        write(&root.join("p/r/bex~2/session.json"), "{}"); // another agent's instance
+        clean_agent_in(&root, &a);
+        assert!(!root.join("p/r/be").exists());
+        assert!(root.join("p/r/be~2/foreign.txt").is_file());
+        assert!(!root.join("p/r/be~2/session.json").exists());
+        assert!(!root.join("p/r/be~2/plugin").exists());
+        assert!(root.join("p/r/other/session.json").is_file());
+        assert!(root.join("p/r/bex~2/session.json").is_file());
+        assert!(root.join("p/r").is_dir(), "the parent stays");
+
+        // a project-level agent `p/r` whose dir is also the parent of the repo-level agents
+        write(&root.join("p/r/session.json"), "{}");
+        write(&root.join("p/r/other/status"), "idle");
+        let mut pa = a.clone();
+        pa.id = "p/r".into();
+        clean_agent_in(&root, &pa);
+        assert!(!root.join("p/r/session.json").exists());
+        assert!(
+            root.join("p/r/other/status").is_file(),
+            "other agents' dirs survive"
+        );
+        assert!(root.join("p/r/other/session.json").is_file());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn state_text_marks_resumable() {
+        let (cfg, base) = fixture("text");
+        let root = base.join("state");
+        crate::config::STATE_DIR_OVERRIDE.with(|o| *o.borrow_mut() = Some(root.clone()));
+        fs::create_dir_all(root.join("p/r/be")).unwrap();
+        let a = cfg.agent("p/r/be").unwrap();
+        let running = HashSet::new();
+        assert_eq!(state_text(&cfg, a, 1, &running), "stopped");
+        let t = base.join("t.jsonl");
+        write(&t, "{}\n");
+        write_session(
+            &root.join("p/r/be/session.json"),
+            &saved("s1", Some(&t.display().to_string())),
+        );
+        assert_eq!(state_text(&cfg, a, 1, &running), "stopped (resumable)");
+        assert_eq!(
+            resumable_session(a, 1),
+            Some(saved("s1", Some(&t.display().to_string())))
+        );
+        forget_instance(a, 1);
+        assert_eq!(state_text(&cfg, a, 1, &running), "stopped");
+        fs::remove_dir_all(&base).unwrap();
     }
 }

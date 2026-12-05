@@ -186,6 +186,10 @@ pub struct App {
     pub message: Option<(String, bool)>, // (text, is_error)
     /// Id of the instance to stop (`p/r/dev` or `p/r/dev~2`), awaiting confirmation.
     pub confirm_stop: Option<String>,
+    /// Id of the running instance to restart with a fresh conversation, awaiting confirmation.
+    pub confirm_fresh: Option<String>,
+    /// Id of the stopped instance whose saved session is to be forgotten, awaiting confirmation.
+    pub confirm_forget: Option<String>,
     /// The new-agent popup, if open.
     pub creating: Option<Create>,
     /// Id of the agent to delete, awaiting confirmation.
@@ -296,6 +300,8 @@ impl App {
             running: HashSet::new(),
             message: None,
             confirm_stop: None,
+            confirm_fresh: None,
+            confirm_forget: None,
             creating: None,
             confirm_delete: None,
             task_form: None,
@@ -1283,6 +1289,7 @@ impl App {
         if !running {
             let mut a = a.clone();
             a.prompt = Some(text);
+            a.prompt_is_task = true; // passed even when the saved session is resumed
             launch::start(cfg, &a, 1)?;
         }
         self.change_tasks(|t| tasks::assign(t, task, agent, !running, tasks::now()))?;
@@ -1638,12 +1645,43 @@ impl App {
             if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('i')) {
                 let r = self.with_instance(&id, |c, a, _| {
                     launch::stop_all(c, a)?;
-                    c.remove_agent(&id).map(|_| format!("'{id}' deleted"))
+                    c.remove_agent(&id)?;
+                    launch::clean_agent(a); // saved sessions and state files of the agent and its instances
+                    Ok(format!("'{id}' deleted"))
                 });
                 self.reload();
                 self.report(r);
             } else {
                 self.info("Delete cancelled");
+            }
+            return;
+        }
+        if let Some(id) = self.confirm_fresh.take() {
+            if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('i')) {
+                self.reload();
+                let r = self.with_instance(&id, |c, a, n| {
+                    if tmux::has_session(&c.instance_session(a, n)) {
+                        launch::stop(c, a, n)?;
+                    }
+                    launch::start_fresh(c, a, n)
+                        .map(|_| format!("'{id}' restarted with a fresh conversation"))
+                });
+                self.report(r);
+            } else {
+                self.info("Fresh start cancelled");
+            }
+            return;
+        }
+        if let Some(id) = self.confirm_forget.take() {
+            if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('i')) {
+                let r = self.with_instance(&id, |_, a, n| {
+                    launch::forget_instance(a, n);
+                    Ok(format!("Saved session of '{id}' forgotten"))
+                });
+                self.report(r);
+                self.clamp_selected();
+            } else {
+                self.info("Forget cancelled");
             }
             return;
         }
@@ -1806,6 +1844,26 @@ impl App {
                     }
                 }
             }
+            KeyCode::Char('F') => {
+                let Some((a, n)) = self.selected_instance() else {
+                    self.message = Some(("Select an agent or an instance".into(), true));
+                    return;
+                };
+                let id = a.instance_id(n);
+                if self.is_running(a, n) {
+                    self.message = Some((
+                        format!("Restart '{id}' with a fresh conversation? (y/n)"),
+                        true,
+                    ));
+                    self.confirm_fresh = Some(id);
+                } else {
+                    let r = self.with_instance(&id, |c, a, n| {
+                        launch::start_fresh(c, a, n)
+                            .map(|s| format!("'{id}' started fresh ({s}), Enter: attach"))
+                    });
+                    self.report(r);
+                }
+            }
             KeyCode::Char('r') => {
                 let Some(id) = self.selected_instance().map(|(a, n)| a.instance_id(n)) else {
                     self.message = Some(("Select an agent".into(), true));
@@ -1947,12 +2005,19 @@ impl App {
                     self.message = Some((format!("Delete '{id}' (and stop it)? (y/n)"), true));
                     self.confirm_delete = Some(id);
                 }
-                // An instance (`~N`) is not stored: deleting it means stopping it.
+                // An instance (`~N`) is not stored: deleting a running one means stopping it (its saved
+                // session stays, so the row stays as `resume`); a stopped one is forgotten.
                 _ => match self.selected_instance().filter(|&(_, n)| n > 1) {
-                    Some((a, n)) => {
+                    Some((a, n)) if self.is_running(a, n) => {
                         let id = a.instance_id(n);
                         self.message = Some((format!("Stop instance '{id}'? (y/n)"), true));
                         self.confirm_stop = Some(id);
+                    }
+                    Some((a, n)) => {
+                        let id = a.instance_id(n);
+                        self.message =
+                            Some((format!("Forget saved session of '{id}'? (y/n)"), true));
+                        self.confirm_forget = Some(id);
                     }
                     None => self.message = Some(("Select an agent or an instance".into(), true)),
                 },
@@ -2852,6 +2917,131 @@ mod task_tests {
         press(&mut app, KeyCode::Char('/'));
         press(&mut app, KeyCode::Esc);
         assert!(app.filter_form.is_none() && !app.quit && app.filter == "x");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Like `app`, with agent `shop/be/dev` stored and the state dir under the temp base.
+    fn app_with_agent(tag: &str) -> (App, PathBuf) {
+        let (mut app, base) = app(tag);
+        let state = base.join("state");
+        config::STATE_DIR_OVERRIDE.with(|o| *o.borrow_mut() = Some(state.clone()));
+        config::write(
+            &state.join("agents.json"),
+            r#"[{"name":"dev","type":"dev","project":"shop","repo":"be","prompt":"first"}]"#,
+        );
+        app.config = Some(
+            Config::load_with(&base.join("projects.toml"), &state.join("agents.json")).unwrap(),
+        );
+        (app, base)
+    }
+
+    fn select_node(app: &mut App, n: Node) {
+        app.selected = app.rows().iter().position(|&r| r == n).expect("row exists");
+    }
+
+    #[test]
+    fn fresh_key_on_a_stopped_agent_forgets_the_session_without_asking() {
+        let (mut app, base) = app_with_agent("fresh-stopped");
+        let sj = base.join("state/shop/be/dev/session.json");
+        config::write(&sj, r#"{"session_id":"s1"}"#);
+        select_node(&mut app, Node::Agent(0, 0, 0));
+        press(&mut app, KeyCode::Char('F'));
+        assert!(app.confirm_fresh.is_none(), "no confirmation when stopped");
+        assert!(!sj.exists(), "saved session forgotten");
+        // (tmux is disabled in tests, so the start itself fails after the session was forgotten)
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn fresh_key_on_a_running_agent_asks_first() {
+        let (mut app, base) = app_with_agent("fresh-running");
+        let sj = base.join("state/shop/be/dev/session.json");
+        config::write(&sj, r#"{"session_id":"s1"}"#);
+        app.running.insert("agenthome-shop-be-dev".into());
+        select_node(&mut app, Node::Agent(0, 0, 0));
+        press(&mut app, KeyCode::Char('F'));
+        assert_eq!(
+            app.message.as_ref().map(|(m, _)| m.as_str()),
+            Some("Restart 'shop/be/dev' with a fresh conversation? (y/n)")
+        );
+        assert_eq!(app.confirm_fresh.as_deref(), Some("shop/be/dev"));
+        assert!(sj.exists());
+        press(&mut app, KeyCode::Char('n'));
+        assert!(
+            app.confirm_fresh.is_none() && sj.exists(),
+            "n cancels, nothing forgotten"
+        );
+        press(&mut app, KeyCode::Char('F'));
+        press(&mut app, KeyCode::Char('Q'));
+        assert!(
+            app.confirm_fresh.is_none() && sj.exists(),
+            "any other key cancels too"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn stopped_instance_with_a_saved_session_is_listed_and_forgotten_by_d() {
+        let (mut app, base) = app_with_agent("forget");
+        let dir = base.join("state/shop/be/dev~2");
+        config::write(&dir.join("session.json"), r#"{"session_id":"s2"}"#);
+        config::write(&dir.join("status"), "idle");
+        let inst = Node::Instance(0, 0, 0, 2);
+        assert!(app.rows().contains(&inst));
+        assert_eq!(
+            app.states(&app.config.as_ref().unwrap().projects[0].repos[0].agents[0])
+                .len(),
+            2
+        );
+
+        // running instance: `d` stops it (the saved session is kept)
+        app.running.insert("agenthome-shop-be-dev~2".into());
+        select_node(&mut app, inst);
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(app.confirm_stop.as_deref(), Some("shop/be/dev~2"));
+        assert!(app.confirm_forget.is_none());
+        press(&mut app, KeyCode::Char('n'));
+        app.running.clear();
+
+        // stopped instance: `d` asks, n keeps, y forgets and the row disappears
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(
+            app.message.as_ref().map(|(m, _)| m.as_str()),
+            Some("Forget saved session of 'shop/be/dev~2'? (y/n)")
+        );
+        assert_eq!(app.confirm_forget.as_deref(), Some("shop/be/dev~2"));
+        press(&mut app, KeyCode::Char('n'));
+        assert!(dir.join("session.json").exists() && app.rows().contains(&inst));
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Char('y'));
+        assert!(
+            !dir.exists(),
+            "session and state files and the dir are gone"
+        );
+        assert!(!app.rows().contains(&inst));
+        assert!(app.selected_node().is_some_and(|n| n.selectable()));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn deleting_an_agent_cleans_its_saved_sessions() {
+        let (mut app, base) = app_with_agent("del-clean");
+        let state = base.join("state/shop/be");
+        for d in ["dev", "dev~2", "dev~3"] {
+            config::write(&state.join(d).join("session.json"), r#"{"session_id":"s"}"#);
+        }
+        config::write(&state.join("other/session.json"), r#"{"session_id":"o"}"#);
+        select_node(&mut app, Node::Agent(0, 0, 0));
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Char('y'));
+        for d in ["dev", "dev~2", "dev~3"] {
+            assert!(!state.join(d).exists(), "{d}");
+        }
+        assert!(
+            state.join("other/session.json").exists(),
+            "other agents are untouched"
+        );
+        assert!(app.config.as_ref().unwrap().agents().next().is_none());
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

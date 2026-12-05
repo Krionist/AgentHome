@@ -328,10 +328,19 @@ pub fn draw(f: &mut Frame, app: &App) {
                 Span::raw(a.instance_id(n)),
             ]));
             let st = app.state(a, n);
+            let session = launch::resumable_session(a, n);
+            let resumable = st == State::Stopped && session.is_some();
             lines.push(Line::from(vec![
                 "State: ".bold(),
-                Span::styled(st.label(), style(st)),
+                Span::styled(state_text(st, resumable), state_style(st, resumable)),
             ]));
+            if let Some(s) = &session {
+                let short: String = s.session_id.chars().take(8).collect();
+                lines.push(Line::from(vec![
+                    "Session: ".bold(),
+                    Span::raw(format!("{short} (resumable)")),
+                ]));
+            }
             let info = launch::info(a, n);
             if st != State::Stopped {
                 for (k, v) in [("Task: ", info.task), ("Activity: ", info.activity)] {
@@ -403,11 +412,18 @@ pub fn draw(f: &mut Frame, app: &App) {
             archived: t.archived,
             top_level: t.parent.is_none(),
             filtered: false,
+            stopped_instance: false,
         }),
         _ => None,
     };
     let mut task_info = task_info.unwrap_or_default();
     task_info.filtered = !app.filter.is_empty();
+    task_info.stopped_instance = matches!(
+        app.selected_node(),
+        Some(Node::Instance(..) | Node::ProjectInstance(..))
+    ) && app
+        .selected_instance()
+        .is_some_and(|(a, n)| app.state(a, n) == State::Stopped);
     let keys = footer_keys(app.selected_node(), task_info);
     let mut spans = vec![Span::raw(" ")];
     for (k, d) in keys {
@@ -664,13 +680,26 @@ pub fn draw(f: &mut Frame, app: &App) {
             ),
             ("s", "start the agent"),
             ("x", "stop (y/n)"),
-            ("r", "restart (re-reads the config)"),
-            ("n", "new instance of the selected agent"),
+            (
+                "r",
+                "restart (re-reads the config; resumes the saved conversation)",
+            ),
+            (
+                "F",
+                "fresh start: forget the saved conversation and start anew (y/n if running)",
+            ),
+            (
+                "n",
+                "new instance of the selected agent (always a fresh conversation)",
+            ),
             (
                 "a",
                 "new agent: on a repo for the repo, on the Project row for the project",
             ),
-            ("d", "delete the agent, or stop an instance (y/n)"),
+            (
+                "d",
+                "delete the agent (and its saved sessions); instance: running = stop (its session is kept, row shows `resume`), stopped = forget its session (y/n)",
+            ),
             ("Tasks", ""),
             (
                 "a",
@@ -1032,8 +1061,34 @@ fn agent_row<'a>(app: &App, a: &Agent, n: u32, indent: &str) -> Row<'a> {
         model,
         mcp,
         skills,
-        Span::styled(st.label(), style(st)).into(),
+        state_cell(st, is_resumable(a, n, st)),
     ])
+}
+
+/// Whether the stopped instance has a saved session to resume (false for running ones).
+fn is_resumable(a: &Agent, n: u32, st: State) -> bool {
+    st == State::Stopped && launch::resumable_session(a, n).is_some()
+}
+
+/// State column text: a stopped instance with a resumable session shows `resume`.
+fn state_text(st: State, resumable: bool) -> &'static str {
+    if st == State::Stopped && resumable {
+        "resume"
+    } else {
+        st.label()
+    }
+}
+
+fn state_style(st: State, resumable: bool) -> Style {
+    if st == State::Stopped && resumable {
+        Style::new().fg(Color::Cyan).dim()
+    } else {
+        style(st)
+    }
+}
+
+fn state_cell(st: State, resumable: bool) -> Cell<'static> {
+    Span::styled(state_text(st, resumable), state_style(st, resumable)).into()
 }
 
 /// Table cell with the agent's task and current activity (empty when not running).
@@ -1078,6 +1133,8 @@ struct TaskInfo {
     top_level: bool,
     /// A Tasks filter is active.
     filtered: bool,
+    /// The selected instance (~N) is not running (`d` forgets its saved session).
+    stopped_instance: bool,
 }
 
 /// The keys that make sense for the selected row (the footer shows only these), plus the global ones.
@@ -1094,6 +1151,7 @@ fn footer_keys(node: Option<Node>, task: TaskInfo) -> Vec<(&'static str, &'stati
             ("s", "start"),
             ("x", "stop"),
             ("r", "restart"),
+            ("F", "fresh start"),
             ("n", "new instance"),
             ("a", "new agent"),
             ("d", "delete"),
@@ -1102,7 +1160,15 @@ fn footer_keys(node: Option<Node>, task: TaskInfo) -> Vec<(&'static str, &'stati
             ("⏎", "attach"),
             ("x", "stop"),
             ("r", "restart"),
-            ("d", "stop"),
+            ("F", "fresh start"),
+            (
+                "d",
+                if task.stopped_instance {
+                    "forget"
+                } else {
+                    "stop"
+                },
+            ),
         ],
         Some(Node::TasksHeader(_)) => vec![
             ("a", "new task"),
@@ -1233,6 +1299,7 @@ mod tests {
                     archived,
                     top_level,
                     filtered: false,
+                    stopped_instance: false,
                 },
             )
         };
@@ -1334,10 +1401,53 @@ mod tests {
 
         let agent = footer_keys(Some(Node::Agent(0, 0, 0)), TaskInfo::default());
         assert!(has(&agent, "s") && has(&agent, "x") && !has(&agent, "g"));
+        assert!(has(&agent, "F"), "fresh start on an agent");
+        let d_label = |node, stopped| {
+            let k = footer_keys(
+                Some(node),
+                TaskInfo {
+                    stopped_instance: stopped,
+                    ..TaskInfo::default()
+                },
+            );
+            assert!(has(&k, "F"), "fresh start on an instance");
+            k.iter().find(|(k, _)| *k == "d").map(|(_, d)| *d)
+        };
+        assert_eq!(d_label(Node::Instance(0, 0, 0, 2), false), Some("stop"));
+        assert_eq!(d_label(Node::Instance(0, 0, 0, 2), true), Some("forget"));
+        assert_eq!(
+            d_label(Node::ProjectInstance(0, 0, 2), true),
+            Some("forget")
+        );
+        assert!(!has(
+            &footer_keys(Some(Node::Repo(0, 0)), TaskInfo::default()),
+            "F"
+        ));
 
         for n in [None, Some(Node::Task(0, 1)), Some(Node::Repo(0, 0))] {
             let k = footer_keys(n, TaskInfo::default());
             assert!(has(&k, "?") && has(&k, "q"), "global keys always shown");
         }
+    }
+
+    #[test]
+    fn stopped_state_shows_resume_only_when_resumable() {
+        assert_eq!(state_text(State::Stopped, true), "resume");
+        assert_eq!(state_text(State::Stopped, false), "stopped");
+        for st in [
+            State::Invalid,
+            State::Idle,
+            State::Done,
+            State::Working,
+            State::Blocked,
+        ] {
+            assert_eq!(state_text(st, true), st.label());
+        }
+        assert_eq!(
+            state_style(State::Stopped, true),
+            Style::new().fg(Color::Cyan).dim()
+        );
+        assert_eq!(state_style(State::Stopped, false), style(State::Stopped));
+        assert_eq!(state_style(State::Working, true), style(State::Working));
     }
 }
