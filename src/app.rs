@@ -562,6 +562,22 @@ impl App {
                     self.collapsed.remove(&k);
                 }
             }
+            // Space toggles the repo (on an agent: collapses its repo, like `h`).
+            KeyCode::Char(' ') => match node {
+                Some(Node::Repo(..)) => {
+                    if let Some(k) = node.and_then(|n| self.group_key(n))
+                        && !self.collapsed.remove(&k)
+                    {
+                        self.collapsed.insert(k);
+                    }
+                }
+                Some(Node::Agent(pi, ri, _) | Node::Instance(pi, ri, ..)) => {
+                    let parent = Node::Repo(pi, ri);
+                    self.collapsed.extend(self.group_key(parent));
+                    self.select(parent);
+                }
+                None => {}
+            },
             KeyCode::Char('h') | KeyCode::Left => match node {
                 Some(Node::Agent(pi, ri, _) | Node::Instance(pi, ri, ..)) => {
                     let parent = Node::Repo(pi, ri);

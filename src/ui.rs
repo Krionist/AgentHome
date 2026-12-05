@@ -279,7 +279,7 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     let keys = [
         ("Tab", "next project"),
-        ("h/l", "collapse/expand"),
+        ("h/l/Space", "collapse/expand"),
         ("s", "start"),
         ("x", "stop"),
         ("r", "restart"),
