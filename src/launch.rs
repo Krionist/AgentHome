@@ -174,6 +174,7 @@ pub fn prepare_in(cfg: &Config, agent: &Agent, n: u32, dir: &Path) -> Result<Vec
     let _ = fs::remove_file(dir.join("status")); // don't show stale state
     let _ = fs::remove_file(dir.join("info.json")); // nor a stale task
     let _ = fs::remove_file(dir.join("clock.json")); // nor a stale time-tracking state
+    let _ = fs::remove_file(dir.join("usage.json")); // nor a stale transcript offset
     cmd.push("--settings".into());
     cmd.push(write_settings(dir)?.display().to_string());
 
@@ -445,6 +446,12 @@ pub fn hook(file: &Path) {
     {
         crate::tasks::accrue_file(&crate::tasks::default_path(), &id, &state, ts, now);
     }
+    if let Some(tp) = v.get("transcript_path").and_then(|p| p.as_str())
+        && let Some(id) = agent_id_of(file)
+    {
+        let entries = read_usage(&file.with_file_name("usage.json"), Path::new(tp));
+        crate::tasks::accrue_tokens_file(&crate::tasks::default_path(), &id, &entries);
+    }
     let event = v
         .get("hook_event_name")
         .and_then(|e| e.as_str())
@@ -455,6 +462,27 @@ pub fn hook(file: &Path) {
     {
         println!("{out}");
     }
+}
+
+/// New transcript entries since the offset kept in `usage.json` (`{"path", "offset"}`); the offset
+/// restarts at 0 for another transcript, and is saved after reading. Errors: nothing measured.
+fn read_usage(state: &Path, transcript: &Path) -> Vec<crate::tasks::UsageEntry> {
+    let saved = fs::read_to_string(state)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let offset = saved
+        .as_ref()
+        .filter(|s| s["path"].as_str().map(Path::new) == Some(transcript))
+        .and_then(|s| s["offset"].as_u64())
+        .unwrap_or(0);
+    let (text, new) = crate::tasks::read_new_lines(transcript, offset);
+    if saved.is_none() || new != offset || text.is_empty() {
+        let _ = fs::write(
+            state,
+            json!({"path": transcript.to_string_lossy(), "offset": new}).to_string(),
+        );
+    }
+    crate::tasks::parse_usage(&text)
 }
 
 /// Agent id from the status file path (`state_dir()/<instance_id>/status`).
@@ -562,8 +590,10 @@ rev = "skills/rev"
         let a = cfg.agent("p/r/be").unwrap();
         assert!(a.is_valid(), "{:?}", a.errors);
         fs::write(state.join("clock.json"), "{}").unwrap();
+        fs::write(state.join("usage.json"), "{}").unwrap();
         let cmd = prepare_in(&cfg, a, 1, &state).unwrap();
         assert!(!state.join("clock.json").exists());
+        assert!(!state.join("usage.json").exists());
         assert_eq!(cmd[0], "claude");
         assert_eq!(cmd[1], "--settings");
         assert_eq!(cmd[3], "--append-system-prompt");
@@ -768,5 +798,39 @@ rev = "skills/rev"
         assert_eq!(read_info(&f).activity, None);
         let _ = fs::remove_file(&f);
         assert_eq!(read_info(&f), Info::default());
+    }
+
+    #[test]
+    fn usage_state_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("agenthome-usage-st-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (st, a, b) = (
+            dir.join("usage.json"),
+            dir.join("a.jsonl"),
+            dir.join("b.jsonl"),
+        );
+        let line = |id: &str| {
+            format!(
+                "{{\"timestamp\":\"2026-12-05T10:00:00Z\",\"message\":{{\"id\":\"{id}\",\"usage\":{{\"output_tokens\":1}}}}}}\n"
+            )
+        };
+        fs::write(&a, line("m1") + &line("m2") + "{\"half").unwrap();
+        assert_eq!(read_usage(&st, &a).len(), 2);
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&st).unwrap()).unwrap();
+        assert_eq!(saved["offset"], (line("m1").len() * 2) as u64);
+        // nothing new: nothing counted again
+        assert!(read_usage(&st, &a).is_empty());
+        fs::write(&a, line("m1") + &line("m2") + &line("m3")).unwrap();
+        let v = read_usage(&st, &a);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].id, "m3");
+        // another transcript starts at 0
+        fs::write(&b, line("n1")).unwrap();
+        assert_eq!(read_usage(&st, &b).len(), 1);
+        // prepare cleanup is by file name: usage.json is the one the hook writes
+        assert_eq!(st.file_name().unwrap(), "usage.json");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

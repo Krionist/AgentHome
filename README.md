@@ -233,6 +233,18 @@ feature have no such hooks: restart them. The numbers are stored as `assigned_at
 `active_secs`, `waiting_secs` in `tasks.json` (left out when unset). The TUI/CLI and a hook writing
 `tasks.json` at the same moment can lose one update (no locking).
 
+**Token usage.** Tokens (not dollars: prices change) are counted per task from the Claude Code transcript
+(`.jsonl`) that the hook event points to (`transcript_path`). The details panel shows
+`Tokens: out 12.3k · in 40.1k · cached 3.1M` under `Time:` (a parent task: with its subtasks), `task list` ends a
+row with ` ◈ 12.3k` (output tokens) and `task show` prints the same `Tokens:` line (the agent's prompt does not).
+`out` = output tokens, `in` = new input (fresh input plus cache writes), `cached` = input read from the prompt
+cache. Each hook event reads only the new complete lines of the transcript (offset kept in `usage.json` next to
+`status`; a new transcript starts at 0), counts each message once (by message id) and adds the sum to the agent's
+`doing` (not archived) tasks; the 1st instance only. Messages from before a task's assignment are left out. If an
+agent has several `doing` tasks at once, each gets the full sum (counted twice), and a message split across two
+hook events can be counted twice. Hook-based, like the time: restart agents started before this feature.
+The numbers are stored as `tokens_in`, `tokens_out`, `tokens_cached` in `tasks.json` (left out when 0).
+
 After a new task is created, the assign popup opens right away (`Esc` leaves the task unassigned).
 
 **Review.** An assigned agent does not tick its task off: it submits a result and the task goes to `review`

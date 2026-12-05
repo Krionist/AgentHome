@@ -2,7 +2,7 @@
 //! subtasks (two levels at most). All logic works on a plain `Vec<Task>`.
 
 use anyhow::{Context, Result, bail};
-use chrono::{Datelike, NaiveDate, TimeDelta, Weekday};
+use chrono::{DateTime, Datelike, NaiveDate, TimeDelta, Weekday};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -146,6 +146,15 @@ pub struct Task {
     /// Ids of top-level tasks of the same project that must be done first (top-level tasks only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked_by: Vec<u32>,
+    /// Input tokens of the assignee(s) while on the task: fresh input plus cache writes.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tokens_in: u64,
+    /// Output tokens.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tokens_out: u64,
+    /// Input tokens read from the prompt cache.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tokens_cached: u64,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -267,6 +276,9 @@ pub fn add_planned(
         active_secs: 0,
         waiting_secs: 0,
         blocked_by: Vec::new(),
+        tokens_in: 0,
+        tokens_out: 0,
+        tokens_cached: 0,
     });
     Ok(id)
 }
@@ -966,6 +978,176 @@ pub fn accrue_file(path: &Path, agent_id: &str, prev_state: &str, prev_ts: i64, 
     accrue(&mut all, agent_id, prev_state, prev_ts, now) && save(path, &all).is_ok()
 }
 
+/// One assistant message of a Claude Code transcript (deduplicated by message id).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageEntry {
+    pub id: String,
+    /// Unix seconds; `None`: missing or not parseable.
+    pub ts: Option<i64>,
+    pub input: u64,
+    pub output: u64,
+    pub cache_creation: u64,
+    pub cache_read: u64,
+}
+
+/// Token counts as shown: `input` = fresh input + cache writes, `cached` = cache reads.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Tokens {
+    pub input: u64,
+    pub output: u64,
+    pub cached: u64,
+}
+
+/// Assistant messages with `message.usage` from transcript JSONL text. Broken lines and lines
+/// without a `message.id` are skipped. The same id on several lines (content blocks of one message)
+/// gives one entry: the per-field maximum (streamed usage never shrinks), the first timestamp.
+pub fn parse_usage(chunk: &str) -> Vec<UsageEntry> {
+    let mut out: Vec<UsageEntry> = Vec::new();
+    for line in chunk.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(msg) = v.get("message") else {
+            continue;
+        };
+        let (Some(id), Some(u)) = (msg.get("id").and_then(|i| i.as_str()), msg.get("usage")) else {
+            continue;
+        };
+        let n = |k: &str| u.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+        let ts = v
+            .get("timestamp")
+            .and_then(|t| t.as_str())
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .map(|d| d.timestamp());
+        let e = UsageEntry {
+            id: id.to_string(),
+            ts,
+            input: n("input_tokens"),
+            output: n("output_tokens"),
+            cache_creation: n("cache_creation_input_tokens"),
+            cache_read: n("cache_read_input_tokens"),
+        };
+        match out.iter_mut().find(|o| o.id == e.id) {
+            Some(o) => {
+                o.input = o.input.max(e.input);
+                o.output = o.output.max(e.output);
+                o.cache_creation = o.cache_creation.max(e.cache_creation);
+                o.cache_read = o.cache_read.max(e.cache_read);
+                o.ts = o.ts.or(e.ts);
+            }
+            None => out.push(e),
+        }
+    }
+    out
+}
+
+/// Sums the entries; with `since`, only those stamped at or after it (an unparseable stamp counts).
+pub fn sum_usage(entries: &[UsageEntry], since: Option<i64>) -> Tokens {
+    let mut t = Tokens::default();
+    for e in entries
+        .iter()
+        .filter(|e| since.is_none_or(|s| e.ts.is_none_or(|ts| ts >= s)))
+    {
+        t.input += e.input + e.cache_creation;
+        t.output += e.output;
+        t.cached += e.cache_read;
+    }
+    t
+}
+
+/// Adds the entries to the agent's `doing` tasks (as in `accrue`; messages from before a task's
+/// assignment are left out). Returns whether anything changed.
+// ponytail: several simultaneous tasks of one agent each get the full sum (counted twice), and a
+// message whose usage lines straddle two hook batches may be counted twice; both accepted.
+pub fn accrue_tokens(tasks: &mut [Task], agent_id: &str, entries: &[UsageEntry]) -> bool {
+    if agent_id.contains('~') {
+        return false;
+    }
+    let mut changed = false;
+    for t in tasks.iter_mut().filter(|t| {
+        t.assignee.as_deref() == Some(agent_id) && t.status == Status::Doing && !t.archived
+    }) {
+        let s = sum_usage(entries, t.assigned_at);
+        if s == Tokens::default() {
+            continue;
+        }
+        t.tokens_in += s.input;
+        t.tokens_out += s.output;
+        t.tokens_cached += s.cached;
+        changed = true;
+    }
+    changed
+}
+
+/// Hook side: `accrue_tokens` on the tasks.json at `path`; saved only when something changed.
+pub fn accrue_tokens_file(path: &Path, agent_id: &str, entries: &[UsageEntry]) -> bool {
+    if entries.is_empty() {
+        return false;
+    }
+    let Ok(mut all) = load(path) else {
+        return false;
+    };
+    accrue_tokens(&mut all, agent_id, entries) && save(path, &all).is_ok()
+}
+
+/// The complete lines of `path` after byte `offset` and the offset after the last `\n` read. A
+/// trailing partial line is left for the next call; a file shorter than `offset` restarts at 0.
+pub fn read_new_lines(path: &Path, offset: u64) -> (String, u64) {
+    use std::io::{Read, Seek, SeekFrom};
+    let read = || -> std::io::Result<(String, u64)> {
+        let mut f = std::fs::File::open(path)?;
+        let start = if f.metadata()?.len() < offset {
+            0
+        } else {
+            offset
+        };
+        f.seek(SeekFrom::Start(start))?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf)?;
+        let end = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        Ok((
+            String::from_utf8_lossy(&buf[..end]).into_owned(),
+            start + end as u64,
+        ))
+    };
+    read().unwrap_or((String::new(), offset))
+}
+
+/// Token numbers of a task and its subtasks.
+pub fn token_totals(tasks: &[Task], id: u32) -> Tokens {
+    let Some(t) = get(tasks, id) else {
+        return Tokens::default();
+    };
+    let mut members = children(tasks, id);
+    members.push(t);
+    Tokens {
+        input: members.iter().map(|m| m.tokens_in).sum(),
+        output: members.iter().map(|m| m.tokens_out).sum(),
+        cached: members.iter().map(|m| m.tokens_cached).sum(),
+    }
+}
+
+/// `842`, `12.3k`, `1.2M`, `3.4B`.
+pub fn fmt_tokens(n: u64) -> String {
+    let f = |d: f64, u: &str| format!("{:.1}{u}", n as f64 / d);
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => f(1e3, "k"),
+        1_000_000..1_000_000_000 => f(1e6, "M"),
+        _ => f(1e9, "B"),
+    }
+}
+
+/// `Tokens: out 12.3k · in 40.1k · cached 3.1M` (zero parts left out; `None` if all zero).
+pub fn tokens_line(t: &Tokens) -> Option<String> {
+    let parts: Vec<String> = [("out", t.output), ("in", t.input), ("cached", t.cached)]
+        .iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(k, n)| format!("{k} {}", fmt_tokens(*n)))
+        .collect();
+    (!parts.is_empty()).then(|| format!("Tokens: {}", parts.join(" · ")))
+}
+
 /// Time numbers of a task (a top-level task: with its subtasks).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Totals {
@@ -1104,6 +1286,9 @@ pub fn cli_show(path: &Path, results: &Path, id: u32, now: i64) -> Result<String
     }
     if let Some(line) = time_line(&time_totals(&v, id, now)) {
         s.push_str(&format!("\n\n{line}"));
+    }
+    if let Some(line) = tokens_line(&token_totals(&v, id)) {
+        s.push_str(&format!("\n{line}"));
     }
     if let Some(f) = existing_result(results, id) {
         s.push_str(&format!("\n\nResult: {}", f.display()));
@@ -1266,13 +1451,17 @@ pub fn cli_list(
             _ => String::new(),
         };
         format!(
-            "{indent}#{} [{mark}] {:<5}  {}  {prio}{}{who}{}{}",
+            "{indent}#{} [{mark}] {:<5}  {}  {prio}{}{who}{}{}{}",
             t.id,
             if t.archived { "archived" } else { st.label() },
             t.project,
             t.title,
             clock_badge(time_totals(&v, t.id, now).active),
-            blocked_badge(&v, t)
+            blocked_badge(&v, t),
+            match token_totals(&v, t.id).output {
+                0 => String::new(),
+                n => format!(" ◈ {}", fmt_tokens(n)),
+            }
         )
     };
     let tops = v
@@ -2589,5 +2778,202 @@ mod tests {
         // The parent matches itself: all its subtasks are listed.
         assert_eq!(ids(&parse_filter("!high").unwrap()), [2, 3]);
         assert_eq!(ids(&Filter::default()), [2, 3]);
+    }
+
+    fn asst(id: &str, ts: &str, i: u64, o: u64, cc: u64, cr: u64) -> String {
+        format!(
+            r#"{{"type":"assistant","timestamp":"{ts}","message":{{"id":"{id}","role":"assistant","usage":{{"input_tokens":{i},"output_tokens":{o},"cache_creation_input_tokens":{cc},"cache_read_input_tokens":{cr}}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn parse_usage_lines() {
+        let text = [
+            asst("m1", "2026-12-05T10:00:00.000Z", 3, 10, 100, 1000),
+            r#"{"type":"user","timestamp":"2026-12-05T10:00:01Z","message":{"role":"user","content":"hi"}}"#.into(),
+            "{broken json".into(),
+            r#"{"type":"assistant","message":{"usage":{"output_tokens":5}}}"#.into(), // no id
+            r#"{"timestamp":"2026-12-05T10:00:02Z","message":{"id":"m2","usage":{"output_tokens":7}}}"#.into(),
+            asst("m1", "2026-12-05T10:00:00.500Z", 3, 25, 100, 900), // same message, later block
+            r#"{"timestamp":"bad","message":{"id":"m3","usage":{}}}"#.into(),
+        ]
+        .join("\n");
+        let v = parse_usage(&text);
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0].id, "m1");
+        assert_eq!(v[0].ts, Some(1_796_464_800));
+        // per-field maximum
+        assert_eq!(
+            (
+                v[0].input,
+                v[0].output,
+                v[0].cache_creation,
+                v[0].cache_read
+            ),
+            (3, 25, 100, 1000)
+        );
+        // missing fields are 0
+        assert_eq!((v[1].id.as_str(), v[1].output, v[1].input), ("m2", 7, 0));
+        assert_eq!(v[2].ts, None);
+        assert!(parse_usage("").is_empty());
+    }
+
+    #[test]
+    fn sum_usage_since() {
+        let v = parse_usage(
+            &[
+                asst("a", "2026-12-05T10:00:00Z", 1, 10, 100, 1000),
+                asst("b", "2026-12-05T10:00:10Z", 2, 20, 200, 2000),
+                r#"{"timestamp":"junk","message":{"id":"c","usage":{"output_tokens":4}}}"#.into(),
+            ]
+            .join("\n"),
+        );
+        let t0 = v[0].ts.unwrap();
+        let all = sum_usage(&v, None);
+        assert_eq!(
+            all,
+            Tokens {
+                input: 303,
+                output: 34,
+                cached: 3000
+            }
+        );
+        // boundary: >= since; the unparseable stamp is always counted
+        assert_eq!(sum_usage(&v, Some(t0)), all);
+        assert_eq!(
+            sum_usage(&v, Some(t0 + 1)),
+            Tokens {
+                input: 202,
+                output: 24,
+                cached: 2000
+            }
+        );
+        assert_eq!(sum_usage(&v, Some(t0 + 11)).output, 4);
+    }
+
+    #[test]
+    fn accrue_tokens_filters() {
+        let mut v = sample();
+        add(&mut v, "shop", "Extra", "", None).unwrap(); // 5
+        for (id, who) in [(2, "p/dev"), (5, "p/dev"), (3, "p/dev~2"), (4, "p/other")] {
+            assign(&mut v, id, who, true, 0).unwrap();
+        }
+        let e = parse_usage(&asst("a", "2026-12-05T10:00:00Z", 1, 10, 2, 100));
+        assert!(accrue_tokens(&mut v, "p/dev", &e));
+        for id in [2, 5] {
+            let t = get(&v, id).unwrap();
+            assert_eq!((t.tokens_in, t.tokens_out, t.tokens_cached), (3, 10, 100));
+        }
+        assert_eq!(get(&v, 3).unwrap().tokens_out, 0);
+        assert_eq!(get(&v, 4).unwrap().tokens_out, 0);
+        // ~N agent, other states and archived tasks get nothing
+        assert!(!accrue_tokens(&mut v, "p/dev~2", &e));
+        get_mut(&mut v, 2).unwrap().status = Status::Review;
+        get_mut(&mut v, 5).unwrap().archived = true;
+        assert!(!accrue_tokens(&mut v, "p/dev", &e));
+        // messages before the assignment are left out
+        get_mut(&mut v, 4).unwrap().assigned_at = Some(i64::MAX);
+        assert!(!accrue_tokens(&mut v, "p/other", &e));
+        assert!(!accrue_tokens(&mut v, "p/dev", &[]));
+    }
+
+    #[test]
+    fn read_new_lines_offsets() {
+        let dir = std::env::temp_dir().join(format!("agenthome-usage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("t.jsonl");
+        assert_eq!(read_new_lines(&f, 5), (String::new(), 5)); // missing file
+        std::fs::write(&f, "one\ntwo\npart").unwrap();
+        assert_eq!(read_new_lines(&f, 0), ("one\ntwo\n".into(), 8));
+        // the partial line is not consumed; once finished it is
+        assert_eq!(read_new_lines(&f, 8), (String::new(), 8));
+        std::fs::write(&f, "one\ntwo\npartial\nx").unwrap();
+        assert_eq!(read_new_lines(&f, 8), ("partial\n".into(), 16));
+        // truncated file restarts at 0
+        std::fs::write(&f, "z\n").unwrap();
+        assert_eq!(read_new_lines(&f, 16), ("z\n".into(), 2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fmt_tokens_boundaries() {
+        for (n, s) in [
+            (0, "0"),
+            (842, "842"),
+            (999, "999"),
+            (1000, "1.0k"),
+            (12_345, "12.3k"),
+            (999_999, "1000.0k"),
+            (1_000_000, "1.0M"),
+            (1_234_567, "1.2M"),
+            (3_400_000_000, "3.4B"),
+        ] {
+            assert_eq!(fmt_tokens(n), s);
+        }
+    }
+
+    #[test]
+    fn token_totals_and_line() {
+        let mut v = sample();
+        get_mut(&mut v, 1).unwrap().tokens_out = 100;
+        get_mut(&mut v, 2).unwrap().tokens_out = 1000;
+        get_mut(&mut v, 2).unwrap().tokens_in = 40_100;
+        get_mut(&mut v, 3).unwrap().tokens_cached = 3_100_000;
+        let t = token_totals(&v, 1);
+        assert_eq!(
+            t,
+            Tokens {
+                input: 40_100,
+                output: 1100,
+                cached: 3_100_000
+            }
+        );
+        assert_eq!(
+            tokens_line(&t).unwrap(),
+            "Tokens: out 1.1k · in 40.1k · cached 3.1M"
+        );
+        assert_eq!(
+            tokens_line(&Tokens {
+                output: 5,
+                ..Default::default()
+            })
+            .unwrap(),
+            "Tokens: out 5"
+        );
+        assert_eq!(token_totals(&v, 4), Tokens::default());
+        assert_eq!(token_totals(&v, 99), Tokens::default());
+        assert_eq!(tokens_line(&Tokens::default()), None);
+    }
+
+    #[test]
+    fn tokens_json_compat_and_cli() {
+        let old = r#"[{"id":1,"project":"p","title":"t","status":"todo"}]"#;
+        let mut v: Vec<Task> = serde_json::from_str(old).unwrap();
+        let out = serde_json::to_string(&v).unwrap();
+        assert!(!out.contains("tokens"), "{out}");
+        v[0].tokens_out = 12_300;
+        let out = serde_json::to_string(&v).unwrap();
+        assert!(out.contains("\"tokens_out\":12300") && !out.contains("tokens_in"));
+
+        let f = temp_store("tokens");
+        let t0 = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let mut v = sample();
+        get_mut(&mut v, 4).unwrap().tokens_out = 12_300;
+        get_mut(&mut v, 4).unwrap().tokens_cached = 800;
+        save(&f, &v).unwrap();
+        let res = f.with_file_name("results");
+        let list = cli_list(&f, None, false, t0, 5000).unwrap().join("\n");
+        assert!(
+            list.lines()
+                .any(|l| l.contains("Solo") && l.ends_with(" ◈ 12.3k")),
+            "{list}"
+        );
+        assert_eq!(list.matches('◈').count(), 1);
+        let s = cli_show(&f, &res, 4, 5000).unwrap();
+        assert!(s.contains("Tokens: out 12.3k · cached 800"), "{s}");
+        assert!(!cli_show(&f, &res, 1, 5000).unwrap().contains("Tokens"));
+        // the agent's prompt carries no token line
+        assert!(!prompt_for(&v, get(&v, 4).unwrap()).contains("Tokens"));
     }
 }

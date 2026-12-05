@@ -998,6 +998,9 @@ fn task_details(app: &App, t: &Task) -> Vec<Line<'static>> {
     if let Some(line) = tasks::time_line(&tasks::time_totals(&app.tasks, t.id, tasks::now())) {
         lines.push(Line::from(line));
     }
+    if let Some(line) = tasks::tokens_line(&tasks::token_totals(&app.tasks, t.id)) {
+        lines.push(Line::from(line));
+    }
     if let Some(f) = tasks::existing_result(&app.results_dir, t.id) {
         lines.push(Line::from(vec!["Result: ".bold(), Span::raw(pretty(&f))]));
     }
