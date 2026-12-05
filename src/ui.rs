@@ -110,21 +110,29 @@ pub fn draw(f: &mut Frame, app: &App) {
                     let p = &c.projects[pi];
                     let agents: Vec<&Agent> = p.agents.iter().collect();
                     let run = running(app, &agents);
+                    let dir = p
+                        .dir
+                        .file_name()
+                        .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
+                    let info = if p.agents.is_empty() {
+                        format!("(none — press a to create)  {dir}")
+                    } else {
+                        dir
+                    };
                     Row::new(vec![
                         group_mark(p.error.is_some(), &agents),
-                        Span::raw(format!("  {}", p.name)).bold(),
-                        Span::raw(
-                            p.dir
-                                .file_name()
-                                .map_or_else(String::new, |f| f.to_string_lossy().into_owned()),
-                        )
-                        .dark_gray(),
+                        Span::raw("  ── Project agents ──").dark_gray().bold(),
+                        Span::raw(info).dark_gray(),
                         Span::raw(""),
                         Span::raw(""),
                         Span::raw(""),
                         Span::raw(format!("{run} running")),
                     ])
                 }
+                Node::ReposHeader(_) => Row::new(vec![
+                    Span::raw(""),
+                    Span::raw("  ── Repos ────────────").dark_gray().bold(),
+                ]),
                 Node::ProjectAgent(pi, ai) => agent_row(app, &c.projects[pi].agents[ai], 1, "    "),
                 Node::ProjectInstance(pi, ai, n) => {
                     agent_row(app, &c.projects[pi].agents[ai], n, "    ")
@@ -203,7 +211,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             ]));
             lines
         }
-        (None, _) | (_, None) => vec![Line::from(
+        (None | Some(Node::ReposHeader(_)), _) | (_, None) => vec![Line::from(
             "No projects in the config ([[project]] in projects.toml).".dark_gray(),
         )],
         (Some(Node::Repo(pi, ri)), Some(c)) => {
@@ -313,7 +321,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         ("r", "restart"),
         ("⏎", "project/repo: editor / agent: start+attach"),
         ("n", "new instance"),
-        ("a", "new agent (project/repo)"),
+        ("a", "new agent (project agents/repo)"),
         ("d", "delete"),
         ("E", "types"),
         ("R", "reload config"),

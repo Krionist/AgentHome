@@ -17,7 +17,7 @@ Create an agent in the TUI (`a` on a repo: type, name, first prompt like `claude
 `E` opens `agents.toml` in the editor (press `R` after saving).
 
 **Project-level agents** belong to a project, not to a repo (e.g. a coordinator or reviewer across repos).
-Create one with `a` on the project row (or on a project-level agent) in the TUI, or `agenthome add shop --type dev`;
+Create one with `a` on the `Project agents` header (or on a project-level agent) in the TUI, or `agenthome add shop --type dev`;
 the id is `project/agent` (repo-level: `project/repo/agent`), the tmux session `agenthome-project-agent`.
 Their working directory is the project's `path` (optional top-level key of the project file, relative to it, `~` allowed).
 Without `path`: the repo's directory for one repo, the nearest common parent directory of the repos for several, the
@@ -60,11 +60,12 @@ agenthome edit shop/backend/dev         # editor in the agent's directory
 agenthome --config <projects.toml> ...  # another config
 ```
 
-TUI keys: `j`/`k` or arrows move, `Tab`/`Shift+Tab` switch project tab, `h`/`l` (←/→) collapse/expand (`Space` toggles), `Enter` on a
-project or repo opens the editor (`[settings] editor` in `projects.toml`), on an agent attaches (starting it first if not running), `s` start, `x` stop (y/n), `n` new instance of the selected agent, `r` restart
-(re-reading the config), `a` new agent for the project (on the project row or a project-level agent) or the repo, `d` delete agent (y/n), `E` edit agents.toml, `R` reload config, `S` settings, `q` quit.
-Each tab starts with the project row (name, working directory folder, running count of its project-level agents),
-followed by the project-level agents, then the repos with their agents. The project row cannot be collapsed.
+TUI keys: `j`/`k` or arrows move, `Tab`/`Shift+Tab` switch project tab, `h`/`l` (←/→) collapse/expand (`Space` toggles), `Enter` on the
+`Project agents` header or a repo opens the editor (`[settings] editor` in `projects.toml`), on an agent attaches (starting it first if not running), `s` start, `x` stop (y/n), `n` new instance of the selected agent, `r` restart
+(re-reading the config), `a` new agent for the project (on the `Project agents` header or a project-level agent) or the repo, `d` delete agent (y/n), `E` edit agents.toml, `R` reload config, `S` settings, `q` quit.
+Each tab starts with a `Project agents` section header (working directory folder, running count of the project-level agents),
+followed by those agents, then a `Repos` header and the repos with their agents. The `Project agents` header cannot be
+collapsed; the `Repos` header is not selectable (navigation skips it).
 Agents keep running on quit; the TUI finds them again when restarted.
 
 Attaching:

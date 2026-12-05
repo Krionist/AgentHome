@@ -16,6 +16,8 @@ const REFRESH: Duration = Duration::from_secs(2);
 pub enum Node {
     /// The project row (first in the tab); its agents are the project-level ones.
     Project(usize),
+    /// The non-interactive `Repos` section header (after the project-level agents).
+    ReposHeader(usize),
     /// Project-level agent (no repo).
     ProjectAgent(usize, usize),
     /// Additional running instance of a project-level agent.
@@ -24,6 +26,31 @@ pub enum Node {
     Agent(usize, usize, usize),
     /// An additional (2nd, 3rd, …) running instance of the agent.
     Instance(usize, usize, usize, u32),
+}
+
+impl Node {
+    /// Section headers other than the project row cannot be selected.
+    fn selectable(self) -> bool {
+        !matches!(self, Node::ReposHeader(_))
+    }
+}
+
+/// Next selectable row from `from` in direction `dir` (+1/-1), wrapping around.
+/// Returns `from` if no other row is selectable.
+fn next_selectable(rows: &[Node], from: usize, dir: i32) -> usize {
+    let n = rows.len();
+    let mut i = from;
+    for _ in 0..n {
+        i = if dir >= 0 {
+            (i + 1) % n
+        } else {
+            (i + n - 1) % n
+        };
+        if rows[i].selectable() {
+            return i;
+        }
+    }
+    from
 }
 
 /// State of the "new agent" popup: type first, then name.
@@ -136,6 +163,7 @@ impl App {
                     .map(|n| Node::ProjectInstance(pi, ai, n)),
             );
         }
+        v.push(Node::ReposHeader(pi));
         for (ri, r) in p.repos.iter().enumerate() {
             v.push(Node::Repo(pi, ri));
             if self.collapsed.contains(&r.id) {
@@ -170,7 +198,7 @@ impl App {
             Node::ProjectInstance(pi, ai, n) => Some((&c.projects[pi].agents[ai], n)),
             Node::Agent(pi, ri, ai) => Some((&c.projects[pi].repos[ri].agents[ai], 1)),
             Node::Instance(pi, ri, ai, n) => Some((&c.projects[pi].repos[ri].agents[ai], n)),
-            Node::Project(_) | Node::Repo(..) => None,
+            Node::Project(_) | Node::ReposHeader(_) | Node::Repo(..) => None,
         }
     }
 
@@ -180,6 +208,15 @@ impl App {
         match n {
             Node::Repo(pi, ri) => Some(c.projects[pi].repos[ri].id.clone()),
             _ => None,
+        }
+    }
+
+    /// Keeps `selected` in range and off non-selectable rows.
+    fn clamp_selected(&mut self) {
+        let rows = self.rows();
+        self.selected = self.selected.min(rows.len().saturating_sub(1));
+        if rows.get(self.selected).is_some_and(|n| !n.selectable()) {
+            self.selected = next_selectable(&rows, self.selected, 1);
         }
     }
 
@@ -252,7 +289,7 @@ impl App {
         }
         let np = self.config.as_ref().map_or(0, |c| c.projects.len());
         self.tab = self.tab.min(np.saturating_sub(1));
-        self.selected = self.selected.min(self.rows().len().saturating_sub(1));
+        self.clamp_selected();
     }
 
     /// Shows the session in the bottom view (opens it if missing). `focus`: focus moves there.
@@ -313,7 +350,7 @@ impl App {
             self.viewer = None;
         }
         // After an instance row disappears, the selection must not point past the end of the list.
-        self.selected = self.selected.min(self.rows().len().saturating_sub(1));
+        self.clamp_selected();
     }
 
     fn info(&mut self, msg: impl Into<String>) {
@@ -582,11 +619,11 @@ impl App {
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
             KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => self.quit = true,
             KeyCode::Char('j') | KeyCode::Down if n > 0 => {
-                self.selected = (self.selected + 1) % n;
+                self.selected = next_selectable(&self.rows(), self.selected, 1);
                 self.follow();
             }
             KeyCode::Char('k') | KeyCode::Up if n > 0 => {
-                self.selected = (self.selected + n - 1) % n;
+                self.selected = next_selectable(&self.rows(), self.selected, -1);
                 self.follow();
             }
             KeyCode::Tab | KeyCode::BackTab => {
@@ -598,6 +635,7 @@ impl App {
                         (self.tab + np - 1) % np
                     };
                     self.selected = 0;
+                    self.clamp_selected();
                     self.follow();
                 }
             }
@@ -621,7 +659,12 @@ impl App {
                     self.select(parent);
                 }
                 // The project is not collapsible; its agents have no collapsible parent.
-                Some(Node::Project(_) | Node::ProjectAgent(..) | Node::ProjectInstance(..))
+                Some(
+                    Node::Project(_)
+                    | Node::ReposHeader(_)
+                    | Node::ProjectAgent(..)
+                    | Node::ProjectInstance(..),
+                )
                 | None => {}
             },
             KeyCode::Char('h') | KeyCode::Left => match node {
@@ -695,6 +738,9 @@ impl App {
                 });
                 self.report(r);
             }
+            KeyCode::Enter if matches!(node, Some(Node::ReposHeader(_))) => {
+                self.message = Some(("Select a repo".into(), true));
+            }
             KeyCode::Enter => {
                 // If not running, starts it, then attaches.
                 let r = self.with_selected(|c, a, n| {
@@ -725,6 +771,10 @@ impl App {
                     Node::Repo(pi, ri) | Node::Agent(pi, ri, _) | Node::Instance(pi, ri, ..) => {
                         let r = &c.projects[pi].repos[ri];
                         (r.id.clone(), r.error.is_some())
+                    }
+                    Node::ReposHeader(_) => {
+                        self.message = Some(("Select a repo".into(), true));
+                        return;
                     }
                 };
                 if err || c.types.is_empty() {
@@ -810,5 +860,31 @@ impl App {
             .ok_or_else(|| anyhow::anyhow!("no config loaded"))?;
         let (a, n) = c.instance(id)?;
         f(c, a, n)
+    }
+}
+
+#[cfg(test)]
+mod nav_tests {
+    use super::*;
+
+    #[test]
+    fn skips_repos_header_and_wraps() {
+        let rows = [
+            Node::Project(0),
+            Node::ProjectAgent(0, 0),
+            Node::ReposHeader(0),
+            Node::Repo(0, 0),
+        ];
+        assert_eq!(next_selectable(&rows, 1, 1), 3);
+        assert_eq!(next_selectable(&rows, 3, -1), 1);
+        assert_eq!(next_selectable(&rows, 3, 1), 0);
+        assert_eq!(next_selectable(&rows, 0, -1), 3);
+    }
+
+    #[test]
+    fn only_headers_does_not_loop() {
+        let rows = [Node::ReposHeader(0), Node::ReposHeader(0)];
+        assert_eq!(next_selectable(&rows, 0, 1), 0);
+        assert_eq!(next_selectable(&[], 0, 1), 0);
     }
 }
