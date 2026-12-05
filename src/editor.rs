@@ -115,8 +115,9 @@ fn open_dir(cfg: &Config, dir: &Path, id: &str) -> Result<Option<String>> {
     Ok(Some(session))
 }
 
-/// Opens a single file (`agents.toml`); `Settings` is passed separately so it works with a broken config too.
-pub fn open_file(settings: &Settings, file: &Path) -> Result<Option<String>> {
+/// Opens a single config file in its own `<prefix>-edit-<label>` session; `Settings` is passed
+/// separately so it works with a broken config too.
+pub fn open_file(settings: &Settings, file: &Path, label: &str) -> Result<Option<String>> {
     let mut cmd = editor_cmd(&settings.editor)?;
     cmd.push(file.display().to_string());
     let dir = file.parent().unwrap_or(Path::new("."));
@@ -124,7 +125,7 @@ pub fn open_file(settings: &Settings, file: &Path) -> Result<Option<String>> {
         spawn_gui(&cmd, dir)?;
         return Ok(None);
     }
-    let session = format!("{}-edit-types", settings.tmux_prefix);
+    let session = format!("{}-edit-{}", settings.tmux_prefix, label.replace('/', "-"));
     if !tmux::has_session(&session) {
         tmux::new_session(&session, dir, &cmd)?;
     }

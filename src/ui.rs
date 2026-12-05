@@ -792,6 +792,10 @@ pub fn draw(f: &mut Frame, app: &App) {
             ("Esc", "clear the active filter (quits when there is none)"),
             ("Other", ""),
             ("E", "edit agents.toml (then R)"),
+            (
+                "C",
+                "config file menu: pick a toml to edit (j/k, Enter; reloads when saved)",
+            ),
             ("R", "reload the config"),
             ("S", "settings (config path, editor, viewer, headroom)"),
             ("?", "this help"),
@@ -827,6 +831,41 @@ pub fn draw(f: &mut Frame, app: &App) {
         lines.push(Line::from("Press any key to close".dark_gray()));
         f.render_widget(
             Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" Keys ")),
+            r,
+        );
+    }
+
+    if let Some(sel) = app.config_menu {
+        let files = app.config_files();
+        let area = f.area();
+        let w = 72.min(area.width);
+        let h = (files.len() as u16 + 4).min(area.height);
+        let r = Rect::new(
+            area.x + (area.width - w) / 2,
+            area.y + (area.height - h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, r);
+        let hl = Style::new().add_modifier(Modifier::REVERSED);
+        let mut lines: Vec<Line> = files
+            .iter()
+            .enumerate()
+            .map(|(i, (_, p))| {
+                let l = Line::from(pretty(p));
+                if i == sel { l.patch_style(hl) } else { l }
+            })
+            .collect();
+        lines.push(Line::from(""));
+        lines.push(Line::from(
+            "j/k: move, Enter: edit (reloads when saved), Esc: cancel".dark_gray(),
+        ));
+        f.render_widget(
+            Paragraph::new(lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Config files "),
+            ),
             r,
         );
     }

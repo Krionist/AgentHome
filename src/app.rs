@@ -176,6 +176,8 @@ pub struct App {
     pub settings: Option<SettingsMenu>,
     /// The `?` key help popup is open.
     pub help: bool,
+    /// The config file menu (`C`): selected row of `config_files()`.
+    pub config_menu: Option<usize>,
     pub config_path: PathBuf,
     pub config: Option<Config>,
     pub load_error: Option<String>,
@@ -233,6 +235,8 @@ pub struct App {
     last_refresh: Instant,
     /// Modification time of `agents.json` at the last load (None: missing file).
     state_mtime: Option<SystemTime>,
+    /// mtimes of the config files at the last load; a change (editor saved) reloads on refresh.
+    files_stamp: Option<Vec<Option<SystemTime>>>,
 }
 
 fn mtime(path: &std::path::Path) -> Option<SystemTime> {
@@ -294,6 +298,7 @@ impl App {
             prefs,
             settings: None,
             help: false,
+            config_menu: None,
             config_path,
             config: None,
             load_error: None,
@@ -327,6 +332,7 @@ impl App {
             viewer: None,
             last_refresh: Instant::now(),
             state_mtime: None,
+            files_stamp: None,
         }
     }
 
@@ -551,9 +557,25 @@ impl App {
             .is_some_and(|c| self.running.contains(&c.instance_session(agent, n)))
     }
 
+    /// Config files the `C` menu offers: (label, path) of projects.toml, agents.toml, each project.toml.
+    pub fn config_files(&self) -> Vec<(String, PathBuf)> {
+        let mut v = vec![
+            ("projects".to_string(), self.config_path.clone()),
+            ("types".to_string(), types_path(&self.config_path)),
+        ];
+        let projects = self.config.iter().flat_map(|c| &c.projects);
+        v.extend(projects.map(|p| (p.name.clone(), p.file.clone())));
+        v
+    }
+
+    fn files_stamp_now(&self) -> Vec<Option<SystemTime>> {
+        self.config_files().iter().map(|(_, f)| mtime(f)).collect()
+    }
+
     pub fn reload(&mut self) {
         // Read before loading: a write in between triggers one more reload instead of being missed.
         self.state_mtime = state_mtime();
+        self.files_stamp = None;
         match Config::load(&self.config_path) {
             Ok(mut c) => {
                 let warn = self.prefs.apply(&mut c);
@@ -586,6 +608,7 @@ impl App {
                 self.load_error = Some(format!("{e:#}"));
             }
         }
+        self.files_stamp = Some(self.files_stamp_now());
         let np = self.config.as_ref().map_or(0, |c| c.projects.len());
         self.tab = self.tab.min(np.saturating_sub(1));
         self.load_tasks();
@@ -676,6 +699,15 @@ impl App {
                 None => Some(("agents.json changed, reloaded".into(), false)),
                 Some(_) => prev,
             };
+        }
+        // A config file was saved (e.g. from the `C` menu's editor): reload, GUI or terminal editor alike.
+        if self
+            .files_stamp
+            .as_ref()
+            .is_some_and(|s| *s != self.files_stamp_now())
+        {
+            self.reload();
+            self.info("Config file changed, reloaded");
         }
         if mtime(&self.tasks_path) != self.tasks_mtime {
             self.load_tasks();
@@ -1525,6 +1557,33 @@ impl App {
         Ok(())
     }
 
+    fn on_config_menu_key(&mut self, sel: usize, k: KeyEvent) {
+        let files = self.config_files();
+        let n = files.len();
+        match k.code {
+            KeyCode::Esc => {}
+            KeyCode::Char('j') | KeyCode::Down => self.config_menu = Some((sel + 1) % n),
+            KeyCode::Char('k') | KeyCode::Up => self.config_menu = Some((sel + n - 1) % n),
+            KeyCode::Enter => {
+                let settings = self
+                    .config
+                    .as_ref()
+                    .map(|c| c.settings.clone())
+                    .unwrap_or_default();
+                let (label, file) = &files[sel];
+                match editor::open_file(&settings, file, label) {
+                    Ok(Some(s)) => {
+                        self.pending_attach = Some(s);
+                        self.refresh();
+                    }
+                    Ok(None) => self.info("Editor started (reloads when saved)"),
+                    Err(e) => self.message = Some((format!("{e:#}"), true)),
+                }
+            }
+            _ => self.config_menu = Some(sel),
+        }
+    }
+
     fn on_settings_key(&mut self, mut s: SettingsMenu, k: KeyEvent) {
         if let Some(mut text) = s.editing.take() {
             match k.code {
@@ -1667,6 +1726,10 @@ impl App {
     fn on_key(&mut self, k: KeyEvent) {
         if let Some(s) = self.settings.take() {
             self.on_settings_key(s, k);
+            return;
+        }
+        if let Some(sel) = self.config_menu.take() {
+            self.on_config_menu_key(sel, k);
             return;
         }
         if self.help {
@@ -2105,13 +2168,14 @@ impl App {
                     editing: None,
                 });
             }
+            KeyCode::Char('C') => self.config_menu = Some(0),
             KeyCode::Char('E') => {
                 let settings = self
                     .config
                     .as_ref()
                     .map(|c| c.settings.clone())
                     .unwrap_or_default();
-                match editor::open_file(&settings, &types_path(&self.config_path)) {
+                match editor::open_file(&settings, &types_path(&self.config_path), "types") {
                     Ok(Some(s)) => {
                         self.pending_attach = Some(s);
                         self.refresh();
@@ -2785,6 +2849,36 @@ mod task_tests {
         assert!(!app.has_result(solo));
         tasks::cli_result(&app.tasks_path, &app.results_dir, solo, "done").unwrap();
         assert!(app.has_result(solo));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn config_menu_lists_files_moves_and_reloads_on_save() {
+        let (mut app, base) = app("cfgmenu");
+        let names: Vec<_> = app.config_files().into_iter().map(|(l, _)| l).collect();
+        assert_eq!(names, ["projects", "types", "shop"]);
+        assert_eq!(app.config_files()[2].1, base.join("shop.toml"));
+        press(&mut app, KeyCode::Char('C'));
+        assert_eq!(app.config_menu, Some(0));
+        press(&mut app, KeyCode::Char('k')); // wraps
+        assert_eq!(app.config_menu, Some(2));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.config_menu, Some(0));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.config_menu, None);
+        // A saved config file reloads on the next refresh.
+        app.reload();
+        app.message = None;
+        std::thread::sleep(Duration::from_millis(20));
+        config::write(
+            &base.join("agents.toml"),
+            "[[type]]\nname = \"qa\"\nrole = \"y\"\n",
+        );
+        app.refresh();
+        assert_eq!(
+            app.message.as_ref().unwrap().0,
+            "Config file changed, reloaded"
+        );
         std::fs::remove_dir_all(&base).unwrap();
     }
 
