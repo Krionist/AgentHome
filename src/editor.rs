@@ -1,54 +1,65 @@
-//! Editor megnyitása az agent munkamappájában.
+//! Editor megnyitása az agent munkamappájában, illetve az `agents.toml`-ra.
 
-use crate::config::{Agent, Config, EditorMode};
+use crate::config::{Agent, Config, EditorMode, Settings};
 use crate::tmux;
 use anyhow::{Context, Result, bail};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 const GUI_EDITORS: &[&str] = &[
     "code", "codium", "cursor", "zed", "subl", "idea", "gedit", "kate", "windsurf",
 ];
 
-/// Megnyitja az editort. Ha tmuxban nyílt meg, visszaadja a sessiont, amire át kell váltani.
-pub fn open(cfg: &Config, agent: &Agent) -> Result<Option<String>> {
-    let editor = agent.editor.as_deref().unwrap_or(&cfg.settings.editor);
-    let mut cmd: Vec<String> = editor.split_whitespace().map(str::to_string).collect();
+fn editor_cmd(editor: &str) -> Result<Vec<String>> {
+    let cmd: Vec<String> = editor.split_whitespace().map(str::to_string).collect();
     if cmd.is_empty() {
         bail!("az editor parancs üres");
     }
+    Ok(cmd)
+}
+
+fn is_gui(prog: &str, explicit: Option<bool>) -> bool {
+    explicit.unwrap_or_else(|| {
+        let name = Path::new(prog)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        GUI_EDITORS.contains(&name)
+    })
+}
+
+fn spawn_gui(cmd: &[String], dir: &Path) -> Result<()> {
+    Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("nem indítható: {}", cmd[0]))?;
+    Ok(())
+}
+
+/// Megnyitja az editort. Ha tmuxban nyílt meg, visszaadja a sessiont, amire át kell váltani.
+pub fn open(cfg: &Config, agent: &Agent) -> Result<Option<String>> {
+    let editor = agent.editor.as_deref().unwrap_or(&cfg.settings.editor);
+    let mut cmd = editor_cmd(editor)?;
     cmd.push(".".into());
-    let workdir = agent.workdir_path();
+    let workdir = &agent.dir;
     if !workdir.is_dir() {
-        bail!("a munkamappa nem létezik: {}", agent.workdir);
+        bail!("a munkamappa nem létezik: {}", workdir.display());
     }
 
-    let gui = agent
-        .editor_gui
-        .or(cfg.settings.editor_gui)
-        .unwrap_or_else(|| {
-            let prog = std::path::Path::new(&cmd[0])
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("");
-            GUI_EDITORS.contains(&prog)
-        });
-    if gui {
-        Command::new(&cmd[0])
-            .args(&cmd[1..])
-            .current_dir(&workdir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("nem indítható: {}", cmd[0]))?;
+    if is_gui(&cmd[0], agent.editor_gui.or(cfg.settings.editor_gui)) {
+        spawn_gui(&cmd, workdir)?;
         return Ok(None);
     }
 
     let session = cfg.session_name(agent);
     if tmux::has_session(&session) {
         match cfg.settings.editor_mode {
-            EditorMode::Window => tmux::new_window(&session, &workdir, "editor", &cmd)?,
-            EditorMode::Split => tmux::split_window(&session, &workdir, &cmd)?,
+            EditorMode::Window => tmux::new_window(&session, workdir, "editor", &cmd)?,
+            EditorMode::Split => tmux::split_window(&session, workdir, &cmd)?,
         }
         return Ok(Some(session));
     }
@@ -56,7 +67,23 @@ pub fn open(cfg: &Config, agent: &Agent) -> Result<Option<String>> {
     // Az agent nem fut: külön editor session (ha már van, csak oda váltunk).
     let edit_session = format!("{session}-edit");
     if !tmux::has_session(&edit_session) {
-        tmux::new_session(&edit_session, &workdir, &cmd)?;
+        tmux::new_session(&edit_session, workdir, &cmd)?;
     }
     Ok(Some(edit_session))
+}
+
+/// Egy fájl (az `agents.toml`) megnyitása; a `Settings` külön jön, hogy hibás konfignál is működjön.
+pub fn open_file(settings: &Settings, file: &Path) -> Result<Option<String>> {
+    let mut cmd = editor_cmd(&settings.editor)?;
+    cmd.push(file.display().to_string());
+    let dir = file.parent().unwrap_or(Path::new("."));
+    if is_gui(&cmd[0], settings.editor_gui) {
+        spawn_gui(&cmd, dir)?;
+        return Ok(None);
+    }
+    let session = format!("{}-edit-types", settings.tmux_prefix);
+    if !tmux::has_session(&session) {
+        tmux::new_session(&session, dir, &cmd)?;
+    }
+    Ok(Some(session))
 }
