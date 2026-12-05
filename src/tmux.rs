@@ -28,7 +28,8 @@ fn exact(session: &str) -> String {
 
 /// tmux argument lists that type `text` (literally) into the session and press Enter.
 fn send_line_args(session: &str, text: &str) -> [Vec<String>; 2] {
-    let t = exact(session);
+    // `send-keys` takes a pane target; `=name` alone is not one, `=name:` is (active pane of the session).
+    let t = format!("{}:", exact(session));
     let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
     [
         a(&["send-keys", "-t", &t, "-l", text]),
@@ -159,7 +160,7 @@ mod tests {
     #[test]
     fn send_line_builds_literal_then_enter() {
         let [a, b] = send_line_args("s-dev", "hi `x`");
-        assert_eq!(a, ["send-keys", "-t", "=s-dev", "-l", "hi `x`"]);
-        assert_eq!(b, ["send-keys", "-t", "=s-dev", "Enter"]);
+        assert_eq!(a, ["send-keys", "-t", "=s-dev:", "-l", "hi `x`"]);
+        assert_eq!(b, ["send-keys", "-t", "=s-dev:", "Enter"]);
     }
 }
