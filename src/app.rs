@@ -113,6 +113,8 @@ pub enum AssignStep {
 /// State of the assign-task popup.
 pub struct Assign {
     pub task: u32,
+    /// Opened right after the task was created: Esc leaves it unassigned.
+    pub fresh: bool,
     pub step: AssignStep,
     /// Ids of the project's agents.
     pub agents: Vec<String>,
@@ -658,6 +660,9 @@ impl App {
                             "created"
                         };
                         self.info(format!("Task #{id} {verb}"));
+                        if f.edit.is_none() {
+                            self.open_assign(id, true);
+                        }
                     }
                     Err(e) => {
                         self.message = Some((format!("{e:#}"), true));
@@ -672,7 +677,7 @@ impl App {
     }
 
     /// `g`: opens the assign popup for a leaf task.
-    fn open_assign(&mut self, id: u32) {
+    fn open_assign(&mut self, id: u32, fresh: bool) {
         let Some(c) = &self.config else { return };
         let Some(p) = c.projects.get(self.tab) else {
             return;
@@ -700,6 +705,7 @@ impl App {
             .collect();
         self.assigning = Some(Assign {
             task: id,
+            fresh,
             step: AssignStep::Agent,
             agents,
             scopes,
@@ -724,7 +730,12 @@ impl App {
             _ => &mut a.sel,
         };
         match (a.step, k.code) {
-            (_, KeyCode::Esc) => return,
+            (_, KeyCode::Esc) => {
+                if a.fresh {
+                    self.info(format!("Task #{} created (unassigned)", a.task));
+                }
+                return;
+            }
             (AssignStep::Name, KeyCode::Char(ch)) => a.name.push(ch),
             (AssignStep::Name, KeyCode::Backspace) => {
                 a.name.pop();
@@ -1202,7 +1213,7 @@ impl App {
                 self.new_task(node);
             }
             KeyCode::Char('g') => match node {
-                Some(Node::Task(_, id)) => self.open_assign(id),
+                Some(Node::Task(_, id)) => self.open_assign(id, false),
                 _ => self.message = Some(("Select a task".into(), true)),
             },
             KeyCode::Char('a') => {
@@ -1431,6 +1442,7 @@ mod task_tests {
         press(&mut app, KeyCode::Enter);
         type_str(&mut app, "desc");
         press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Esc); // leave unassigned
         assert!(app.task_form.is_none());
         assert_eq!(app.selected_node(), Some(Node::Task(0, 1)));
         // `a` on a task: subtask; on the subtask: sibling under the same parent.
@@ -1438,10 +1450,12 @@ mod task_tests {
         type_str(&mut app, "Sub1");
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('a'));
         type_str(&mut app, "Sub2");
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Esc);
         assert_eq!(
             app.tasks.iter().map(|t| t.parent).collect::<Vec<_>>(),
             vec![None, Some(1), Some(1)]
@@ -1453,6 +1467,7 @@ mod task_tests {
         press(&mut app, KeyCode::Char('!'));
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Enter);
+        assert!(app.assigning.is_none(), "editing must not open assign");
         assert_eq!(app.tasks[0].title, "Top!");
         // Space: the parent refuses, a subtask toggles (and it is persisted).
         press(&mut app, KeyCode::Char(' '));
@@ -1491,6 +1506,40 @@ mod task_tests {
         assert!(app.assigning.as_ref().unwrap().step == AssignStep::Scope);
         press(&mut app, KeyCode::Esc);
         assert!(app.assigning.is_none());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn creating_a_task_opens_assign_and_esc_leaves_it_unassigned() {
+        let (mut app, base) = app("create-assign");
+        app.select(Node::TasksHeader(0));
+        press(&mut app, KeyCode::Char('a'));
+        type_str(&mut app, "New");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        let a = app.assigning.as_ref().unwrap();
+        assert_eq!(a.task, 1);
+        assert!(a.fresh && a.step == AssignStep::Agent);
+        assert!(app.rows()[app.selected] == Node::Task(0, 1));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.assigning.is_none());
+        assert_eq!(app.tasks.len(), 1);
+        assert_eq!(app.tasks[0].assignee, None);
+        assert_eq!(
+            app.message.as_ref().unwrap().0,
+            "Task #1 created (unassigned)"
+        );
+        // A subtask opens it too.
+        press(&mut app, KeyCode::Char('a'));
+        type_str(&mut app, "Sub");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.assigning.as_ref().unwrap().task, 2);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.tasks[1].assignee, None);
+        // `g` still opens a non-fresh popup.
+        press(&mut app, KeyCode::Char('g'));
+        assert!(!app.assigning.as_ref().unwrap().fresh);
         std::fs::remove_dir_all(&base).unwrap();
     }
 

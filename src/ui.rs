@@ -465,9 +465,11 @@ pub fn draw(f: &mut Frame, app: &App) {
             + 3;
         let r = centered(f.area(), 64, h.max(6));
         f.render_widget(Clear, r);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(format!(" Assign task #{} ", a.task));
+        let block = Block::default().borders(Borders::ALL).title(if a.fresh {
+            format!(" Assign task #{} (Esc: leave unassigned) ", a.task)
+        } else {
+            format!(" Assign task #{} ", a.task)
+        });
         let list = |items: Vec<ListItem<'static>>, sel: usize| {
             let l = List::new(items)
                 .block(block.clone())
@@ -545,7 +547,10 @@ pub fn draw(f: &mut Frame, app: &App) {
             ),
             ("d", "delete the agent, or stop an instance (y/n)"),
             ("Tasks", ""),
-            ("a", "on the Tasks header: new task; on a task: new subtask"),
+            (
+                "a",
+                "on the Tasks header: new task; on a task: new subtask (then pick an agent, Esc to skip)",
+            ),
             ("Enter", "edit the task's title and description"),
             ("Space", "task: toggle done"),
             ("h / l", "task: collapse / expand its subtasks"),

@@ -145,6 +145,8 @@ shows `#<id>` for its unfinished assigned task.
 | `g` | Assign to an agent |
 | `d` | Delete with its subtasks (y/n) |
 
+After a new task is created, the assign popup opens right away (`Esc` leaves the task unassigned).
+
 **Assigning (`g`)** lists the project's agents (project-level and every repo's) and `+ New agent…`
 (scope, type, name). The task becomes `doing` and its text (`Task #<id>: <title>`, description, parent, and a
 request to report the result) is the agent's first prompt:
