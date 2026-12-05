@@ -103,9 +103,10 @@ pub fn draw(f: &mut Frame, app: &App) {
                 "▾ "
             }
         };
-        let rows: Vec<Row> = app
-            .rows()
-            .into_iter()
+        let nodes = app.rows();
+        let rows: Vec<Row> = nodes
+            .iter()
+            .copied()
             .map(|n| match n {
                 Node::Project(pi) => {
                     let p = &c.projects[pi];
@@ -122,7 +123,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                     };
                     Row::new(vec![
                         group_mark(p.error.is_some(), &agents),
-                        Span::raw("  ── Project agents ──").dark_gray().bold(),
+                        Span::raw("  Project agents").dark_gray().bold(),
                         Span::raw(info).dark_gray(),
                         Span::raw(""),
                         Span::raw(""),
@@ -132,7 +133,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 }
                 Node::ReposHeader(_) => Row::new(vec![
                     Span::raw(""),
-                    Span::raw("  ── Repos ────────────").dark_gray().bold(),
+                    Span::raw("  Repos").dark_gray().bold(),
                 ]),
                 Node::ProjectAgent(pi, ai) => agent_row(app, &c.projects[pi].agents[ai], 1, "    "),
                 Node::ProjectInstance(pi, ai, n) => {
@@ -174,15 +175,15 @@ pub fn draw(f: &mut Frame, app: &App) {
                     };
                     let (title, hint) = if !app.filter.is_empty() {
                         (
-                            "  ── Tasks ──  ",
+                            "  Tasks  ",
                             format!("(filter: {}) {hint}", app.filter)
                                 .trim_end()
                                 .to_string(),
                         )
                     } else if arch > 0 && !app.show_archived {
-                        ("  ── Tasks ──  ", hint)
+                        ("  Tasks  ", hint)
                     } else {
-                        ("  ── Tasks ────────────", hint)
+                        ("  Tasks", hint)
                     };
                     Row::new(vec![
                         Span::raw(""),
@@ -218,23 +219,48 @@ pub fn draw(f: &mut Frame, app: &App) {
                 }
             })
             .collect();
-        let table = Table::new(
-            rows,
-            [
-                Constraint::Length(1),
-                Constraint::Length(28),
-                Constraint::Fill(1),
-                Constraint::Length(8),
-                Constraint::Length(6),
-                Constraint::Length(9),
-                Constraint::Length(11),
-            ],
-        )
-        .block(block)
-        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
-        .highlight_symbol("› ");
-        let mut state = TableState::default().with_selected(Some(app.selected));
-        f.render_stateful_widget(table, list_area, &mut state);
+        // Three boxes: project agents, repos, tasks. Sections start at their header nodes.
+        let at = |f: fn(&Node) -> bool| nodes.iter().position(f).unwrap_or(nodes.len());
+        let repos_at = at(|n| matches!(n, Node::ReposHeader(_)));
+        let tasks_at = at(|n| matches!(n, Node::TasksHeader(_)));
+        let bounds = [(0, repos_at), (repos_at, tasks_at), (tasks_at, nodes.len())];
+        let mut rows = rows.into_iter();
+        let [a1, a2, a3] = Layout::vertical([
+            Constraint::Max((repos_at + 2) as u16),
+            Constraint::Max((tasks_at - repos_at + 2) as u16),
+            Constraint::Min(3),
+        ])
+        .areas(list_area);
+        let titles = [" Project agents ", " Repos ", " Tasks "];
+        for (i, ((lo, hi), area)) in bounds.into_iter().zip([a1, a2, a3]).enumerate() {
+            let mut b = Block::default()
+                .borders(Borders::ALL)
+                .title(Span::styled(titles[i], Style::new().bold()));
+            if i == 2 {
+                b = b.title_bottom(
+                    Line::from(format!(" {} ", app.config_path.display()))
+                        .right_aligned()
+                        .dark_gray(),
+                );
+            }
+            let table = Table::new(
+                rows.by_ref().take(hi - lo).collect::<Vec<_>>(),
+                [
+                    Constraint::Length(1),
+                    Constraint::Length(28),
+                    Constraint::Fill(1),
+                    Constraint::Length(8),
+                    Constraint::Length(6),
+                    Constraint::Length(9),
+                    Constraint::Length(11),
+                ],
+            )
+            .block(b)
+            .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
+            .highlight_symbol("› ");
+            let sel = (lo..hi).contains(&app.selected).then(|| app.selected - lo);
+            f.render_stateful_widget(table, area, &mut TableState::default().with_selected(sel));
+        }
     }
 
     // Details
