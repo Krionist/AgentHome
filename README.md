@@ -12,7 +12,7 @@ szerepe (role), MCP szerverei, skilljei és munkamappája van, és a saját tmux
 ~/.local/state/agenthome/agents.json  a létrehozott agentek (típus + repó + név), a program kezeli
 ```
 
-Az agentet a TUI-ban hozod létre (repón `a`: típus, majd név), vagy CLI-ből:
+Az agentet a TUI-ban hozod létre (repón `a`: típus, név, első prompt, mint `claude "prompt"`; a prompt lehet üres), vagy CLI-ből:
 `agenthome add shop/backend --type dev [--name x]`; törlés: `d` / `agenthome rm shop/backend/dev`.
 Az `E` az `agents.toml`-t nyitja az editorban (mentés után `R`).
 
@@ -39,7 +39,7 @@ cp examples/projects.toml examples/agents.toml ~/.config/agenthome/   # majd sze
 
 ```
 agenthome                       # TUI
-agenthome add shop/backend --type dev  # új agent a repóhoz
+agenthome add shop/backend --type dev [--name x] [--prompt "..."]   # új agent a repóhoz
 agenthome rm shop/backend/dev           # agent törlése (leállítja)
 agenthome list                          # projektek, repók, agentek állapottal, hibákkal
 agenthome start shop/backend/dev        # indítás tmuxban

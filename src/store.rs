@@ -12,6 +12,9 @@ pub struct Entry {
     pub kind: String,
     pub project: String,
     pub repo: String,
+    /// Az indításkor átadott első prompt (mint `claude "prompt"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
 }
 
 /// Hiányzó fájl = üres lista.
@@ -48,6 +51,7 @@ mod tests {
             kind: "dev".into(),
             project: "shop".into(),
             repo: "be".into(),
+            prompt: Some("asd".into()),
         };
         save(&f, std::slice::from_ref(&e)).unwrap();
         assert_eq!(load(&f).unwrap(), vec![e]);

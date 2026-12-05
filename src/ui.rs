@@ -1,6 +1,6 @@
 //! Kirajzolás.
 
-use crate::app::{App, Node};
+use crate::app::{App, Node, Step};
 use crate::config::{Agent, pretty};
 use crate::launch::State;
 use ratatui::Frame;
@@ -272,8 +272,8 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     if let Some(c) = &app.creating {
         let area = f.area();
-        let w = 44.min(area.width);
-        let h = (c.types.len() as u16 + 4).min(area.height);
+        let w = 64.min(area.width);
+        let h = (c.types.len() as u16 + 4).max(8).min(area.height);
         let r = Rect::new(
             area.x + (area.width - w) / 2,
             area.y + (area.height - h) / 2,
@@ -284,8 +284,8 @@ pub fn draw(f: &mut Frame, app: &App) {
         let block = Block::default()
             .borders(Borders::ALL)
             .title(format!(" Új agent: {} ", c.repo));
-        match &c.name {
-            None => {
+        match c.step {
+            Step::Type => {
                 let items: Vec<ListItem> =
                     c.types.iter().map(|t| ListItem::new(t.as_str())).collect();
                 let list = List::new(items)
@@ -295,15 +295,32 @@ pub fn draw(f: &mut Frame, app: &App) {
                 let mut st = ListState::default().with_selected(Some(c.sel));
                 f.render_stateful_widget(list, r, &mut st);
             }
-            Some(n) => f.render_widget(
-                Paragraph::new(vec![
-                    Line::from(format!("Típus: {}", c.types[c.sel])),
-                    Line::from(format!("Név: {n}▏")),
-                    Line::from("Enter: létrehoz, Esc: mégse".dark_gray()),
-                ])
-                .block(block),
-                r,
-            ),
+            _ => {
+                let cursor = |on: bool| if on { "▏" } else { "" };
+                f.render_widget(
+                    Paragraph::new(vec![
+                        Line::from(format!("Típus:  {}", c.types[c.sel])),
+                        Line::from(format!(
+                            "Név:    {}{}",
+                            c.name,
+                            cursor(c.step == Step::Name)
+                        )),
+                        Line::from(format!(
+                            "Prompt: {}{}",
+                            c.prompt,
+                            cursor(c.step == Step::Prompt)
+                        )),
+                        Line::from(""),
+                        Line::from(
+                            "Enter: tovább / létrehoz (a prompt lehet üres), Esc: mégse"
+                                .dark_gray(),
+                        ),
+                    ])
+                    .wrap(Wrap { trim: false })
+                    .block(block),
+                    r,
+                );
+            }
         }
     }
 }

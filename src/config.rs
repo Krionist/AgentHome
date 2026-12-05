@@ -76,6 +76,9 @@ pub struct Agent {
     pub permission_mode: Option<String>,
     #[serde(default)]
     pub extra_args: Vec<String>,
+    /// Az agent első promptja (az `agents.json`-ból).
+    #[serde(skip)]
+    pub prompt: Option<String>,
     pub editor: Option<String>,
     pub editor_gui: Option<bool>,
     /// true: csak az itt megadott MCP-k töltődnek be (`--strict-mcp-config`).
@@ -322,7 +325,13 @@ impl Config {
 
     /// Új agent a repóhoz (`projekt/repo`), a megadott típusból; név alapból a típus neve.
     /// Az `agents.json`-t írja, a `Config` nem frissül (újra kell tölteni). Visszaadja az azonosítót.
-    pub fn add_agent(&self, repo_id: &str, kind: &str, name: Option<&str>) -> Result<String> {
+    pub fn add_agent(
+        &self,
+        repo_id: &str,
+        kind: &str,
+        name: Option<&str>,
+        prompt: Option<&str>,
+    ) -> Result<String> {
         let Some((project, repo)) = repo_id.split_once('/') else {
             bail!("érvénytelen repó: {repo_id} (formátum: projekt/repo)");
         };
@@ -353,6 +362,10 @@ impl Config {
             kind: kind.into(),
             project: project.into(),
             repo: repo.into(),
+            prompt: prompt
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(String::from),
         });
         store::save(&self.state_file, &entries)?;
         Ok(format!("{repo_id}/{name}"))
@@ -441,6 +454,7 @@ fn load_repo(r: &mut Repo, project: &str, ctx: &Ctx) -> Result<()> {
         a.name = e.name.clone();
         a.id = format!("{}/{}", r.id, a.name);
         a.dir = r.path.clone();
+        a.prompt = e.prompt.clone();
         validate(&mut a, &mut seen, ctx.mcp, ctx.skills);
         r.agents.push(a);
     }
@@ -676,26 +690,35 @@ path = "nincs"
 
         let cfg = load();
         assert_eq!(
-            cfg.add_agent("shop/be", "dev", None).unwrap(),
+            cfg.add_agent("shop/be", "dev", None, None).unwrap(),
             "shop/be/dev"
         );
         assert!(
-            cfg.add_agent("shop/be", "dev", None).is_err(),
+            cfg.add_agent("shop/be", "dev", None, None).is_err(),
             "duplikált név"
         );
         assert!(
-            cfg.add_agent("shop/be", "nincs", None).is_err(),
+            cfg.add_agent("shop/be", "nincs", None, None).is_err(),
             "ismeretlen típus"
         );
         assert!(
-            cfg.add_agent("shop/xx", "dev", None).is_err(),
+            cfg.add_agent("shop/xx", "dev", None, None).is_err(),
             "ismeretlen repó"
         );
-        assert!(cfg.add_agent("shop/be", "dev", Some("bad name")).is_err());
-        cfg.add_agent("shop/be", "dev", Some("dev2")).unwrap();
+        assert!(
+            cfg.add_agent("shop/be", "dev", Some("bad name"), None)
+                .is_err()
+        );
+        cfg.add_agent("shop/be", "dev", Some("dev2"), Some(" asd "))
+            .unwrap();
 
         let cfg = load();
         assert_eq!(cfg.agents().count(), 2);
+        assert_eq!(
+            cfg.agent("shop/be/dev2").unwrap().prompt.as_deref(),
+            Some("asd")
+        );
+        assert_eq!(cfg.agent("shop/be/dev").unwrap().prompt, None);
         cfg.remove_agent("shop/be/dev").unwrap();
         let cfg = load();
         assert_eq!(cfg.agents().count(), 1);

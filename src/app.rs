@@ -21,12 +21,21 @@ pub enum Node {
 }
 
 /// Az „új agent” popup állapota: először típus, utána név.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Type,
+    Name,
+    Prompt,
+}
+
 pub struct Create {
     pub repo: String,
     pub types: Vec<String>,
     pub sel: usize,
-    /// None: típusválasztás; Some: névbevitel.
-    pub name: Option<String>,
+    pub step: Step,
+    pub name: String,
+    /// Első prompt; üres = nincs.
+    pub prompt: String,
 }
 
 pub struct App {
@@ -250,42 +259,50 @@ impl App {
 
     fn on_create_key(&mut self, mut c: Create, k: KeyEvent) {
         let len = c.types.len();
-        match &mut c.name {
-            None => match k.code {
-                KeyCode::Esc => return,
-                KeyCode::Char('j') | KeyCode::Down => c.sel = (c.sel + 1) % len,
-                KeyCode::Char('k') | KeyCode::Up => c.sel = (c.sel + len - 1) % len,
-                KeyCode::Enter => c.name = Some(c.types[c.sel].clone()),
-                _ => {}
-            },
-            Some(n) => match k.code {
-                KeyCode::Esc => return,
-                KeyCode::Char(ch) => n.push(ch),
-                KeyCode::Backspace => {
-                    n.pop();
-                }
-                KeyCode::Enter => {
-                    let r = match &self.config {
-                        Some(cfg) => cfg.add_agent(&c.repo, &c.types[c.sel], Some(n.trim())),
-                        None => Err(anyhow!("nincs betöltött konfig")),
-                    };
-                    match r {
-                        Ok(id) => {
-                            self.reload();
-                            self.refresh();
-                            self.select_id(&id);
-                            self.info(format!("'{id}' létrehozva, Enter: indítás"));
-                        }
-                        Err(e) => {
-                            // A popup nyitva marad, hogy a nevet ki lehessen javítani.
-                            self.message = Some((format!("{e:#}"), true));
-                            self.creating = Some(c);
-                        }
+        match (c.step, k.code) {
+            (_, KeyCode::Esc) => return,
+            (Step::Type, KeyCode::Char('j') | KeyCode::Down) => c.sel = (c.sel + 1) % len,
+            (Step::Type, KeyCode::Char('k') | KeyCode::Up) => c.sel = (c.sel + len - 1) % len,
+            (Step::Type, KeyCode::Enter) => {
+                c.name = c.types[c.sel].clone();
+                c.step = Step::Name;
+            }
+            (Step::Name, KeyCode::Enter) => c.step = Step::Prompt,
+            (Step::Name, KeyCode::Char(ch)) => c.name.push(ch),
+            (Step::Name, KeyCode::Backspace) => {
+                c.name.pop();
+            }
+            (Step::Prompt, KeyCode::Char(ch)) => c.prompt.push(ch),
+            (Step::Prompt, KeyCode::Backspace) => {
+                c.prompt.pop();
+            }
+            (Step::Prompt, KeyCode::Enter) => {
+                let r = match &self.config {
+                    Some(cfg) => cfg.add_agent(
+                        &c.repo,
+                        &c.types[c.sel],
+                        Some(c.name.trim()),
+                        Some(&c.prompt),
+                    ),
+                    None => Err(anyhow!("nincs betöltött konfig")),
+                };
+                match r {
+                    Ok(id) => {
+                        self.reload();
+                        self.refresh();
+                        self.select_id(&id);
+                        self.info(format!("'{id}' létrehozva, Enter: indítás"));
                     }
-                    return;
+                    Err(e) => {
+                        // A popup nyitva marad (a névhez visszalépve), hogy ki lehessen javítani.
+                        self.message = Some((format!("{e:#}"), true));
+                        c.step = Step::Name;
+                        self.creating = Some(c);
+                    }
                 }
-                _ => {}
-            },
+                return;
+            }
+            _ => {}
         }
         self.creating = Some(c);
     }
@@ -480,7 +497,9 @@ impl App {
                     repo: r.id.clone(),
                     types: c.types.iter().map(|t| t.name.clone()).collect(),
                     sel: 0,
-                    name: None,
+                    step: Step::Type,
+                    name: String::new(),
+                    prompt: String::new(),
                 });
             }
             KeyCode::Char('d') => match (node, self.selected_instance()) {

@@ -70,6 +70,9 @@ enum Cmd {
         /// Az agent neve (alapból a típus neve)
         #[arg(long)]
         name: Option<String>,
+        /// Első prompt az indításkor (mint `claude "prompt"`)
+        #[arg(long)]
+        prompt: Option<String>,
     },
     /// Agent törlése (a futó példányokat leállítja)
     Rm {
@@ -168,8 +171,13 @@ fn run_cmd(path: &Path, cmd: Cmd) -> Result<()> {
                 attach(&s)?;
             }
         }
-        Cmd::Add { repo, kind, name } => {
-            let id = cfg.add_agent(&repo, &kind, name.as_deref())?;
+        Cmd::Add {
+            repo,
+            kind,
+            name,
+            prompt,
+        } => {
+            let id = cfg.add_agent(&repo, &kind, name.as_deref(), prompt.as_deref())?;
             println!("'{id}' létrehozva (indítás: agenthome start {id})");
         }
         Cmd::Rm { name } => {

@@ -163,6 +163,11 @@ pub fn prepare_in(cfg: &Config, agent: &Agent, n: u32, dir: &Path) -> Result<Vec
     cmd.push("-n".into());
     cmd.push(agent.instance_id(n));
     cmd.extend(agent.extra_args.iter().cloned());
+    if let Some(p) = &agent.prompt {
+        // `--`: a `-`-lel kezdődő prompt se értelmeződjön kapcsolóként.
+        cmd.push("--".into());
+        cmd.push(p.clone());
+    }
     Ok(cmd)
 }
 
