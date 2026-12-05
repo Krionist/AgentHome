@@ -2,6 +2,7 @@ mod app;
 mod config;
 mod editor;
 mod launch;
+mod prefs;
 mod store;
 mod tmux;
 mod ui;
@@ -86,19 +87,33 @@ enum Cmd {
 
 fn main() {
     let cli = Cli::parse();
-    let path = cli.config.unwrap_or_else(config::default_config_path);
+    if let Some(Cmd::Hook { file }) = &cli.cmd {
+        launch::hook(file);
+        return;
+    }
+    // A broken prefs.json must not stop us: fall back to defaults and say so.
+    let (prefs, prefs_err) = match prefs::load() {
+        Ok(p) => (p, None),
+        Err(e) => (prefs::Prefs::default(), Some(format!("{e:#}"))),
+    };
+    let path = cli
+        .config
+        .or_else(|| prefs.config_path.clone())
+        .unwrap_or_else(config::default_config_path);
     let res = match cli.cmd {
-        Some(Cmd::Hook { file }) => {
-            launch::hook(&file);
-            Ok(())
-        }
+        Some(Cmd::Hook { .. }) => unreachable!("handled above"),
         None => {
             if !tmux::inside_tmux() {
                 reexec_in_tmux(&path);
             }
-            run_tui(path)
+            run_tui(path, prefs, prefs_err)
         }
-        Some(cmd) => run_cmd(&path, cmd),
+        Some(cmd) => {
+            if let Some(e) = prefs_err {
+                eprintln!("warning: {e} (using default preferences)");
+            }
+            run_cmd(&path, &prefs, cmd)
+        }
     };
     if let Err(e) = res {
         eprintln!("Error: {e:#}");
@@ -106,8 +121,13 @@ fn main() {
     }
 }
 
-fn run_cmd(path: &Path, cmd: Cmd) -> Result<()> {
-    let cfg = config::Config::load(path)?;
+fn run_cmd(path: &Path, prefs: &prefs::Prefs, cmd: Cmd) -> Result<()> {
+    let mut cfg = config::Config::load(path)?;
+    if matches!(cmd, Cmd::Start { .. } | Cmd::Spawn { .. })
+        && let Some(w) = prefs.apply(&mut cfg)
+    {
+        eprintln!("{w}");
+    }
     match cmd {
         Cmd::List => {
             let running = tmux::sessions();
@@ -165,7 +185,7 @@ fn run_cmd(path: &Path, cmd: Cmd) -> Result<()> {
             let (a, n) = cfg.instance(&name)?;
             attach(&cfg.instance_session(a, n))?
         }
-        Cmd::Hook { .. } => unreachable!("a main kezeli"),
+        Cmd::Hook { .. } => unreachable!("handled in main"),
         Cmd::Edit { name } => {
             if let Some(s) = editor::open(&cfg, cfg.agent(&name)?)? {
                 attach(&s)?;
@@ -214,9 +234,9 @@ fn attach(session: &str) -> Result<()> {
     }
 }
 
-fn run_tui(path: PathBuf) -> Result<()> {
+fn run_tui(path: PathBuf, prefs: prefs::Prefs, warning: Option<String>) -> Result<()> {
     let mut terminal = ratatui::init();
-    let mut app = app::App::new(path);
+    let mut app = app::App::new(path, prefs, warning);
     let res = (|| -> Result<()> {
         while !app.quit {
             terminal.draw(|f| ui::draw(f, &app))?;

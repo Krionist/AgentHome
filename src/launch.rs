@@ -124,7 +124,13 @@ pub fn prepare_in(cfg: &Config, agent: &Agent, n: u32, dir: &Path) -> Result<Vec
     }
     fs::create_dir_all(dir).with_context(|| format!("cannot create: {}", dir.display()))?;
 
-    let mut cmd = vec![cfg.settings.claude_bin.clone()];
+    let mut cmd: Vec<String> = if cfg.headroom {
+        ["headroom", "wrap", "claude", "--"]
+            .map(String::from)
+            .into()
+    } else {
+        vec![cfg.settings.claude_bin.clone()]
+    };
 
     let _ = fs::remove_file(dir.join("status")); // don't show stale state
     cmd.push("--settings".into());
@@ -327,10 +333,14 @@ rev = "skills/rev"
             &state_json,
             r#"[{"name":"be","type":"be","project":"p","repo":"r"}]"#,
         );
-        let cfg = Config::load_with(&base.join("projects.toml"), &state_json).unwrap();
+        let mut cfg = Config::load_with(&base.join("projects.toml"), &state_json).unwrap();
+        let state = base.join("state");
+        cfg.headroom = true;
+        let hr = prepare_in(&cfg, cfg.agent("p/r/be").unwrap(), 1, &state).unwrap();
+        assert_eq!(hr[..5], ["headroom", "wrap", "claude", "--", "--settings"]);
+        cfg.headroom = false;
         let a = cfg.agent("p/r/be").unwrap();
         assert!(a.is_valid(), "{:?}", a.errors);
-        let state = base.join("state");
         let cmd = prepare_in(&cfg, a, 1, &state).unwrap();
         assert_eq!(cmd[0], "claude");
         assert_eq!(cmd[1], "--settings");

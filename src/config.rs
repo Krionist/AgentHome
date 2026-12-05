@@ -155,6 +155,8 @@ pub struct Config {
     pub projects: Vec<Project>,
     /// The types of `agents.toml` (the `Agent` struct, without a repo yet).
     pub types: Vec<Agent>,
+    /// Launch through `headroom wrap claude --` (set from the prefs, not from the TOML).
+    pub headroom: bool,
     state_file: PathBuf,
 }
 
@@ -294,6 +296,7 @@ impl Config {
             settings: raw.settings,
             projects,
             types,
+            headroom: false,
             state_file: state_file.to_path_buf(),
         })
     }
