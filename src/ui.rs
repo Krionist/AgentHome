@@ -315,6 +315,7 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     let keys = [
         ("Tab", "next project"),
+        ("?", "help"),
         ("h/l/Space", "collapse/expand"),
         ("s", "start"),
         ("x", "stop"),
@@ -386,6 +387,68 @@ pub fn draw(f: &mut Frame, app: &App) {
                 );
             }
         }
+    }
+
+    if app.help {
+        const HELP: &[(&str, &str)] = &[
+            ("Navigation", ""),
+            ("j / k, ↓ / ↑", "move"),
+            ("Tab / Shift+Tab", "switch project tab"),
+            ("h / ←, l / →", "collapse / expand the repo"),
+            ("Space", "toggle collapse (on an agent: collapse its repo)"),
+            ("Agents", ""),
+            (
+                "Enter",
+                "agent: start (if needed) + attach; repo / Project row: open the editor",
+            ),
+            ("s", "start the agent"),
+            ("x", "stop (y/n)"),
+            ("r", "restart (re-reads the config)"),
+            ("n", "new instance of the selected agent"),
+            (
+                "a",
+                "new agent: on a repo for the repo, on the Project row for the project",
+            ),
+            ("d", "delete the agent (y/n)"),
+            ("Other", ""),
+            ("E", "edit agents.toml (then R)"),
+            ("R", "reload the config"),
+            ("S", "settings (config path, editor, headroom)"),
+            ("?", "this help"),
+            ("q / Esc", "quit (agents keep running)"),
+            (
+                "tmux",
+                "prefix ↑/↓ moves focus between the TUI and the agent pane",
+            ),
+        ];
+        let area = f.area();
+        let w = 86.min(area.width);
+        let h = (HELP.len() as u16 + 4).min(area.height);
+        let r = Rect::new(
+            area.x + (area.width - w) / 2,
+            area.y + (area.height - h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, r);
+        let mut lines: Vec<Line> = HELP
+            .iter()
+            .map(|(k, d)| {
+                if d.is_empty() {
+                    Line::from(Span::styled(*k, Style::new().bold().underlined()))
+                } else {
+                    Line::from(vec![
+                        Span::styled(format!("  {k:<18}"), Style::new().bold().fg(Color::Cyan)),
+                        Span::raw(*d),
+                    ])
+                }
+            })
+            .collect();
+        lines.push(Line::from("Press any key to close".dark_gray()));
+        f.render_widget(
+            Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" Keys ")),
+            r,
+        );
     }
 
     if let Some(m) = &app.settings {

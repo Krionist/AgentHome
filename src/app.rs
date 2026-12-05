@@ -84,6 +84,8 @@ pub struct App {
     pub prefs: Prefs,
     /// The settings popup, if open.
     pub settings: Option<SettingsMenu>,
+    /// The `?` key help popup is open.
+    pub help: bool,
     pub config_path: PathBuf,
     pub config: Option<Config>,
     pub load_error: Option<String>,
@@ -121,6 +123,7 @@ impl App {
         let mut app = App {
             prefs,
             settings: None,
+            help: false,
             config_path,
             config: None,
             load_error: None,
@@ -585,6 +588,11 @@ impl App {
             self.on_settings_key(s, k);
             return;
         }
+        if self.help {
+            // Any key closes the help.
+            self.help = false;
+            return;
+        }
         if let Some(c) = self.creating.take() {
             self.on_create_key(c, k);
             return;
@@ -807,6 +815,7 @@ impl App {
                     ))
                 }
             },
+            KeyCode::Char('?') => self.help = true,
             KeyCode::Char('S') => {
                 self.settings = Some(SettingsMenu {
                     sel: 0,
