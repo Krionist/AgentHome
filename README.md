@@ -152,7 +152,7 @@ After a new task is created, the assign popup opens right away (`Esc` leaves the
 **Archive.** A done top-level task (with subtasks: all done) can be archived; its subtasks are archived and
 restored with it (subtasks alone cannot: archive the parent). Archived tasks are hidden, the Tasks header shows
 `(N archived, v: show)`; with `v` they are listed dimmed, marked `▣` and with status `archived`. Archived tasks
-cannot be assigned and are never delivered to agents. The flag is stored as `"archived": true` in `tasks.json`.
+cannot be assigned and are never delivered to agents. Reopening a task of an archived group with `Space` (undone) unarchives the whole group (the other subtasks stay done). The flag is stored as `"archived": true` in `tasks.json`.
 
 **Assigning (`g`)** lists the project's agents (project-level and every repo's) and `+ New agent…`
 (scope, type, name). The task becomes `doing` and its text (`Task #<id>: <title>`, description, parent, and a

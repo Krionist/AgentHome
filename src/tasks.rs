@@ -284,8 +284,12 @@ pub fn archived_count(tasks: &[Task], project: &str) -> usize {
 }
 
 /// Leaf: done <-> todo. A parent's status follows its subtasks.
+/// Reopening a task of an archived group unarchives the whole group (parent and all subtasks).
 pub fn toggle_done(tasks: &mut [Task], id: u32) -> Result<()> {
     if !children(tasks, id).is_empty() {
+        if get(tasks, id).is_some_and(|t| t.archived) {
+            bail!("archived: reopen one of its subtasks, or press A to unarchive");
+        }
         bail!("status follows its subtasks");
     }
     let t = get_mut(tasks, id)?;
@@ -294,6 +298,10 @@ pub fn toggle_done(tasks: &mut [Task], id: u32) -> Result<()> {
     } else {
         Status::Done
     };
+    if t.archived && t.status != Status::Done {
+        let root = t.parent.unwrap_or(t.id);
+        set_archived(tasks, root, false);
+    }
     Ok(())
 }
 
@@ -536,6 +544,29 @@ mod tests {
         assert!(set_status(&mut v, 1, Status::Todo).is_err());
         assert_eq!(eff(&v, 1), Status::Done);
         assert_eq!(eff(&v, 4), Status::Todo);
+    }
+
+    #[test]
+    fn reopening_an_archived_task_unarchives_its_group() {
+        let mut v = sample();
+        let eff = |v: &Vec<Task>, id| effective_status(v, get(v, id).unwrap());
+        // Archived leaf: Space reopens and unarchives it.
+        set_status(&mut v, 4, Status::Done).unwrap();
+        archive(&mut v, 4).unwrap();
+        toggle_done(&mut v, 4).unwrap();
+        assert_eq!(get(&v, 4).unwrap().status, Status::Todo);
+        assert!(!get(&v, 4).unwrap().archived);
+        // Archived parent: reopening one subtask unarchives the whole group, the others stay done.
+        set_status(&mut v, 2, Status::Done).unwrap();
+        set_status(&mut v, 3, Status::Done).unwrap();
+        archive(&mut v, 1).unwrap();
+        let e = toggle_done(&mut v, 1).unwrap_err().to_string();
+        assert!(e.contains("unarchive"), "{e}");
+        toggle_done(&mut v, 2).unwrap();
+        assert!([1, 2, 3].iter().all(|&i| !get(&v, i).unwrap().archived));
+        assert_eq!(get(&v, 2).unwrap().status, Status::Todo);
+        assert_eq!(get(&v, 3).unwrap().status, Status::Done);
+        assert_eq!(eff(&v, 1), Status::Doing);
     }
 
     #[test]
