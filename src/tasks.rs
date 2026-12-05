@@ -48,6 +48,13 @@ pub struct Task {
     /// delivered it). Old entries without the field count as delivered.
     #[serde(default = "yes")]
     pub notified: bool,
+    /// Archived (top-level tasks only; its subtasks are archived with it).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub archived: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn yes() -> bool {
@@ -109,6 +116,9 @@ pub fn add(
         if p.project != project {
             bail!("parent task #{pid} belongs to another project");
         }
+        if p.archived {
+            bail!("parent task #{pid} is archived");
+        }
         if p.parent.is_some() {
             bail!("task #{pid} is a subtask: subtasks cannot have subtasks");
         }
@@ -123,6 +133,7 @@ pub fn add(
         assignee: None,
         parent,
         notified: true,
+        archived: false,
     });
     Ok(id)
 }
@@ -176,6 +187,9 @@ pub fn assign(tasks: &mut [Task], id: u32, agent: &str, notified: bool) -> Resul
         bail!("task #{id} has subtasks: assign a subtask");
     }
     let t = get_mut(tasks, id)?;
+    if t.archived {
+        bail!("task is archived");
+    }
     t.assignee = Some(agent.into());
     t.notified = notified;
     if t.status == Status::Todo {
@@ -209,6 +223,64 @@ pub fn effective_status(tasks: &[Task], t: &Task) -> Status {
     } else {
         Status::Todo
     }
+}
+
+/// Sets `archived` on a top-level task and its subtasks.
+fn set_archived(tasks: &mut [Task], id: u32, value: bool) {
+    for t in tasks
+        .iter_mut()
+        .filter(|t| t.id == id || t.parent == Some(id))
+    {
+        t.archived = value;
+    }
+}
+
+/// Archives a done top-level task together with its subtasks.
+pub fn archive(tasks: &mut [Task], id: u32) -> Result<()> {
+    let t = get(tasks, id).with_context(|| format!("no such task: #{id}"))?;
+    if t.parent.is_some() {
+        bail!("task #{id} is a subtask: archive the parent task");
+    }
+    if t.archived {
+        bail!("task #{id} is already archived");
+    }
+    if effective_status(tasks, t) != Status::Done {
+        bail!("only done tasks can be archived");
+    }
+    set_archived(tasks, id, true);
+    Ok(())
+}
+
+/// Restores an archived top-level task together with its subtasks.
+pub fn unarchive(tasks: &mut [Task], id: u32) -> Result<()> {
+    let t = get(tasks, id).with_context(|| format!("no such task: #{id}"))?;
+    if t.parent.is_some() {
+        bail!("task #{id} is a subtask: unarchive the parent task");
+    }
+    if !t.archived {
+        bail!("task #{id} is not archived");
+    }
+    set_archived(tasks, id, false);
+    Ok(())
+}
+
+/// Archives every done, not yet archived top-level task of the project; returns how many.
+pub fn archive_done(tasks: &mut [Task], project: &str) -> usize {
+    let ids: Vec<u32> = top_level(tasks, project)
+        .into_iter()
+        .filter(|t| !t.archived && effective_status(tasks, t) == Status::Done)
+        .map(|t| t.id)
+        .collect();
+    ids.iter().for_each(|&id| set_archived(tasks, id, true));
+    ids.len()
+}
+
+/// Number of archived top-level tasks of the project.
+pub fn archived_count(tasks: &[Task], project: &str) -> usize {
+    top_level(tasks, project)
+        .into_iter()
+        .filter(|t| t.archived)
+        .count()
 }
 
 /// Leaf: done <-> todo. A parent's status follows its subtasks.
@@ -246,7 +318,10 @@ pub fn pending_for<'a>(tasks: &'a [Task], agent_id: &str) -> Vec<&'a Task> {
     tasks
         .iter()
         .filter(|t| {
-            t.assignee.as_deref() == Some(agent_id) && !t.notified && t.status != Status::Done
+            t.assignee.as_deref() == Some(agent_id)
+                && !t.notified
+                && t.status != Status::Done
+                && !t.archived
         })
         .collect()
 }
@@ -312,8 +387,41 @@ pub fn cli_add(
     Ok(format!("task #{id} added"))
 }
 
-/// `agenthome task list`: one line per task, subtasks indented under their parent.
-pub fn cli_list(path: &Path, project: Option<&str>) -> Result<Vec<String>> {
+/// `agenthome task archive|unarchive <id>`: returns the confirmation.
+pub fn cli_archive(path: &Path, id: u32, restore: bool) -> Result<String> {
+    let mut v = load(path)?;
+    if restore {
+        unarchive(&mut v, id)?;
+    } else {
+        archive(&mut v, id)?;
+    }
+    save(path, &v)?;
+    Ok(format!(
+        "task #{id} {}",
+        if restore { "unarchived" } else { "archived" }
+    ))
+}
+
+/// `agenthome task archive --done [--project <p>]`: archives every done task (all projects
+/// without `project`); returns the confirmation.
+pub fn cli_archive_done(path: &Path, project: Option<&str>) -> Result<String> {
+    let mut v = load(path)?;
+    let mut names: Vec<String> = Vec::new();
+    for t in &v {
+        if project.is_none_or(|p| p == t.project) && !names.contains(&t.project) {
+            names.push(t.project.clone());
+        }
+    }
+    let n: usize = names.iter().map(|p| archive_done(&mut v, p)).sum();
+    if n > 0 {
+        save(path, &v)?;
+    }
+    Ok(format!("{n} task(s) archived"))
+}
+
+/// `agenthome task list`: one line per task, subtasks indented under their parent. Archived
+/// tasks (status shown as `archived`) are listed only with `all`.
+pub fn cli_list(path: &Path, project: Option<&str>, all: bool) -> Result<Vec<String>> {
     let v = load(path)?;
     let mut projects: Vec<&str> = Vec::new();
     for t in &v {
@@ -335,7 +443,7 @@ pub fn cli_list(path: &Path, project: Option<&str>) -> Result<Vec<String>> {
         format!(
             "{indent}#{} [{mark}] {:<5}  {}  {}{who}",
             t.id,
-            st.label(),
+            if t.archived { "archived" } else { st.label() },
             t.project,
             t.title
         )
@@ -345,7 +453,7 @@ pub fn cli_list(path: &Path, project: Option<&str>) -> Result<Vec<String>> {
         .into_iter()
         .filter(|p| project.is_none_or(|q| q == *p))
     {
-        for t in top_level(&v, p) {
+        for t in top_level(&v, p).into_iter().filter(|t| all || !t.archived) {
             out.push(line(t, ""));
             out.extend(children(&v, t.id).into_iter().map(|c| line(c, "  ")));
         }
@@ -558,7 +666,7 @@ mod tests {
     #[test]
     fn cli_add_and_list() {
         let f = temp_store("list");
-        assert!(cli_list(&f, None).unwrap().is_empty());
+        assert!(cli_list(&f, None, false).unwrap().is_empty());
         assert_eq!(cli_add(&f, "p", "Top", "", None).unwrap(), "task #1 added");
         cli_add(&f, "p", "Sub", "d", Some(1)).unwrap();
         cli_add(&f, "q", "Other", "", None).unwrap();
@@ -569,7 +677,7 @@ mod tests {
         assign(&mut v, 4, "p/dev", true).unwrap();
         save(&f, &v).unwrap();
         assert_eq!(
-            cli_list(&f, None).unwrap(),
+            cli_list(&f, None, false).unwrap(),
             [
                 "#1 [x] done   p  Top",
                 "  #2 [x] done   p  Sub",
@@ -577,8 +685,117 @@ mod tests {
                 "#3 [ ] todo   q  Other",
             ]
         );
-        assert_eq!(cli_list(&f, Some("q")).unwrap().len(), 1);
-        assert!(cli_list(&f, Some("none")).unwrap().is_empty());
+        assert_eq!(cli_list(&f, Some("q"), false).unwrap().len(), 1);
+        assert!(cli_list(&f, Some("none"), false).unwrap().is_empty());
+        std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn archive_rules() {
+        let mut v = sample();
+        let e = |r: Result<()>| r.unwrap_err().to_string();
+        assert_eq!(e(archive(&mut v, 4)), "only done tasks can be archived");
+        assert_eq!(e(archive(&mut v, 1)), "only done tasks can be archived");
+        assert!(e(archive(&mut v, 99)).contains("no such task"));
+        set_status(&mut v, 2, Status::Done).unwrap();
+        assert!(e(archive(&mut v, 2)).contains("archive the parent task"));
+        assert!(
+            e(archive(&mut v, 1)).contains("only done"),
+            "one subtask open"
+        );
+        set_status(&mut v, 3, Status::Done).unwrap();
+        archive(&mut v, 1).unwrap();
+        assert!(v.iter().filter(|t| t.id <= 3).all(|t| t.archived));
+        assert!(!get(&v, 4).unwrap().archived);
+        assert!(e(archive(&mut v, 1)).contains("already archived"));
+        assert!(e(unarchive(&mut v, 2)).contains("unarchive the parent task"));
+        assert!(e(unarchive(&mut v, 4)).contains("not archived"));
+        assert_eq!(archived_count(&v, "shop"), 1, "only top-level tasks count");
+        unarchive(&mut v, 1).unwrap();
+        assert!(v.iter().all(|t| !t.archived));
+        assert_eq!(archived_count(&v, "shop"), 0);
+    }
+
+    #[test]
+    fn archive_done_counts_and_filters_by_project() {
+        let mut v = sample();
+        add(&mut v, "other", "O", "", None).unwrap(); // 5
+        set_status(&mut v, 4, Status::Done).unwrap();
+        set_status(&mut v, 5, Status::Done).unwrap();
+        set_status(&mut v, 2, Status::Done).unwrap(); // parent 1 still open
+        assert_eq!(archive_done(&mut v, "shop"), 1);
+        assert!(get(&v, 4).unwrap().archived && !get(&v, 5).unwrap().archived);
+        assert!(!get(&v, 1).unwrap().archived);
+        assert_eq!(archive_done(&mut v, "shop"), 0, "already archived");
+        set_status(&mut v, 3, Status::Done).unwrap();
+        assert_eq!(archive_done(&mut v, "shop"), 1);
+        assert_eq!(archived_count(&v, "shop"), 2);
+        assert_eq!(archived_count(&v, "other"), 0);
+    }
+
+    #[test]
+    fn archived_tasks_are_not_assigned_or_delivered() {
+        let mut v = sample();
+        assign(&mut v, 4, "shop/dev", false).unwrap();
+        set_status(&mut v, 4, Status::Done).unwrap();
+        archive(&mut v, 4).unwrap();
+        assert_eq!(
+            assign(&mut v, 4, "shop/dev", false)
+                .unwrap_err()
+                .to_string(),
+            "task is archived"
+        );
+        get_mut(&mut v, 4).unwrap().status = Status::Doing;
+        assert!(pending_for(&v, "shop/dev").is_empty());
+    }
+
+    #[test]
+    fn archived_json_compat() {
+        let old = r#"[{"id":1,"project":"p","title":"t","status":"done"}]"#;
+        let mut v: Vec<Task> = serde_json::from_str(old).unwrap();
+        assert!(!v[0].archived);
+        assert!(!serde_json::to_string(&v).unwrap().contains("archived"));
+        v[0].archived = true;
+        assert!(
+            serde_json::to_string(&v)
+                .unwrap()
+                .contains("\"archived\":true")
+        );
+    }
+
+    #[test]
+    fn cli_archive_and_list_all() {
+        let f = temp_store("archive");
+        cli_add(&f, "p", "A", "", None).unwrap();
+        cli_add(&f, "p", "B", "", None).unwrap();
+        cli_add(&f, "q", "C", "", None).unwrap();
+        for id in [1, 3] {
+            cli_set(&f, id, Status::Done).unwrap();
+        }
+        assert!(
+            cli_archive(&f, 2, false)
+                .unwrap_err()
+                .to_string()
+                .contains("only done")
+        );
+        assert_eq!(cli_archive(&f, 1, false).unwrap(), "task #1 archived");
+        assert_eq!(cli_list(&f, None, false).unwrap().len(), 2);
+        assert_eq!(
+            cli_list(&f, None, true).unwrap(),
+            [
+                "#1 [x] archived  p  A",
+                "#2 [ ] todo   p  B",
+                "#3 [x] done   q  C"
+            ]
+        );
+        assert_eq!(cli_archive(&f, 1, true).unwrap(), "task #1 unarchived");
+        assert_eq!(
+            cli_archive_done(&f, Some("q")).unwrap(),
+            "1 task(s) archived"
+        );
+        assert_eq!(cli_archive_done(&f, None).unwrap(), "1 task(s) archived");
+        assert_eq!(cli_archive_done(&f, None).unwrap(), "0 task(s) archived");
+        assert_eq!(cli_list(&f, None, false).unwrap().len(), 1);
         std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
     }
 

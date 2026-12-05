@@ -158,16 +158,29 @@ pub fn draw(f: &mut Frame, app: &App) {
                     ])
                 }
                 Node::TasksHeader(pi) => {
-                    let none = tasks::top_level(&app.tasks, &c.projects[pi].name).is_empty();
+                    let name = &c.projects[pi].name;
+                    let none = tasks::top_level(&app.tasks, name).is_empty();
+                    let arch = tasks::archived_count(&app.tasks, name);
+                    let hint = if arch > 0 {
+                        if app.show_archived {
+                            format!("({arch} archived shown, v: hide)")
+                        } else {
+                            format!("({arch} archived, v: show)")
+                        }
+                    } else if none {
+                        "(none — press a to create)".into()
+                    } else {
+                        String::new()
+                    };
+                    let title = if arch > 0 && !app.show_archived {
+                        "  ── Tasks ──  "
+                    } else {
+                        "  ── Tasks ────────────"
+                    };
                     Row::new(vec![
                         Span::raw(""),
-                        Span::raw("  ── Tasks ────────────").dark_gray().bold(),
-                        Span::raw(if none {
-                            "(none — press a to create)"
-                        } else {
-                            ""
-                        })
-                        .dark_gray(),
+                        Span::raw(title).dark_gray().bold(),
+                        Span::raw(hint).dark_gray(),
                     ])
                 }
                 Node::Task(_, id) => match tasks::get(&app.tasks, id) {
@@ -241,6 +254,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             vec![
                 Line::from(vec!["Tasks: ".bold(), Span::raw(n.to_string())]),
                 Line::from("a: new task".dark_gray()),
+                Line::from("A: archive done tasks, v: show/hide archived".dark_gray()),
             ]
         }
         (Some(Node::Task(_, id)), Some(_)) => match tasks::get(&app.tasks, id) {
@@ -346,11 +360,16 @@ pub fn draw(f: &mut Frame, app: &App) {
         );
     }
 
-    let task_has_children = match app.selected_node() {
-        Some(Node::Task(_, id)) => !tasks::children(&app.tasks, id).is_empty(),
-        _ => false,
+    let task_info = match app.selected_node() {
+        Some(Node::Task(_, id)) => tasks::get(&app.tasks, id).map(|t| TaskInfo {
+            has_children: !tasks::children(&app.tasks, id).is_empty(),
+            done: tasks::effective_status(&app.tasks, t) == Status::Done,
+            archived: t.archived,
+            top_level: t.parent.is_none(),
+        }),
+        _ => None,
     };
-    let keys = footer_keys(app.selected_node(), task_has_children);
+    let keys = footer_keys(app.selected_node(), task_info.unwrap_or_default());
     let mut spans = vec![Span::raw(" ")];
     for (k, d) in keys {
         spans.push(Span::styled(k, Style::new().bold().fg(Color::Cyan)));
@@ -544,6 +563,11 @@ pub fn draw(f: &mut Frame, app: &App) {
             ("h / l", "task: collapse / expand its subtasks"),
             ("g", "assign the task to an agent (starts it if stopped)"),
             ("d", "delete the task with its subtasks (y/n)"),
+            (
+                "A",
+                "done top-level task: archive it (archived: restore); on the Tasks header: archive all done tasks",
+            ),
+            ("v", "show / hide archived tasks"),
             ("Other", ""),
             ("E", "edit agents.toml (then R)"),
             ("R", "reload the config"),
@@ -677,12 +701,18 @@ fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
         false if app.collapsed.contains(&format!("task:{}", t.id)) => "▸ ",
         false => "▾ ",
     };
-    let title_style = if st == Status::Done {
+    let title_style = if t.archived {
+        Style::new().fg(Color::DarkGray).add_modifier(Modifier::DIM)
+    } else if st == Status::Done {
         Style::new().fg(Color::DarkGray)
     } else {
         Style::new()
     };
-    let mut spans = vec![Span::styled(format!("{fold}{}", t.title), title_style)];
+    let arch = if t.archived { "▣ " } else { "" };
+    let mut spans = vec![Span::styled(
+        format!("{fold}{arch}{}", t.title),
+        title_style,
+    )];
     if let Some((d, n)) = tasks::progress(&app.tasks, t.id) {
         spans.push(Span::raw(format!("  {d}/{n}")).dark_gray());
     }
@@ -701,7 +731,11 @@ fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
         Cell::default(),
         Cell::default(),
         Cell::default(),
-        Span::styled(st.label(), Style::new().fg(st_color)).into(),
+        if t.archived {
+            Span::styled("archived", Style::new().fg(Color::DarkGray)).into()
+        } else {
+            Span::styled(st.label(), Style::new().fg(st_color)).into()
+        },
     ])
 }
 
@@ -724,6 +758,9 @@ fn task_details(app: &App, t: &Task) -> Vec<Line<'static>> {
         ]),
         Line::from(vec!["Status: ".bold(), Span::raw(label)]),
     ];
+    if t.archived {
+        lines.push(Line::from(vec!["Archived: ".bold(), Span::raw("yes")]));
+    }
     if let Some((d, n)) = tasks::progress(&app.tasks, t.id) {
         lines.push(Line::from(vec![
             "Progress: ".bold(),
@@ -800,8 +837,18 @@ fn info_line(app: &App, a: &Agent, n: u32, st: State) -> Cell<'static> {
     Cell::from(Line::from(spans))
 }
 
+/// What `footer_keys` needs to know about the selected task.
+#[derive(Clone, Copy, Default)]
+struct TaskInfo {
+    has_children: bool,
+    /// Effective status is done.
+    done: bool,
+    archived: bool,
+    top_level: bool,
+}
+
 /// The keys that make sense for the selected row (the footer shows only these), plus the global ones.
-fn footer_keys(node: Option<Node>, task_has_children: bool) -> Vec<(&'static str, &'static str)> {
+fn footer_keys(node: Option<Node>, task: TaskInfo) -> Vec<(&'static str, &'static str)> {
     let mut keys: Vec<(&'static str, &'static str)> = match node {
         Some(Node::Project(_)) => vec![("a", "new project agent"), ("⏎", "editor")],
         Some(Node::Repo(..)) => vec![
@@ -824,7 +871,11 @@ fn footer_keys(node: Option<Node>, task_has_children: bool) -> Vec<(&'static str
             ("r", "restart"),
             ("d", "stop"),
         ],
-        Some(Node::TasksHeader(_)) => vec![("a", "new task")],
+        Some(Node::TasksHeader(_)) => vec![
+            ("a", "new task"),
+            ("A", "archive done"),
+            ("v", "show/hide archived"),
+        ],
         Some(Node::Task(..)) => {
             let mut v = vec![
                 ("a", "new subtask"),
@@ -833,9 +884,15 @@ fn footer_keys(node: Option<Node>, task_has_children: bool) -> Vec<(&'static str
                 ("g", "assign"),
                 ("d", "delete"),
             ];
-            if task_has_children {
+            if task.has_children {
                 v.push(("h/l", "collapse/expand"));
             }
+            if task.archived && task.top_level {
+                v.push(("A", "unarchive"));
+            } else if task.done && task.top_level {
+                v.push(("A", "archive"));
+            }
+            v.push(("v", "show/hide archived"));
             v
         }
         Some(Node::ReposHeader(_)) | None => vec![],
@@ -886,23 +943,50 @@ mod tests {
 
     #[test]
     fn footer_shows_only_relevant_keys() {
-        let task = footer_keys(Some(Node::Task(0, 1)), false);
+        let task = footer_keys(Some(Node::Task(0, 1)), TaskInfo::default());
         assert!(has(&task, "g") && has(&task, "Space"));
         assert!(
             !task.iter().any(|(_, d)| d.contains("agent")),
             "no agent keys on a task"
         );
         assert!(!has(&task, "h/l"), "no collapse on a leaf task");
-        assert!(has(&footer_keys(Some(Node::Task(0, 1)), true), "h/l"));
+        assert!(!has(&task, "A"), "an open task cannot be archived");
+        let t = |done, archived, top_level| {
+            footer_keys(
+                Some(Node::Task(0, 1)),
+                TaskInfo {
+                    has_children: false,
+                    done,
+                    archived,
+                    top_level,
+                },
+            )
+        };
+        let a = |k: &[(&str, &'static str)]| k.iter().find(|(k, _)| *k == "A").map(|(_, d)| *d);
+        assert_eq!(a(&t(true, false, true)), Some("archive"));
+        assert_eq!(a(&t(true, true, true)), Some("unarchive"));
+        assert_eq!(a(&t(true, false, false)), None, "subtasks are not archived");
+        let header = footer_keys(Some(Node::TasksHeader(0)), TaskInfo::default());
+        assert!(has(&header, "A") && has(&header, "v") && has(&header, "a"));
+        assert!(has(
+            &footer_keys(
+                Some(Node::Task(0, 1)),
+                TaskInfo {
+                    has_children: true,
+                    ..Default::default()
+                }
+            ),
+            "h/l"
+        ));
 
-        let repo = footer_keys(Some(Node::Repo(0, 0)), false);
+        let repo = footer_keys(Some(Node::Repo(0, 0)), TaskInfo::default());
         assert!(has(&repo, "a") && !has(&repo, "g") && !has(&repo, "s"));
 
-        let agent = footer_keys(Some(Node::Agent(0, 0, 0)), false);
+        let agent = footer_keys(Some(Node::Agent(0, 0, 0)), TaskInfo::default());
         assert!(has(&agent, "s") && has(&agent, "x") && !has(&agent, "g"));
 
         for n in [None, Some(Node::Task(0, 1)), Some(Node::Repo(0, 0))] {
-            let k = footer_keys(n, false);
+            let k = footer_keys(n, TaskInfo::default());
             assert!(has(&k, "?") && has(&k, "q"), "global keys always shown");
         }
     }

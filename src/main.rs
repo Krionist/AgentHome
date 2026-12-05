@@ -101,7 +101,24 @@ enum TaskCmd {
         /// Only this project
         #[arg(long)]
         project: Option<String>,
+        /// Include archived tasks
+        #[arg(long)]
+        all: bool,
     },
+    /// Archive a done top-level task (with its subtasks), or all done tasks with --done
+    Archive {
+        /// Task id (not with --done)
+        #[arg(required_unless_present = "done", conflicts_with = "done")]
+        id: Option<u32>,
+        /// Archive every done task
+        #[arg(long)]
+        done: bool,
+        /// With --done: only this project (default: all projects)
+        #[arg(long, requires = "done")]
+        project: Option<String>,
+    },
+    /// Restore an archived task (with its subtasks)
+    Unarchive { id: u32 },
     /// Mark a task done
     Done { id: u32 },
     /// Mark a task doing
@@ -127,9 +144,18 @@ fn run_task(action: TaskCmd) -> Result<()> {
     use tasks::Status;
     let path = tasks::default_path();
     match action {
-        TaskCmd::List { project } => tasks::cli_list(&path, project.as_deref())?
+        TaskCmd::List { project, all } => tasks::cli_list(&path, project.as_deref(), all)?
             .iter()
             .for_each(|l| println!("{l}")),
+        TaskCmd::Archive {
+            id: Some(id),
+            done: false,
+            ..
+        } => println!("{}", tasks::cli_archive(&path, id, false)?),
+        TaskCmd::Archive { project, .. } => {
+            println!("{}", tasks::cli_archive_done(&path, project.as_deref())?)
+        }
+        TaskCmd::Unarchive { id } => println!("{}", tasks::cli_archive(&path, id, true)?),
         TaskCmd::Done { id } => println!("{}", tasks::cli_set(&path, id, Status::Done)?),
         TaskCmd::Doing { id } => println!("{}", tasks::cli_set(&path, id, Status::Doing)?),
         TaskCmd::Todo { id } => println!("{}", tasks::cli_set(&path, id, Status::Todo)?),

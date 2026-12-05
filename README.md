@@ -144,8 +144,15 @@ shows `#<id>` for its unfinished assigned task.
 | `h` / `l` | Collapse / expand the subtasks |
 | `g` | Assign to an agent |
 | `d` | Delete with its subtasks (y/n) |
+| `A` | Archive a done top-level task (archived: restore it); on the Tasks header: archive all done tasks of the project |
+| `v` | Show / hide archived tasks |
 
 After a new task is created, the assign popup opens right away (`Esc` leaves the task unassigned).
+
+**Archive.** A done top-level task (with subtasks: all done) can be archived; its subtasks are archived and
+restored with it (subtasks alone cannot: archive the parent). Archived tasks are hidden, the Tasks header shows
+`(N archived, v: show)`; with `v` they are listed dimmed, marked `▣` and with status `archived`. Archived tasks
+cannot be assigned and are never delivered to agents. The flag is stored as `"archived": true` in `tasks.json`.
 
 **Assigning (`g`)** lists the project's agents (project-level and every repo's) and `+ New agent…`
 (scope, type, name). The task becomes `doing` and its text (`Task #<id>: <title>`, description, parent, and a
@@ -159,7 +166,10 @@ request to report the result) is the agent's first prompt:
 **CLI (`agenthome task`)** works on `tasks.json` only (it does not read the config), so agents can use it:
 
 ```
-agenthome task list [--project <name>]     # #id [x|~| ] status  project  title  (assignee); subtasks indented
+agenthome task list [--project <name>] [--all]  # #id [x|~| ] status  project  title  (assignee); subtasks indented; --all: with archived
+agenthome task archive <id>                # a done top-level task (and its subtasks)
+agenthome task archive --done [--project <name>]  # every done task (all projects without --project)
+agenthome task unarchive <id>
 agenthome task done|doing|todo <id>        # a task with subtasks: error, its status follows its subtasks
 agenthome task show <id>                   # the task text (title, description, parent, how to finish)
 agenthome task add <project> <title> [--description <text>] [--parent <id>]

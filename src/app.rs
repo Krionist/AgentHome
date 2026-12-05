@@ -169,6 +169,8 @@ pub struct App {
     tasks_mtime: Option<SystemTime>,
     /// Collapsed repos (`project/repo`).
     pub collapsed: HashSet<String>,
+    /// Archived tasks are listed (not persisted).
+    pub show_archived: bool,
     pub quit: bool,
     /// Set when a tmux session must be entered (outside tmux the main loop handles it).
     pub pending_attach: Option<String>,
@@ -234,6 +236,7 @@ impl App {
             tasks_path,
             tasks_mtime: None,
             collapsed: HashSet::new(),
+            show_archived: false,
             quit: false,
             pending_attach: None,
             viewer: None,
@@ -275,7 +278,10 @@ impl App {
             }
         }
         v.push(Node::TasksHeader(pi));
-        for t in tasks::top_level(&self.tasks, &p.name) {
+        for t in tasks::top_level(&self.tasks, &p.name)
+            .into_iter()
+            .filter(|t| self.show_archived || !t.archived)
+        {
             v.push(Node::Task(pi, t.id));
             if !self.collapsed.contains(&task_key(t.id)) {
                 v.extend(
@@ -591,6 +597,42 @@ impl App {
             _ => {}
         }
         self.creating = Some(c);
+    }
+
+    /// `A` on the Tasks header: archive all done tasks of the project; on a task: archive it
+    /// (or restore it if archived).
+    fn archive_key(&mut self, node: Option<Node>) {
+        let r = match node {
+            Some(Node::TasksHeader(pi)) => {
+                let Some(name) = self.config.as_ref().map(|c| c.projects[pi].name.clone()) else {
+                    return;
+                };
+                self.change_tasks(|t| Ok(tasks::archive_done(t, &name)))
+                    .map(|n| match n {
+                        0 => "No done tasks to archive".to_string(),
+                        n => format!("Archived {n} task(s)"),
+                    })
+            }
+            Some(Node::Task(_, id)) => {
+                let Some(archived) = tasks::get(&self.tasks, id).map(|t| t.archived) else {
+                    return;
+                };
+                self.change_tasks(|t| match archived {
+                    true => tasks::unarchive(t, id),
+                    false => tasks::archive(t, id),
+                })
+                .map(|()| match archived {
+                    true => format!("Task #{id} unarchived"),
+                    false => format!("Task #{id} archived"),
+                })
+            }
+            _ => return,
+        };
+        match r {
+            Ok(m) => self.info(m),
+            Err(e) => self.message = Some((format!("{e:#}"), true)),
+        }
+        self.clamp_selected();
     }
 
     /// `a` on the Tasks header (new top-level task) or a task (new subtask / sibling subtask).
@@ -1240,6 +1282,19 @@ impl App {
             KeyCode::Char('a') if matches!(node, Some(Node::TasksHeader(_) | Node::Task(..))) => {
                 self.new_task(node);
             }
+            KeyCode::Char('v') if matches!(node, Some(Node::TasksHeader(_) | Node::Task(..))) => {
+                self.show_archived = !self.show_archived;
+                self.clamp_selected();
+                let what = if self.show_archived {
+                    "shown"
+                } else {
+                    "hidden"
+                };
+                self.info(format!("Archived tasks {what}"));
+            }
+            KeyCode::Char('A') if matches!(node, Some(Node::TasksHeader(_) | Node::Task(..))) => {
+                self.archive_key(node);
+            }
             KeyCode::Char('g') => match node {
                 Some(Node::Task(_, id)) => self.open_assign(id, false),
                 _ => self.message = Some(("Select a task".into(), true)),
@@ -1466,6 +1521,69 @@ mod task_tests {
         assert_eq!(app.selected_node(), Some(Node::Task(0, p)));
         press(&mut app, KeyCode::Char('l'));
         assert_eq!(app.rows()[3..], tail);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn archive_keys_and_show_archived() {
+        let (mut app, base) = app("archive");
+        let mut t = Vec::new();
+        let p = tasks::add(&mut t, "shop", "P", "", None).unwrap(); // 1
+        let s = tasks::add(&mut t, "shop", "S", "", Some(p)).unwrap(); // 2
+        let solo = tasks::add(&mut t, "shop", "Solo", "", None).unwrap(); // 3
+        let open = tasks::add(&mut t, "shop", "Open", "", None).unwrap(); // 4
+        tasks::add(&mut t, "shop", "S2", "", Some(p)).unwrap(); // 5
+        tasks::set_status(&mut t, s, tasks::Status::Done).unwrap();
+        tasks::set_status(&mut t, solo, tasks::Status::Done).unwrap();
+        tasks::save(&app.tasks_path, &t).unwrap();
+        app.tasks = t;
+        let ids = |a: &App| {
+            a.rows()
+                .iter()
+                .filter_map(|n| match n {
+                    Node::Task(_, id) => Some(*id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&app), [1, 2, 5, 3, 4]);
+        // Not done / subtask: error, nothing changes.
+        for id in [open, s] {
+            app.select(Node::Task(0, id));
+            press(&mut app, KeyCode::Char('A'));
+            assert!(app.message.as_ref().unwrap().1);
+        }
+        assert_eq!(tasks::archived_count(&app.tasks, "shop"), 0);
+        // Archive a done task: it disappears (selection stays valid).
+        app.select(Node::Task(0, solo));
+        press(&mut app, KeyCode::Char('A'));
+        assert_eq!(ids(&app), [1, 2, 5, 4]);
+        assert!(app.selected < app.rows().len());
+        assert_eq!(tasks::load(&app.tasks_path).unwrap(), app.tasks);
+        // `v` shows it; `A` on it restores it.
+        press(&mut app, KeyCode::Char('v'));
+        assert!(app.show_archived);
+        assert_eq!(ids(&app), [1, 2, 5, 3, 4]);
+        app.select(Node::Task(0, solo));
+        press(&mut app, KeyCode::Char('A'));
+        assert_eq!(tasks::archived_count(&app.tasks, "shop"), 0);
+        // `A` on the header archives all done top-level tasks (the parent is not done).
+        app.select(Node::TasksHeader(0));
+        press(&mut app, KeyCode::Char('A'));
+        assert_eq!(app.message.as_ref().unwrap().0, "Archived 1 task(s)");
+        press(&mut app, KeyCode::Char('A'));
+        assert_eq!(app.message.as_ref().unwrap().0, "No done tasks to archive");
+        press(&mut app, KeyCode::Char('v'));
+        assert_eq!(ids(&app), [1, 2, 5, 4]);
+        // Hidden archived subtree: parent + children go together.
+        app.select(Node::Task(0, 5));
+        press(&mut app, KeyCode::Char(' '));
+        app.select(Node::Task(0, 1));
+        press(&mut app, KeyCode::Char('A'));
+        assert_eq!(ids(&app), [4]);
+        press(&mut app, KeyCode::Char('v'));
+        assert_eq!(ids(&app), [1, 2, 5, 3, 4]);
+        assert_eq!(tasks::archived_count(&app.tasks, "shop"), 2);
         std::fs::remove_dir_all(&base).unwrap();
     }
 
