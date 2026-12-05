@@ -1,0 +1,4 @@
+# Predefined prompts: `P` in the TUI sends one to the selected running agent.
+[[prompt]]
+name = "review"
+text = "Review your changes and fix any problems."

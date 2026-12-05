@@ -1,6 +1,6 @@
 //! TUI state and key handling.
 
-use crate::config::{self, Agent, Config, Settings, types_path};
+use crate::config::{self, Agent, Config, Prompt, Settings, prompts_path, types_path};
 use crate::prefs::{self, OpenMode, Prefs};
 use crate::tasks::{self, DayGroup, Priority, Status, Task};
 use crate::{editor, launch, tmux, worktree};
@@ -183,6 +183,8 @@ pub struct App {
     pub help: bool,
     /// The config file menu (`C`): selected row of `config_files()`.
     pub config_menu: Option<usize>,
+    /// The predefined prompts popup (`P`): the prompts and the selected row.
+    pub prompt_menu: Option<(Vec<Prompt>, usize)>,
     pub config_path: PathBuf,
     pub config: Option<Config>,
     pub load_error: Option<String>,
@@ -312,6 +314,7 @@ impl App {
             settings: None,
             help: false,
             config_menu: None,
+            prompt_menu: None,
             config_path,
             config: None,
             load_error: None,
@@ -570,11 +573,12 @@ impl App {
             .is_some_and(|c| self.running.contains(&c.instance_session(agent, n)))
     }
 
-    /// Config files the `C` menu offers: (label, path) of projects.toml, agents.toml, each project.toml.
+    /// Config files the `C` menu offers: (label, path) of projects.toml, agents.toml, prompts.toml, each project.toml.
     pub fn config_files(&self) -> Vec<(String, PathBuf)> {
         let mut v = vec![
             ("projects".to_string(), self.config_path.clone()),
             ("types".to_string(), types_path(&self.config_path)),
+            ("prompts".to_string(), prompts_path(&self.config_path)),
         ];
         let projects = self.config.iter().flat_map(|c| &c.projects);
         v.extend(projects.map(|p| (p.name.clone(), p.file.clone())));
@@ -1691,6 +1695,33 @@ impl App {
         }
     }
 
+    /// `P`: lists the predefined prompts; Enter types the selected one into the selected agent.
+    fn on_prompt_menu_key(&mut self, (prompts, sel): (Vec<Prompt>, usize), k: KeyEvent) {
+        let n = prompts.len();
+        match k.code {
+            KeyCode::Esc => {}
+            KeyCode::Char('j') | KeyCode::Down => self.prompt_menu = Some((prompts, (sel + 1) % n)),
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.prompt_menu = Some((prompts, (sel + n - 1) % n));
+            }
+            KeyCode::Enter => {
+                let sent = match (&self.config, self.selected_instance()) {
+                    (Some(c), Some((a, i))) if self.is_running(a, i) => {
+                        tmux::send_line(&c.instance_session(a, i), &prompts[sel].text).map(|()| {
+                            format!("Sent '{}' to {}", prompts[sel].name, a.instance_id(i))
+                        })
+                    }
+                    _ => Err(anyhow!("select a running agent to send the prompt to")),
+                };
+                match sent {
+                    Ok(m) => self.info(&m),
+                    Err(e) => self.message = Some((format!("{e:#}"), true)),
+                }
+            }
+            _ => self.prompt_menu = Some((prompts, sel)),
+        }
+    }
+
     fn on_settings_key(&mut self, mut s: SettingsMenu, k: KeyEvent) {
         if let Some(mut text) = s.editing.take() {
             match k.code {
@@ -1852,6 +1883,10 @@ impl App {
         }
         if let Some(sel) = self.config_menu.take() {
             self.on_config_menu_key(sel, k);
+            return;
+        }
+        if let Some(m) = self.prompt_menu.take() {
+            self.on_prompt_menu_key(m, k);
             return;
         }
         if self.help {
@@ -2298,6 +2333,13 @@ impl App {
                 });
             }
             KeyCode::Char('C') => self.config_menu = Some(0),
+            KeyCode::Char('P') => match config::load_prompts(&prompts_path(&self.config_path)) {
+                Ok(p) if p.is_empty() => {
+                    self.info("No prompts: add [[prompt]] name/text in prompts.toml (C)")
+                }
+                Ok(p) => self.prompt_menu = Some((p, 0)),
+                Err(e) => self.message = Some((format!("{e:#}"), true)),
+            },
             KeyCode::Char('E') => {
                 let settings = self
                     .config
@@ -2985,12 +3027,12 @@ mod task_tests {
     fn config_menu_lists_files_moves_and_reloads_on_save() {
         let (mut app, base) = app("cfgmenu");
         let names: Vec<_> = app.config_files().into_iter().map(|(l, _)| l).collect();
-        assert_eq!(names, ["projects", "types", "shop"]);
-        assert_eq!(app.config_files()[2].1, base.join("shop.toml"));
+        assert_eq!(names, ["projects", "types", "prompts", "shop"]);
+        assert_eq!(app.config_files()[3].1, base.join("shop.toml"));
         press(&mut app, KeyCode::Char('C'));
         assert_eq!(app.config_menu, Some(0));
         press(&mut app, KeyCode::Char('k')); // wraps
-        assert_eq!(app.config_menu, Some(2));
+        assert_eq!(app.config_menu, Some(3));
         press(&mut app, KeyCode::Down);
         assert_eq!(app.config_menu, Some(0));
         press(&mut app, KeyCode::Esc);
@@ -3008,6 +3050,24 @@ mod task_tests {
             app.message.as_ref().unwrap().0,
             "Config file changed, reloaded"
         );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn prompt_menu_opens_from_prompts_toml_and_needs_a_running_agent() {
+        let (mut app, base) = app("prompts");
+        press(&mut app, KeyCode::Char('P'));
+        assert!(app.prompt_menu.is_none()); // no file: just a hint
+        config::write(
+            &base.join("prompts.toml"),
+            "[[prompt]]\nname = \"a\"\ntext = \"x\"\n[[prompt]]\nname = \"b\"\ntext = \"y\"\n",
+        );
+        press(&mut app, KeyCode::Char('P'));
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.prompt_menu.as_ref().unwrap().1, 1);
+        press(&mut app, KeyCode::Enter); // nothing running selected
+        assert!(app.message.as_ref().unwrap().1);
+        assert!(app.prompt_menu.is_none());
         std::fs::remove_dir_all(&base).unwrap();
     }
 

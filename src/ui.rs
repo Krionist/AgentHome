@@ -819,6 +819,10 @@ pub fn draw(f: &mut Frame, app: &App) {
             ("Other", ""),
             ("E", "edit agents.toml (then R)"),
             (
+                "p",
+                "predefined prompts (prompts.toml): Enter sends one to the selected running agent",
+            ),
+            (
                 "C",
                 "config file menu: pick a toml to edit (j/k, Enter; reloads when saved)",
             ),
@@ -910,6 +914,36 @@ pub fn draw(f: &mut Frame, app: &App) {
                     .borders(Borders::ALL)
                     .title(" Config files "),
             ),
+            r,
+        );
+    }
+
+    if let Some((prompts, sel)) = &app.prompt_menu {
+        let area = f.area();
+        let w = 72.min(area.width);
+        let h = (prompts.len() as u16 + 4).min(area.height);
+        let r = Rect::new(
+            area.x + (area.width - w) / 2,
+            area.y + (area.height - h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, r);
+        let hl = Style::new().add_modifier(Modifier::REVERSED);
+        let mut lines: Vec<Line> = prompts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let l = Line::from(format!("{}: {}", p.name, p.text.replace('\n', " ")));
+                if i == *sel { l.patch_style(hl) } else { l }
+            })
+            .collect();
+        lines.push(Line::from(""));
+        lines.push(Line::from(
+            "j/k: move, Enter: send to the selected agent, Esc: cancel".dark_gray(),
+        ));
+        f.render_widget(
+            Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" Prompts ")),
             r,
         );
     }

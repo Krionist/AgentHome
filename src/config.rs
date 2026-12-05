@@ -605,6 +605,33 @@ pub fn types_path(config: &Path) -> PathBuf {
     parent(config).join("agents.toml")
 }
 
+/// The predefined prompts file: next to `projects.toml`.
+pub fn prompts_path(config: &Path) -> PathBuf {
+    parent(config).join("prompts.toml")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prompt {
+    pub name: String,
+    pub text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PromptsFile {
+    #[serde(default, rename = "prompt")]
+    prompts: Vec<Prompt>,
+}
+
+/// `[[prompt]]` entries (name + text) of `prompts.toml`; a missing file means none.
+pub fn load_prompts(path: &Path) -> Result<Vec<Prompt>> {
+    if !path.exists() {
+        return Ok(vec![]);
+    }
+    Ok(read_toml::<PromptsFile>(path)?.prompts)
+}
+
 #[cfg(test)]
 thread_local! {
     /// Per-thread state dir for tests (tests run in parallel, so no env var).
@@ -632,6 +659,18 @@ pub fn write(path: &Path, text: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prompts_file_parses() {
+        let f = std::env::temp_dir().join(format!("agenthome-prompts-{}.toml", std::process::id()));
+        assert!(super::load_prompts(&f).unwrap().is_empty());
+        super::write(&f, "[[prompt]]\nname = \"a\"\ntext = \"do x\"\n");
+        let p = super::load_prompts(&f).unwrap();
+        assert_eq!((p[0].name.as_str(), p[0].text.as_str()), ("a", "do x"));
+        super::write(&f, "[[prompt]]\nname = \"a\"\n");
+        assert!(super::load_prompts(&f).is_err());
+        std::fs::remove_file(&f).unwrap();
+    }
+
     use super::*;
 
     fn tmp(tag: &str) -> PathBuf {
