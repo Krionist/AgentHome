@@ -45,6 +45,22 @@ enum Cmd {
     Attach { name: String },
     /// Editor megnyitása az agent munkamappájában
     Edit { name: String },
+    /// Új agent egy repóhoz, egy típusból (típusok: agents.toml)
+    Add {
+        /// projekt/repo
+        repo: String,
+        /// Az agents.toml típusának neve
+        #[arg(long = "type")]
+        kind: String,
+        /// Az agent neve (alapból a típus neve)
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Agent törlése (a futó példányokat leállítja)
+    Rm {
+        /// projekt/repo/agent
+        name: String,
+    },
 }
 
 fn main() {
@@ -109,6 +125,15 @@ fn run_cmd(path: &Path, cmd: Cmd) -> Result<()> {
             if let Some(s) = editor::open(&cfg, cfg.agent(&name)?)? {
                 attach(&s)?;
             }
+        Cmd::Add { repo, kind, name } => {
+            let id = cfg.add_agent(&repo, &kind, name.as_deref())?;
+            println!("'{id}' létrehozva (indítás: agenthome start {id})");
+        }
+        Cmd::Rm { name } => {
+            launch::stop_all(&cfg, cfg.agent(&name)?)?;
+            cfg.remove_agent(&name)?;
+            println!("'{name}' törölve");
+        }
         }
     }
     Ok(())

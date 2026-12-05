@@ -98,6 +98,17 @@ pub fn stop(cfg: &Config, agent: &Agent, n: u32) -> Result<()> {
     tmux::kill_session(&session)
 }
 
+/// Leállítja az agent összes futó példányát (az 1. és a ~N-eket); ha nem fut egy sem, nem hiba.
+pub fn stop_all(cfg: &Config, agent: &Agent) -> Result<()> {
+    let extra = extra_instances(cfg, agent, &tmux::sessions());
+    for n in std::iter::once(1).chain(extra) {
+        if tmux::has_session(&cfg.instance_session(agent, n)) {
+            stop(cfg, agent, n)?;
+        }
+    }
+    Ok(())
+}
+
 /// Legenerálja a példány fájljait a state mappába, és visszaadja a teljes parancsot (program + argumentumok).
 pub fn prepare(cfg: &Config, agent: &Agent, n: u32) -> Result<Vec<String>> {
     prepare_in(cfg, agent, n, &agent_dir(agent, n))
