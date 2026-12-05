@@ -88,6 +88,9 @@ Attaching:
 - **Editor command**: editor used by `Enter` on a repo and `E`. Overrides `[settings] editor` of `projects.toml`
   (default `nvim`); the first word must be on `PATH` or an existing executable, otherwise it is not saved.
   Empty input restores the `projects.toml` value. Applies immediately.
+- **Markdown viewer**: opens a task's result (`o` on a task). Empty = automatic: the first of `glow`, `mdcat`,
+  `bat`, `less` found on `PATH`. Same validation as the editor command; applies immediately; stored as `viewer`
+  in `prefs.json` (left out when unset). See Tasks below.
 
 Headroom applies to agents started afterwards; running agents are not touched.
 
@@ -130,17 +133,20 @@ calling agent wrote. Claude Code asks you to approve the tool calls themselves.
 Each project tab has a third section, `── Tasks ──`, below the project agents and the repos. Tasks live in
 `~/.local/state/agenthome/tasks.json` (`$XDG_STATE_HOME`); the TUI reloads the file when it changes.
 
-A task has a title, an optional description and a status (todo / doing / done). A top-level task can have
-subtasks (two levels at most). A task with subtasks shows `done/total` and its status follows its subtasks
-(done when all are done, doing when some are started); only leaf tasks are toggled or assigned.
-Marks: `[ ]` todo, `[~]` doing, `[x]` done; the assignee is shown dimmed after the title, and an agent's row
+A task has a title, an optional description and a status (todo / doing / review / done). A top-level task can
+have subtasks (two levels at most). A task with subtasks shows `done/total` (only done subtasks count) and its
+status follows its subtasks (any doing: doing; else any in review: review; else all done: done; some done:
+doing); only leaf tasks are toggled or assigned.
+Marks: `[ ]` todo, `[~]` doing, `[?]` review (magenta), `[x]` done; the assignee is shown dimmed after the title, and an agent's row
 shows `#<id>` for its unfinished assigned task.
 
 | Key (on a task row) | Action |
 |---|---|
 | `a` | New subtask (on a subtask: a sibling); on the Tasks header: new top-level task for today; on a day group header: new top-level task on that day (Overdue: today, No date: no day). Title, then description (optional) |
 | `Enter` | Edit title and description |
-| `Space` | Toggle done (leaf tasks) |
+| `Space` | Toggle done (leaf tasks); a task in review: approve it (done) |
+| `b` | Send a task in review or done back to its agent (doing again, see Review below) |
+| `o` | Open the task's Markdown result in the viewer (`Task #<id> has no result yet` if there is none) |
 | `h` / `l` | Collapse / expand the subtasks |
 | `g` | Assign to an agent |
 | `d` | Delete with its subtasks (y/n) |
@@ -178,7 +184,7 @@ If several agents worked on a task, their active times add up, so it can exceed 
 
 It is measured by the agent's hooks (also with the TUI closed): every hook event writes `clock.json`
 (`{"state", "ts"}`) next to the agent's `status` file and credits the time since the previous event to the agent's
-open (not done, not archived) tasks. The 1st instance only (`~N` instances are not tracked). Time before a task's
+`doing` (not archived) tasks. The 1st instance only (`~N` instances are not tracked). Time before a task's
 assignment is not counted, and a gap between two events is capped at 30 minutes (a crashed agent does not collect
 time). The running, not yet closed stretch is only written at the next hook event. Agents started before this
 feature have no such hooks: restart them. The numbers are stored as `assigned_at`, `done_at` (unix seconds),
@@ -186,6 +192,35 @@ feature have no such hooks: restart them. The numbers are stored as `assigned_at
 `tasks.json` at the same moment can lose one update (no locking).
 
 After a new task is created, the assign popup opens right away (`Esc` leaves the task unassigned).
+
+**Review.** An assigned agent does not tick its task off: it submits a result and the task goes to `review`
+(`[?]`); you read it (`o`) and either approve it with `Space` (done) or send it back with `b`.
+
+- The agent's prompt ends with: do NOT mark the task done yourself, submit a short Markdown summary (what you
+  did, what to check, commits/files) with `agenthome task result <id> <<'EOF' ... EOF`. That command reads
+  Markdown from stdin (a terminal is refused), adds a `# Result of task #<id>: <title>` heading unless the
+  text starts with `#`, **overwrites** an older result (so an agent can resubmit), and sets the task to `review`
+  (only a todo/doing/review leaf task that is not archived; `done_at` is not set). It prints
+  `task #<id> result saved, moved to review`. `agenthome task done <id>` still works as before.
+- The result lives in `~/.local/state/agenthome/tasks/<id>.md` (`$XDG_STATE_HOME`; a missing file just means
+  no result). A task with a result shows a dim `▤` after its title, the details panel shows `Result: <path>`,
+  and `agenthome task show <id>` prints `Result: <path>` (not part of the agent's prompt).
+- `b` (send back): the task becomes `doing` again, `done_at` is cleared and it is marked "sent back" (`sent_back`
+  in `tasks.json`, left out when false). If its agent is running it is told exactly like on assigning: the hook
+  adds `This task was sent back for rework. Read your previous result with agenthome task show <id> ...` to the
+  task text (then the flag is cleared), and an `idle`/`done` agent also gets the line
+  `task #<id> was sent back for rework: <title>. Run agenthome task show <id> ...` typed into its tmux session
+  (a `working`/`blocked` agent only gets the hook text). Without an assignee or a running agent only the status
+  changes (`Task #<id> sent back (no running agent to notify)`). A task with subtasks: use a subtask.
+- Time tracking only counts `doing`: time in `review` is not credited to `active`/`waiting` (it still shows in `elapsed`).
+
+**Result viewer (`o`).** Terminal viewers run in their own tmux session `<prefix>-view-<id>` (shown in the bottom
+pane like the editor; the session ends when you quit the viewer with `q`): `glow -p <file>`, `mdcat -p <file>`,
+`bat --paging=always -l md <file>`, `less <file>`. Without the **Markdown viewer** setting (`S`) the first
+installed one in this order is used. A configured command is run as its words plus the file (a bare `glow`,
+`mdcat`, `bat` or `less` gets the switches above). GUI viewers (`typora`, `marktext`, `xdg-open`, `open`,
+`apostrophe`, `ghostwriter`, and the GUI editors) start on their own (`Opened in <viewer>`). With none installed:
+`No Markdown viewer found: set one in the settings (S)`.
 
 **Archive.** A done top-level task (with subtasks: all done) can be archived; its subtasks are archived and
 restored with it (subtasks alone cannot: archive the parent). Archived tasks are hidden, the Tasks header shows
@@ -204,20 +239,21 @@ request to report the result) is the agent's first prompt:
 **CLI (`agenthome task`)** works on `tasks.json` only (it does not read the config), so agents can use it:
 
 ```
-agenthome task list [--project <name>] [--all]  # grouped by day (header line per group); #id [x|~| ] status  project  !!! title  (assignee); subtasks indented; --all: with archived
+agenthome task list [--project <name>] [--all]  # grouped by day (header line per group); #id [x|~|?| ] status  project  !!! title  (assignee); subtasks indented; --all: with archived
 agenthome task archive <id>                # a done top-level task (and its subtasks)
 agenthome task archive --done [--project <name>]  # every done task (all projects without --project)
 agenthome task unarchive <id>
 agenthome task done|doing|todo <id>        # a task with subtasks: error, its status follows its subtasks
-agenthome task show <id>                   # the task text (title, description, parent, how to finish)
+agenthome task show <id>                   # the task text (title, description, parent, how to finish), time and the result file
+agenthome task result <id> <<'EOF' ... EOF # submit the Markdown result (stdin) and move the task to review
 agenthome task add <project> <title> [--description <text>] [--parent <id>] [--day <day>] [--priority <none|low|med|high>]  # day: today by default, ignored for subtasks
 agenthome task move <id> <day>             # today, tomorrow, YYYY-MM-DD, MM-DD, +N, -N, mon..sun, none (top-level tasks)
 agenthome task today <id>
 agenthome task priority <id> <none|low|med|high>
 ```
 
-An assigned agent's prompt tells it to run `agenthome task done <id>` when finished, so it ticks the task off
-itself (the TUI reloads the file). `Bash(agenthome task:*)` is pre-approved in the generated agent settings, so
+An assigned agent's prompt tells it to run `agenthome task result <id>` with a Markdown summary when finished
+(see Review above), so the task goes to review and you approve it (the TUI reloads the file). `Bash(agenthome task:*)` is pre-approved in the generated agent settings, so
 no confirmation is needed; `agenthome` must be on the `PATH` in the agent's environment.
 
 **Delivery to a running agent.** The task is stored as not yet delivered. The agent's hook (`UserPromptSubmit`

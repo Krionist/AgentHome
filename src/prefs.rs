@@ -15,6 +15,9 @@ pub struct Prefs {
     pub headroom: bool,
     /// Overrides `[settings] editor` of `projects.toml`.
     pub editor: Option<String>,
+    /// Markdown viewer command for task results; unset: the first of glow, mdcat, bat, less on `PATH`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub viewer: Option<String>,
 }
 
 pub const HEADROOM_MISSING: &str = "headroom not found, starting plain claude";
@@ -88,6 +91,15 @@ pub fn command_exists(cmd: &str, dirs: impl IntoIterator<Item = PathBuf>) -> boo
 
 /// Checks an editor command typed in the settings: non-blank, runnable (uses `PATH`).
 pub fn validate_editor(input: &str) -> Result<(), String> {
+    validate_command(input, "editor")
+}
+
+/// Same for the Markdown viewer command.
+pub fn validate_viewer(input: &str) -> Result<(), String> {
+    validate_command(input, "viewer")
+}
+
+fn validate_command(input: &str, what: &str) -> Result<(), String> {
     if input.is_empty() {
         return Ok(());
     }
@@ -96,10 +108,28 @@ pub fn validate_editor(input: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "editor not found: {}",
+            "{what} not found: {}",
             input.split_whitespace().next().unwrap_or("")
         ))
     }
+}
+
+/// Viewers tried, in this order, when none is configured.
+pub const AUTO_VIEWERS: [&str; 4] = ["glow", "mdcat", "bat", "less"];
+
+/// The viewer command: the configured one (if not blank), else the first of `AUTO_VIEWERS` found in `dirs`.
+pub fn pick_viewer(
+    configured: Option<&str>,
+    dirs: impl IntoIterator<Item = PathBuf>,
+) -> Option<String> {
+    if let Some(c) = configured.map(str::trim).filter(|c| !c.is_empty()) {
+        return Some(c.to_string());
+    }
+    let dirs: Vec<PathBuf> = dirs.into_iter().collect();
+    AUTO_VIEWERS
+        .into_iter()
+        .find(|v| in_dirs(v, dirs.iter().cloned()))
+        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -120,6 +150,7 @@ mod tests {
             config_path: Some("/x/projects.toml".into()),
             headroom: true,
             editor: Some("hx -w".into()),
+            viewer: Some("glow -p".into()),
         };
         p.save_to(&f).unwrap();
         assert_eq!(load_from(&f).unwrap(), p);
@@ -135,6 +166,9 @@ mod tests {
             old.headroom && old.editor.is_none(),
             "old file without editor"
         );
+        assert!(old.viewer.is_none(), "old file without viewer");
+        let json = serde_json::to_string(&Prefs::default()).unwrap();
+        assert!(!json.contains("viewer"), "None is not written: {json}");
         std::fs::write(&f, "not json").unwrap();
         assert!(load_from(&f).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
@@ -153,6 +187,38 @@ mod tests {
             "headroom",
             [PathBuf::from("/nonexistent"), dir.clone()]
         ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn viewer_choice_auto_order_and_configured_wins() {
+        let dir = std::env::temp_dir().join(format!("agenthome-view-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = || [dir.clone()];
+        let add = |name: &str| {
+            let bin = dir.join(name);
+            std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        assert_eq!(pick_viewer(None, d()), None, "nothing installed");
+        // Not an automatic viewer: ignored.
+        add("typora");
+        assert_eq!(pick_viewer(Some("  "), d()), None);
+        for (name, want) in [
+            ("less", "less"),
+            ("bat", "bat"),
+            ("mdcat", "mdcat"),
+            ("glow", "glow"),
+        ] {
+            add(name);
+            assert_eq!(pick_viewer(None, d()).as_deref(), Some(want));
+        }
+        // A configured command wins (even over an installed glow), blank counts as unset.
+        assert_eq!(
+            pick_viewer(Some(" typora --x "), d()).as_deref(),
+            Some("typora --x")
+        );
+        assert_eq!(pick_viewer(Some(""), d()).as_deref(), Some("glow"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -125,6 +125,8 @@ enum TaskCmd {
     Doing { id: u32 },
     /// Mark a task todo
     Todo { id: u32 },
+    /// Submit the result (Markdown on stdin) and move the task to review
+    Result { id: u32 },
     /// Show a task's text (what an assigned agent should do)
     Show { id: u32 },
     /// Add a task
@@ -185,7 +187,22 @@ fn run_task(action: TaskCmd) -> Result<()> {
         TaskCmd::Todo { id } => {
             println!("{}", tasks::cli_set(&path, id, Status::Todo, tasks::now())?)
         }
-        TaskCmd::Show { id } => println!("{}", tasks::cli_show(&path, id, tasks::now())?),
+        TaskCmd::Show { id } => println!(
+            "{}",
+            tasks::cli_show(&path, &tasks::results_dir(), id, tasks::now())?
+        ),
+        TaskCmd::Result { id } => {
+            use std::io::{IsTerminal, Read};
+            let mut input = String::new();
+            if std::io::stdin().is_terminal() {
+                anyhow::bail!("pipe the Markdown result on stdin (e.g. with a heredoc)");
+            }
+            std::io::stdin().read_to_string(&mut input)?;
+            println!(
+                "{}",
+                tasks::cli_result(&path, &tasks::results_dir(), id, &input)?
+            )
+        }
         TaskCmd::Add {
             project,
             title,

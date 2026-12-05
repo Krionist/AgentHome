@@ -6,10 +6,18 @@ use chrono::{Datelike, NaiveDate, TimeDelta, Weekday};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// Closing sentence of the task prompt: the agent ticks the task off itself.
+/// Closing part of the task prompt: the agent submits a Markdown result (the task goes to
+/// review), it does not mark the task done itself.
 fn report_line(id: u32) -> String {
     format!(
-        "When you have finished, mark this task done by running `agenthome task done {id}`, then report the result clearly."
+        "When you have finished, do NOT mark the task done yourself. Submit your result as a short Markdown summary (what you did, what to check, relevant commits or files) by running:\n\nagenthome task result {id} <<'EOF'\n<your summary>\nEOF\n\nThis moves the task to review; the user approves it."
+    )
+}
+
+/// Added to the delivered prompt of a task that was sent back.
+fn sent_back_line(id: u32) -> String {
+    format!(
+        "This task was sent back for rework. Read your previous result with `agenthome task show {id}` and continue; submit again with `agenthome task result {id}` when done."
     )
 }
 
@@ -18,6 +26,8 @@ fn report_line(id: u32) -> String {
 pub enum Status {
     Todo,
     Doing,
+    /// The agent submitted a result; the user approves (done) or sends it back (doing).
+    Review,
     Done,
 }
 
@@ -26,6 +36,7 @@ impl Status {
         match self {
             Status::Todo => "todo",
             Status::Doing => "doing",
+            Status::Review => "review",
             Status::Done => "done",
         }
     }
@@ -123,6 +134,9 @@ pub struct Task {
     /// When the task became done (unix seconds); cleared when it is reopened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done_at: Option<i64>,
+    /// The task was sent back for rework and the agent has not been told yet.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sent_back: bool,
     /// Seconds the assignee(s) spent `working` on the task (several agents add up).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub active_secs: u64,
@@ -246,6 +260,7 @@ pub fn add_planned(
         },
         assigned_at: None,
         done_at: None,
+        sent_back: false,
         active_secs: 0,
         waiting_secs: 0,
     });
@@ -290,9 +305,11 @@ pub fn now() -> i64 {
 }
 
 /// `done_at` follows the status: set when it becomes done (the first time), cleared otherwise.
+/// A done task is no longer "sent back".
 fn sync_done_at(t: &mut Task, now: i64) {
     if t.status == Status::Done {
         t.done_at.get_or_insert(now);
+        t.sent_back = false;
     } else {
         t.done_at = None;
     }
@@ -340,16 +357,21 @@ pub fn progress(tasks: &[Task], id: u32) -> Option<(usize, usize)> {
     })
 }
 
-/// A parent task's status follows its subtasks; a leaf's is its own.
+/// A parent task's status follows its subtasks (any doing: doing; else any review: review; else
+/// all done: done; some done: doing; else todo); a leaf's is its own.
 pub fn effective_status(tasks: &[Task], t: &Task) -> Status {
     let c = children(tasks, t.id);
     if c.is_empty() {
         return t.status;
     }
     let done = c.iter().filter(|s| s.status == Status::Done).count();
-    if done == c.len() {
+    if c.iter().any(|s| s.status == Status::Doing) {
+        Status::Doing
+    } else if c.iter().any(|s| s.status == Status::Review) {
+        Status::Review
+    } else if done == c.len() {
         Status::Done
-    } else if done > 0 || c.iter().any(|s| s.status == Status::Doing) {
+    } else if done > 0 {
         Status::Doing
     } else {
         Status::Todo
@@ -414,7 +436,7 @@ pub fn archived_count(tasks: &[Task], project: &str) -> usize {
         .count()
 }
 
-/// Leaf: done <-> todo. A parent's status follows its subtasks.
+/// Leaf: done <-> todo; a task in review is approved (done). A parent's status follows its subtasks.
 /// Reopening a task of an archived group unarchives the whole group (parent and all subtasks).
 pub fn toggle_done(tasks: &mut [Task], id: u32, now: i64) -> Result<()> {
     if !children(tasks, id).is_empty() {
@@ -435,6 +457,42 @@ pub fn toggle_done(tasks: &mut [Task], id: u32, now: i64) -> Result<()> {
         set_archived(tasks, root, false);
     }
     Ok(())
+}
+
+/// Sends a review or done leaf task back to its agent: doing again, to be delivered
+/// (`notified = false`, `sent_back`), `done_at` cleared.
+pub fn send_back(tasks: &mut [Task], id: u32) -> Result<()> {
+    if !children(tasks, id).is_empty() {
+        bail!("status follows its subtasks: send back a subtask");
+    }
+    let t = get_mut(tasks, id)?;
+    if t.archived {
+        bail!("task #{id} is archived");
+    }
+    if !matches!(t.status, Status::Review | Status::Done) {
+        bail!("only tasks in review or done can be sent back");
+    }
+    t.status = Status::Doing;
+    t.notified = false;
+    t.sent_back = true;
+    t.done_at = None;
+    Ok(())
+}
+
+/// Folder of the Markdown results: `<state>/tasks/<id>.md`.
+// ponytail: a project named `tasks` would share this state folder name; accepted.
+pub fn results_dir() -> PathBuf {
+    crate::config::state_dir().join("tasks")
+}
+
+/// The result file of a task in `dir` (the default `results_dir()`; it may not exist).
+pub fn result_path(dir: &Path, id: u32) -> PathBuf {
+    dir.join(format!("{id}.md"))
+}
+
+/// The result file of the task, if there is one (a missing file is no result).
+pub fn existing_result(dir: &Path, id: u32) -> Option<PathBuf> {
+    Some(result_path(dir, id)).filter(|p| p.is_file())
 }
 
 /// Local date of today.
@@ -624,8 +682,8 @@ pub fn default_collapsed(
 // credit all the time in between.
 pub const MAX_GAP_SECS: i64 = 1800;
 
-/// Credits the time since the agent's previous hook event (`prev_state` at `prev_ts`) to its open
-/// tasks: `working` -> `active_secs`, `blocked` -> `waiting_secs`. Other previous states and the
+/// Credits the time since the agent's previous hook event (`prev_state` at `prev_ts`) to its
+/// `doing` tasks (not todo, review or done): `working` -> `active_secs`, `blocked` -> `waiting_secs`. Other previous states and the
 /// `~N` instances add nothing. The time before a task's assignment is not counted. Returns whether
 /// anything changed.
 // ponytail: the TUI/CLI and the hook may write tasks.json at the same time and lose one update
@@ -642,7 +700,7 @@ pub fn accrue(
     }
     let mut changed = false;
     for t in tasks.iter_mut().filter(|t| {
-        t.assignee.as_deref() == Some(agent_id) && t.status != Status::Done && !t.archived
+        t.assignee.as_deref() == Some(agent_id) && t.status == Status::Doing && !t.archived
     }) {
         let from = prev_ts.max(t.assigned_at.unwrap_or(i64::MIN));
         let delta = (now - from).clamp(0, MAX_GAP_SECS) as u64;
@@ -770,6 +828,9 @@ pub fn hook_output(tasks: &[Task], agent_id: &str, event: &str) -> Option<String
     for t in pending {
         text.push_str("\n\n---\n\n");
         text.push_str(&prompt_for(tasks, t));
+        if t.sent_back {
+            text.push_str(&format!("\n\n{}", sent_back_line(t.id)));
+        }
     }
     Some(
         serde_json::json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}})
@@ -785,20 +846,60 @@ pub fn deliver(path: &Path, agent_id: &str, event: &str) -> Option<String> {
     let ids: Vec<u32> = pending_for(&all, agent_id).iter().map(|t| t.id).collect();
     for t in all.iter_mut().filter(|t| ids.contains(&t.id)) {
         t.notified = true;
+        t.sent_back = false;
     }
     save(path, &all).ok()?;
     Some(out)
 }
 
-/// `agenthome task show <id>`: the task text an agent gets.
-pub fn cli_show(path: &Path, id: u32, now: i64) -> Result<String> {
+/// `agenthome task show <id>`: the task text an agent gets, the time line and the result file.
+pub fn cli_show(path: &Path, results: &Path, id: u32, now: i64) -> Result<String> {
     let v = load(path)?;
     let t = get(&v, id).with_context(|| format!("no such task: #{id}"))?;
     let mut s = prompt_for(&v, t);
     if let Some(line) = time_line(&time_totals(&v, id, now)) {
         s.push_str(&format!("\n\n{line}"));
     }
+    if let Some(f) = existing_result(results, id) {
+        s.push_str(&format!("\n\nResult: {}", f.display()));
+    }
     Ok(s)
+}
+
+/// `agenthome task result <id>`: stores the Markdown `input` as the task's result (replacing an
+/// older one; a `# Result of task #<id>: <title>` heading is added unless the text starts with
+/// `#`) and moves the task to review.
+pub fn cli_result(path: &Path, results: &Path, id: u32, input: &str) -> Result<String> {
+    let mut v = load(path)?;
+    let t = get(&v, id).with_context(|| format!("no such task: #{id}"))?;
+    if !children(&v, id).is_empty() {
+        bail!("task #{id} has subtasks: submit the result of a subtask");
+    }
+    if t.archived {
+        bail!("task #{id} is archived");
+    }
+    if t.status == Status::Done {
+        bail!("task #{id} is already done");
+    }
+    let body = input.trim();
+    if body.is_empty() {
+        bail!("the result is empty");
+    }
+    let text = if body.starts_with('#') {
+        format!("{body}\n")
+    } else {
+        format!("# Result of task #{id}: {}\n\n{body}\n", t.title)
+    };
+    let file = result_path(results, id);
+    std::fs::create_dir_all(results)
+        .and_then(|_| std::fs::write(&file, text))
+        .with_context(|| format!("not writable: {}", file.display()))?;
+    let t = get_mut(&mut v, id)?;
+    t.status = Status::Review;
+    t.done_at = None;
+    t.sent_back = false;
+    save(path, &v)?;
+    Ok(format!("task #{id} result saved, moved to review"))
 }
 
 /// `agenthome task done|doing|todo <id>`: updates the store at `path`, returns the confirmation.
@@ -894,6 +995,7 @@ pub fn cli_list(
         let mark = match st {
             Status::Todo => ' ',
             Status::Doing => '~',
+            Status::Review => '?',
             Status::Done => 'x',
         };
         let who = t
@@ -1052,17 +1154,22 @@ mod tests {
     #[test]
     fn prompts() {
         let mut v = sample();
+        let tail = |id: u32| {
+            format!(
+                "When you have finished, do NOT mark the task done yourself. Submit your result as a short Markdown summary (what you did, what to check, relevant commits or files) by running:\n\nagenthome task result {id} <<'EOF'\n<your summary>\nEOF\n\nThis moves the task to review; the user approves it."
+            )
+        };
         let p = prompt_for(&v, get(&v, 4).unwrap());
-        assert!(p.contains("`agenthome task done 4`"));
-        assert_eq!(
-            p,
-            "Task #4: Solo\n\nWhen you have finished, mark this task done by running `agenthome task done 4`, then report the result clearly."
-        );
+        assert!(!p.contains("agenthome task done"));
+        assert_eq!(p, format!("Task #4: Solo\n\n{}", tail(4)));
         edit(&mut v, 2, "Sub A", "Do it.").unwrap();
         let p = prompt_for(&v, get(&v, 2).unwrap());
         assert_eq!(
             p,
-            "Task #2: Sub A\n\nDo it.\n\n(Part of #1: Parent)\n\nWhen you have finished, mark this task done by running `agenthome task done 2`, then report the result clearly."
+            format!(
+                "Task #2: Sub A\n\nDo it.\n\n(Part of #1: Parent)\n\n{}",
+                tail(2)
+            )
         );
         let p = prompt_for(&v, get(&v, 3).unwrap());
         assert!(p.contains("(Part of #1: Parent)") && !p.contains("Do it."));
@@ -1123,10 +1230,15 @@ mod tests {
         assert!(deliver(&f, "shop/dev", "UserPromptSubmit").is_some());
         assert!(deliver(&f, "shop/dev", "UserPromptSubmit").is_none());
         assert!(get(&load(&f).unwrap(), 2).unwrap().notified);
-        let s = cli_show(&f, 2, 1000).unwrap();
-        assert!(s.starts_with("Task #2: Sub A") && s.contains("`agenthome task done 2`"));
-        assert!(cli_show(&f, 99, 1000).is_err());
+        let s = cli_show(&f, &res(&f), 2, 1000).unwrap();
+        assert!(s.starts_with("Task #2: Sub A") && s.contains("agenthome task result 2 <<'EOF'"));
+        assert!(cli_show(&f, &res(&f), 99, 1000).is_err());
         std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
+    }
+
+    /// Results folder next to the temp store.
+    fn res(store: &Path) -> PathBuf {
+        store.parent().unwrap().join("tasks")
     }
 
     fn temp_store(name: &str) -> PathBuf {
@@ -1746,8 +1858,222 @@ mod tests {
             "{list:?}"
         );
         assert!(!list.iter().any(|l| l.contains("Sub A") && l.contains('⏱')));
-        let s = cli_show(&f, 4, 5000).unwrap();
+        let s = cli_show(&f, &res(&f), 4, 5000).unwrap();
         assert!(s.ends_with("\n\nTime: active 12m · elapsed 1h06m"), "{s}");
-        assert!(!cli_show(&f, 2, 5000).unwrap().contains("Time:"));
+        assert!(!cli_show(&f, &res(&f), 2, 5000).unwrap().contains("Time:"));
+    }
+
+    #[test]
+    fn review_status_serde_and_effective_status() {
+        for (st, json) in [
+            (Status::Todo, "\"todo\""),
+            (Status::Doing, "\"doing\""),
+            (Status::Review, "\"review\""),
+            (Status::Done, "\"done\""),
+        ] {
+            assert_eq!(serde_json::to_string(&st).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Status>(json).unwrap(), st);
+        }
+        let old = r#"[{"id":1,"project":"p","title":"t","status":"doing"}]"#;
+        let v: Vec<Task> = serde_json::from_str(old).unwrap();
+        assert!(!v[0].sent_back);
+        assert!(!serde_json::to_string(&v).unwrap().contains("sent_back"));
+        // Children (Sub A, Sub B) of #1: doing > review > done/todo mixes.
+        let eff = |a, b| {
+            let mut v = sample();
+            v[1].status = a;
+            v[2].status = b;
+            effective_status(&v, &v[0])
+        };
+        use Status::*;
+        assert_eq!(eff(Review, Doing), Doing);
+        assert_eq!(eff(Doing, Done), Doing);
+        assert_eq!(eff(Review, Todo), Review);
+        assert_eq!(eff(Review, Done), Review);
+        assert_eq!(eff(Review, Review), Review);
+        assert_eq!(eff(Done, Done), Done);
+        assert_eq!(eff(Done, Todo), Doing);
+        assert_eq!(eff(Todo, Todo), Todo);
+        let mut v = sample();
+        v[1].status = Review;
+        v[2].status = Done;
+        assert_eq!(progress(&v, 1), Some((1, 2)), "only done counts");
+    }
+
+    #[test]
+    fn approve_and_send_back() {
+        let mut v = sample();
+        // Review -> Done (approve), Done -> Todo as before.
+        v[3].status = Status::Review;
+        toggle_done(&mut v, 4, 2000).unwrap();
+        assert_eq!(get(&v, 4).unwrap().status, Status::Done);
+        assert_eq!(get(&v, 4).unwrap().done_at, Some(2000));
+        // Back from done: doing, to be delivered, done_at cleared.
+        assign(&mut v, 4, "shop/dev", true, 1000).unwrap();
+        send_back(&mut v, 4).unwrap();
+        let t = get(&v, 4).unwrap();
+        assert_eq!(t.status, Status::Doing);
+        assert!(!t.notified && t.sent_back && t.done_at.is_none());
+        assert_eq!(t.assignee.as_deref(), Some("shop/dev"));
+        // Back from review.
+        v[3].status = Status::Review;
+        v[3].notified = true;
+        v[3].sent_back = false;
+        send_back(&mut v, 4).unwrap();
+        assert!(get(&v, 4).unwrap().sent_back);
+        // Approving clears the flag.
+        v[3].status = Status::Review;
+        toggle_done(&mut v, 4, 3000).unwrap();
+        assert!(!get(&v, 4).unwrap().sent_back);
+        // Errors: open task, parent with subtasks, archived.
+        v[3].status = Status::Doing;
+        assert!(send_back(&mut v, 4).is_err());
+        let e = send_back(&mut v, 1).unwrap_err().to_string();
+        assert!(e.contains("subtask"), "{e}");
+        v[3].status = Status::Done;
+        archive(&mut v, 4).unwrap();
+        assert!(
+            send_back(&mut v, 4)
+                .unwrap_err()
+                .to_string()
+                .contains("archived")
+        );
+        assert!(send_back(&mut v, 99).is_err());
+    }
+
+    #[test]
+    fn hook_output_tells_about_a_sent_back_task() {
+        let mut v = sample();
+        assign(&mut v, 4, "shop/dev", true, 1000).unwrap();
+        v[3].status = Status::Review;
+        send_back(&mut v, 4).unwrap();
+        let out = hook_output(&v, "shop/dev", "UserPromptSubmit").unwrap();
+        let j: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let ctx = j["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(ctx.contains(&prompt_for(&v, get(&v, 4).unwrap())));
+        assert!(ctx.ends_with(
+            "This task was sent back for rework. Read your previous result with `agenthome task show 4` and continue; submit again with `agenthome task result 4` when done."
+        ));
+        // A fresh assignment has no such text, and delivery clears the flag.
+        assign(&mut v, 2, "shop/other", false, 1000).unwrap();
+        let out = hook_output(&v, "shop/other", "x").unwrap();
+        assert!(!out.contains("sent back"));
+        let f = temp_store("sentback");
+        save(&f, &v).unwrap();
+        assert!(deliver(&f, "shop/dev", "x").is_some());
+        let t = &load(&f).unwrap()[3];
+        assert!(t.notified && !t.sent_back);
+        assert!(deliver(&f, "shop/dev", "x").is_none());
+        std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn accrue_only_credits_doing_tasks() {
+        for (st, credited) in [
+            (Status::Todo, false),
+            (Status::Doing, true),
+            (Status::Review, false),
+            (Status::Done, false),
+        ] {
+            let mut v = sample();
+            assigned(&mut v, 4, "p/dev", 0);
+            v[3].status = st;
+            assert_eq!(
+                accrue(&mut v, "p/dev", "working", 100, 160),
+                credited,
+                "{st:?}"
+            );
+            assert_eq!(v[3].active_secs, if credited { 60 } else { 0 }, "{st:?}");
+        }
+    }
+
+    #[test]
+    fn result_path_and_cli_result() {
+        let f = temp_store("result");
+        let dir = res(&f);
+        assert_eq!(result_path(&dir, 7), dir.join("7.md"));
+        assert!(results_dir().ends_with("agenthome/tasks"));
+        save(&f, &sample()).unwrap();
+        let file = result_path(&dir, 4);
+        assert!(existing_result(&dir, 4).is_none(), "missing = no result");
+        // A heading is added, the status becomes review, done_at stays unset.
+        let m = cli_result(&f, &dir, 4, "  did it\n\nsee abc123\n\n").unwrap();
+        assert_eq!(m, "task #4 result saved, moved to review");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "# Result of task #4: Solo\n\ndid it\n\nsee abc123\n"
+        );
+        let t = get(&load(&f).unwrap(), 4).unwrap().clone();
+        assert!(t.status == Status::Review && t.done_at.is_none());
+        assert_eq!(existing_result(&dir, 4), Some(file.clone()));
+        // `task show` names the file (the agent prompt does not).
+        let shown = cli_show(&f, &dir, 4, 1000).unwrap();
+        assert!(
+            shown.ends_with(&format!("\n\nResult: {}", file.display())),
+            "{shown}"
+        );
+        assert!(!prompt_for(&load(&f).unwrap(), &t).contains("Result:"));
+        // Resubmitting overwrites; a text starting with `#` keeps its own heading.
+        cli_result(&f, &dir, 4, "# My heading\nsecond").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "# My heading\nsecond\n"
+        );
+        // A sent back task can be resubmitted, which clears the flag.
+        let mut v = load(&f).unwrap();
+        send_back(&mut v, 4).unwrap();
+        save(&f, &v).unwrap();
+        cli_result(&f, &dir, 4, "again").unwrap();
+        let t = get(&load(&f).unwrap(), 4).unwrap().clone();
+        assert!(t.status == Status::Review && !t.sent_back);
+        // A todo subtask is accepted without doing first.
+        cli_result(&f, &dir, 2, "sub").unwrap();
+        assert_eq!(get(&load(&f).unwrap(), 2).unwrap().status, Status::Review);
+        // Errors: empty input, unknown, parent with subtasks, done, archived.
+        for bad in ["", " \n\t "] {
+            let e = cli_result(&f, &dir, 4, bad).unwrap_err().to_string();
+            assert_eq!(e, "the result is empty");
+        }
+        assert!(cli_result(&f, &dir, 99, "x").is_err());
+        let e = cli_result(&f, &dir, 1, "x").unwrap_err().to_string();
+        assert!(e.contains("subtasks"), "{e}");
+        cli_set(&f, 4, Status::Done, 1000).unwrap();
+        let e = cli_result(&f, &dir, 4, "x").unwrap_err().to_string();
+        assert!(e.contains("already done"), "{e}");
+        cli_archive(&f, 4, false).unwrap();
+        let e = cli_result(&f, &dir, 4, "x").unwrap_err().to_string();
+        assert!(e.contains("already done") || e.contains("archived"), "{e}");
+        let mut v = load(&f).unwrap();
+        v[3].status = Status::Doing;
+        save(&f, &v).unwrap();
+        let e = cli_result(&f, &dir, 4, "x").unwrap_err().to_string();
+        assert!(e.contains("archived"), "{e}");
+        // Nothing else was written for the failed calls.
+        assert_eq!(std::fs::read_to_string(result_path(&dir, 3)).ok(), None);
+        std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn cli_list_marks_review() {
+        let f = temp_store("listreview");
+        let mut v = sample();
+        v[3].status = Status::Review;
+        save(&f, &v).unwrap();
+        let l = cli_list(
+            &f,
+            None,
+            false,
+            NaiveDate::from_ymd_opt(2026, 12, 5).unwrap(),
+            0,
+        )
+        .unwrap();
+        assert!(
+            l.iter()
+                .any(|x| x.contains("[?] review") && x.contains("Solo")),
+            "{l:?}"
+        );
+        std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
     }
 }

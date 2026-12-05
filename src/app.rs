@@ -1,8 +1,8 @@
 //! TUI state and key handling.
 
-use crate::config::{self, Agent, Config, types_path};
+use crate::config::{self, Agent, Config, Settings, types_path};
 use crate::prefs::{self, Prefs};
-use crate::tasks::{self, DayGroup, Priority, Task};
+use crate::tasks::{self, DayGroup, Priority, Status, Task};
 use crate::{editor, launch, tmux};
 use anyhow::{Result, anyhow};
 use chrono::NaiveDate;
@@ -148,9 +148,9 @@ pub struct Assign {
 
 /// State of the settings popup.
 pub struct SettingsMenu {
-    /// 0 = config file, 1 = Headroom, 2 = editor command.
+    /// 0 = config file, 1 = Headroom, 2 = editor command, 3 = Markdown viewer.
     pub sel: usize,
-    /// Text being typed for the config file or editor row.
+    /// Text being typed for the config file, editor or viewer row.
     pub editing: Option<String>,
 }
 
@@ -185,6 +185,8 @@ pub struct App {
     /// All tasks (from `tasks.json`).
     pub tasks: Vec<Task>,
     tasks_path: PathBuf,
+    /// Folder of the Markdown task results.
+    pub results_dir: PathBuf,
     /// Modification time of `tasks.json` at the last load (None: missing file).
     tasks_mtime: Option<SystemTime>,
     /// Collapsed repos (`project/repo`).
@@ -213,17 +215,38 @@ fn state_mtime() -> Option<SystemTime> {
     mtime(&config::state_dir().join("agents.json"))
 }
 
-/// The line typed into an idle agent's session (one line, title cut to ~80 chars).
-fn wake_line(id: u32, title: &str) -> String {
+/// One line, title cut to ~80 chars.
+fn short_title(title: &str) -> String {
     let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
-    let title = if title.chars().count() > 80 {
+    if title.chars().count() > 80 {
         format!("{}...", title.chars().take(77).collect::<String>())
     } else {
         title
-    };
+    }
+}
+
+/// The line typed into an idle agent's session when a task is assigned to it.
+fn wake_line(id: u32, title: &str) -> String {
     format!(
-        "AgentHome: task #{id} was assigned to you: {title}. Run `agenthome task show {id}` for the details."
+        "AgentHome: task #{id} was assigned to you: {}. Run `agenthome task show {id}` for the details.",
+        short_title(title)
     )
+}
+
+/// The line typed into an idle agent's session when its task is sent back.
+fn rework_line(id: u32, title: &str) -> String {
+    format!(
+        "AgentHome: task #{id} was sent back for rework: {}. Run `agenthome task show {id}` for the details.",
+        short_title(title)
+    )
+}
+
+/// How a task reached a running agent.
+enum Delivery {
+    /// The line was typed into its idle session.
+    Woken,
+    /// The agent is busy (state label): the hook delivers it at its next step.
+    Pending(&'static str),
 }
 
 impl App {
@@ -259,6 +282,7 @@ impl App {
             confirm_delete_task: None,
             tasks: Vec::new(),
             tasks_path,
+            results_dir: tasks::results_dir(),
             tasks_mtime: None,
             collapsed: HashSet::new(),
             show_archived: false,
@@ -1092,35 +1116,135 @@ impl App {
             ));
         }
         let running = self.is_running(a, 1);
-        let mut wake = None;
-        let mut state = None;
-        if running {
-            let st = launch::State::of(cfg, a, 1, &self.running);
-            state = Some(st);
-            if st.should_wake() {
-                let title = tasks::get(&tasks::load(&self.tasks_path)?, task)
-                    .map(|t| t.title.clone())
-                    .unwrap_or_default();
-                wake = Some((cfg.instance_session(a, 1), wake_line(task, &title)));
-            }
-        } else {
+        if !running {
             let mut a = a.clone();
             a.prompt = Some(text);
             launch::start(cfg, &a, 1)?;
         }
         self.change_tasks(|t| tasks::assign(t, task, agent, !running, tasks::now()))?;
+        let delivery = if running {
+            let title = self.task_title(task);
+            self.deliver_running(agent, &wake_line(task, &title))?
+        } else {
+            None
+        };
         self.refresh();
-        Ok(match (state, wake) {
-            (None, _) => format!("Task #{task} assigned to {agent} and started"),
-            (Some(_), Some((session, line))) => {
-                tmux::send_line(&session, &line)?;
+        Ok(match delivery {
+            None => format!("Task #{task} assigned to {agent} and started"),
+            Some(Delivery::Woken) => {
                 format!("Task #{task} assigned to {agent} and delivered (the agent was woken up)")
             }
-            (Some(st), None) => format!(
-                "Task #{task} assigned to {agent} (it is {}: it will see the task at its next step)",
-                st.label()
+            Some(Delivery::Pending(st)) => format!(
+                "Task #{task} assigned to {agent} (it is {st}: it will see the task at its next step)"
             ),
         })
+    }
+
+    /// The task has a Markdown result file.
+    pub fn has_result(&self, id: u32) -> bool {
+        tasks::existing_result(&self.results_dir, id).is_some()
+    }
+
+    fn task_title(&self, id: u32) -> String {
+        tasks::get(&self.tasks, id).map_or_else(String::new, |t| t.title.clone())
+    }
+
+    /// Tells a running agent about its task (shared by assign and send back): an idle/done agent
+    /// gets `line` typed into its session, a working/blocked one is left to the hook (it might be
+    /// showing an approval prompt). `None`: the agent is unknown or not running.
+    fn deliver_running(&self, agent: &str, line: &str) -> Result<Option<Delivery>> {
+        let cfg = self
+            .config
+            .as_ref()
+            .ok_or_else(|| anyhow!("no config loaded"))?;
+        let Ok(a) = cfg.agent(agent) else {
+            return Ok(None);
+        };
+        if !self.is_running(a, 1) {
+            return Ok(None);
+        }
+        let st = launch::State::of(cfg, a, 1, &self.running);
+        if !st.should_wake() {
+            return Ok(Some(Delivery::Pending(st.label())));
+        }
+        tmux::send_line(&cfg.instance_session(a, 1), line)?;
+        Ok(Some(Delivery::Woken))
+    }
+
+    /// `Space` on a task: done <-> todo, a task in review is approved.
+    fn space_task(&mut self, pi: usize, id: u32) {
+        let review = tasks::get(&self.tasks, id).is_some_and(|t| t.status == Status::Review);
+        match self.change_tasks(|t| tasks::toggle_done(t, id, tasks::now())) {
+            Ok(()) => {
+                self.follow_task(pi, id);
+                if review {
+                    self.info(format!("Task #{id} approved"));
+                }
+            }
+            Err(e) => self.message = Some((format!("{e:#}"), true)),
+        }
+    }
+
+    /// `b` on a task: sends a review/done task back to its agent (doing again).
+    fn back_task(&mut self, pi: usize, id: u32) {
+        let agent = tasks::get(&self.tasks, id).and_then(|t| t.assignee.clone());
+        if let Err(e) = self.change_tasks(|t| tasks::send_back(t, id)) {
+            self.message = Some((format!("{e:#}"), true));
+            return;
+        }
+        self.follow_task(pi, id);
+        let line = rework_line(id, &self.task_title(id));
+        let delivery = match agent {
+            Some(a) => self.deliver_running(&a, &line),
+            None => Ok(None),
+        };
+        self.message = Some(match delivery {
+            Ok(None) => (
+                format!("Task #{id} sent back (no running agent to notify)"),
+                false,
+            ),
+            Ok(Some(Delivery::Woken)) => (
+                format!("Task #{id} sent back and delivered (the agent was woken up)"),
+                false,
+            ),
+            Ok(Some(Delivery::Pending(st))) => (
+                format!(
+                    "Task #{id} sent back (the agent is {st}: it will see it at its next step)"
+                ),
+                false,
+            ),
+            Err(e) => (
+                format!("Task #{id} sent back, but the agent could not be woken: {e:#}"),
+                true,
+            ),
+        });
+    }
+
+    /// `o` on a task: opens its Markdown result in the viewer.
+    fn open_result(&mut self, id: u32) {
+        if !tasks::children(&self.tasks, id).is_empty() {
+            self.message = Some((
+                format!("Task #{id} has subtasks: open the result of a subtask"),
+                true,
+            ));
+            return;
+        }
+        let Some(file) = tasks::existing_result(&self.results_dir, id) else {
+            self.info(format!("Task #{id} has no result yet"));
+            return;
+        };
+        let prefix = self.config.as_ref().map_or_else(
+            || Settings::default().tmux_prefix,
+            |c| c.settings.tmux_prefix.clone(),
+        );
+        match editor::open_viewer(&prefix, self.prefs.viewer.as_deref(), &file, id) {
+            Ok(editor::Opened::Session(s)) => {
+                self.pending_attach = Some(s);
+                self.refresh();
+            }
+            Ok(editor::Opened::Gui(name)) => self.info(format!("Opened in {name}")),
+            Err(e) => self.message = Some((format!("{e:#}"), true)),
+        }
     }
 
     /// Creates an agent (the task text is its stored first prompt), starts it and assigns the task.
@@ -1191,10 +1315,10 @@ impl App {
                     s.editing = Some(text);
                 }
                 KeyCode::Enter => {
-                    let r = if s.sel == 2 {
-                        self.set_editor(text.trim())
-                    } else {
-                        self.set_config_path(text.trim())
+                    let r = match s.sel {
+                        2 => self.set_editor(text.trim()),
+                        3 => self.set_viewer(text.trim()),
+                        _ => self.set_config_path(text.trim()),
                     };
                     if let Err(e) = r {
                         self.message = Some((format!("{e:#}"), true));
@@ -1210,21 +1334,22 @@ impl App {
             KeyCode::Esc => return,
             KeyCode::Char('j' | 'k') | KeyCode::Down | KeyCode::Up => {
                 s.sel = if matches!(k.code, KeyCode::Char('j') | KeyCode::Down) {
-                    (s.sel + 1) % 3
+                    (s.sel + 1) % 4
                 } else {
-                    (s.sel + 2) % 3
+                    (s.sel + 3) % 4
                 }
             }
             KeyCode::Enter | KeyCode::Char(' ') if s.sel != 1 => {
                 if k.code == KeyCode::Enter {
-                    s.editing = Some(if s.sel == 2 {
-                        self.prefs.editor.clone().unwrap_or_default()
-                    } else {
-                        self.prefs
+                    s.editing = Some(match s.sel {
+                        2 => self.prefs.editor.clone().unwrap_or_default(),
+                        3 => self.prefs.viewer.clone().unwrap_or_default(),
+                        _ => self
+                            .prefs
                             .config_path
                             .as_ref()
                             .map(|p| p.display().to_string())
-                            .unwrap_or_default()
+                            .unwrap_or_default(),
                     });
                 }
             }
@@ -1261,6 +1386,19 @@ impl App {
         }
         self.reload();
         self.info("Editor command saved");
+        Ok(())
+    }
+
+    /// Validates and saves the Markdown viewer command (empty = automatic). Takes effect at once.
+    fn set_viewer(&mut self, input: &str) -> Result<()> {
+        prefs::validate_viewer(input).map_err(anyhow::Error::msg)?;
+        let new = (!input.is_empty()).then(|| input.to_string());
+        let old = std::mem::replace(&mut self.prefs.viewer, new);
+        if let Err(e) = self.prefs.save() {
+            self.prefs.viewer = old;
+            return Err(e);
+        }
+        self.info("Markdown viewer saved");
         Ok(())
     }
 
@@ -1406,12 +1544,7 @@ impl App {
                         self.set_day_collapsed(&p, g, !collapsed);
                     }
                 }
-                Some(Node::Task(pi, id)) => {
-                    match self.change_tasks(|t| tasks::toggle_done(t, id, tasks::now())) {
-                        Ok(()) => self.follow_task(pi, id),
-                        Err(e) => self.message = Some((format!("{e:#}"), true)),
-                    }
-                }
+                Some(Node::Task(pi, id)) => self.space_task(pi, id),
                 // The project is not collapsible; its agents have no collapsible parent.
                 Some(
                     Node::Project(_)
@@ -1560,6 +1693,16 @@ impl App {
             }
             KeyCode::Char('A') if matches!(node, Some(Node::TasksHeader(_) | Node::Task(..))) => {
                 self.archive_key(node);
+            }
+            KeyCode::Char('b') if matches!(node, Some(Node::Task(..))) => {
+                if let Some(Node::Task(pi, id)) = node {
+                    self.back_task(pi, id);
+                }
+            }
+            KeyCode::Char('o') if matches!(node, Some(Node::Task(..))) => {
+                if let Some(Node::Task(_, id)) = node {
+                    self.open_result(id);
+                }
             }
             KeyCode::Char('g') => match node {
                 Some(Node::Task(_, id)) => self.open_assign(id, false),
@@ -1729,6 +1872,14 @@ mod task_tests {
         );
         let l = wake_line(1, &"x".repeat(200));
         assert!(l.contains(&format!("{}...", "x".repeat(77))) && !l.contains('\n'));
+    }
+
+    #[test]
+    fn rework_line_is_one_short_line() {
+        assert_eq!(
+            rework_line(3, "Fix\nthe  bug"),
+            "AgentHome: task #3 was sent back for rework: Fix the bug. Run `agenthome task show 3` for the details."
+        );
     }
 
     /// 2026-12-05 is a Saturday (the fixed "today" of these tests).
@@ -2227,6 +2378,119 @@ mod task_tests {
             app.message.as_ref().unwrap().0,
             "Select a task (a: new task)"
         );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn review_keys_approve_back_and_open() {
+        let (mut app, base) = app("review");
+        app.results_dir = base.join("results");
+        let sub_parent = put(&mut app, "P", None, Priority::None); // 1
+        let sub = tasks::add(&mut app.tasks, "shop", "S", "", Some(sub_parent)).unwrap(); // 2
+        let solo = put(&mut app, "Solo", None, Priority::None); // 3
+        app.tasks[2].assignee = Some("shop/be/dev".into()); // not running (not even configured)
+        app.tasks[2].status = tasks::Status::Review;
+        save(&app);
+        let st = |a: &App, id| tasks::get(&a.tasks, id).unwrap().clone();
+        // Space on a task in review approves it.
+        app.select(Node::Task(0, solo));
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(st(&app, solo).status, tasks::Status::Done);
+        assert!(st(&app, solo).done_at.is_some());
+        assert_eq!(
+            app.message.as_ref().unwrap(),
+            &("Task #3 approved".into(), false)
+        );
+        // `b` sends the done task back: doing, to be delivered, no running agent to notify.
+        press(&mut app, KeyCode::Char('b'));
+        let t = st(&app, solo);
+        assert_eq!(t.status, tasks::Status::Doing);
+        assert!(!t.notified && t.sent_back && t.done_at.is_none());
+        assert_eq!(
+            app.message.as_ref().unwrap(),
+            &(
+                "Task #3 sent back (no running agent to notify)".into(),
+                false
+            )
+        );
+        assert_eq!(tasks::load(&app.tasks_path).unwrap(), app.tasks);
+        // An open task cannot be sent back; nor a task with subtasks; nor an archived one.
+        press(&mut app, KeyCode::Char('b'));
+        assert!(app.message.as_ref().unwrap().1);
+        assert_eq!(st(&app, solo).status, tasks::Status::Doing);
+        app.select(Node::Task(0, sub_parent));
+        press(&mut app, KeyCode::Char('b'));
+        let (m, err) = app.message.clone().unwrap();
+        assert!(err && m.contains("subtask"), "{m}");
+        app.tasks[2].status = tasks::Status::Done;
+        app.tasks[2].archived = true;
+        save(&app);
+        app.show_archived = true;
+        app.select(Node::Task(0, solo));
+        press(&mut app, KeyCode::Char('b'));
+        assert!(app.message.as_ref().unwrap().1);
+        assert!(st(&app, solo).archived && st(&app, solo).status == tasks::Status::Done);
+        // A task without an assignee: just the state change.
+        app.tasks[2].archived = false;
+        app.tasks[2].assignee = None;
+        save(&app);
+        press(&mut app, KeyCode::Char('b'));
+        assert_eq!(
+            app.message.as_ref().unwrap().0,
+            "Task #3 sent back (no running agent to notify)"
+        );
+        // Space on a subtask in review approves it; on the parent it is an error.
+        app.tasks[1].status = tasks::Status::Review;
+        save(&app);
+        app.select(Node::Task(0, sub));
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(st(&app, sub).status, tasks::Status::Done);
+        app.select(Node::Task(0, sub_parent));
+        press(&mut app, KeyCode::Char(' '));
+        assert!(app.message.as_ref().unwrap().1);
+        // `o`: no result yet (no viewer is started); a parent gives an error.
+        app.select(Node::Task(0, solo));
+        press(&mut app, KeyCode::Char('o'));
+        assert_eq!(
+            app.message.as_ref().unwrap(),
+            &("Task #3 has no result yet".into(), false)
+        );
+        assert!(app.pending_attach.is_none());
+        app.select(Node::Task(0, sub_parent));
+        press(&mut app, KeyCode::Char('o'));
+        let (m, err) = app.message.clone().unwrap();
+        assert!(err && m.contains("subtask"), "{m}");
+        // A result file shows up in has_result.
+        assert!(!app.has_result(solo));
+        tasks::cli_result(&app.tasks_path, &app.results_dir, solo, "done").unwrap();
+        assert!(app.has_result(solo));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn settings_viewer_row_validates_and_cancels() {
+        let (mut app, base) = app("viewer-setting");
+        press(&mut app, KeyCode::Char('S'));
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        assert_eq!(app.settings.as_ref().unwrap().sel, 3);
+        press(&mut app, KeyCode::Char('j')); // wraps to the first row
+        assert_eq!(app.settings.as_ref().unwrap().sel, 0);
+        press(&mut app, KeyCode::Char('k')); // and back to the viewer
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.settings.as_ref().unwrap().editing.as_deref(), Some(""));
+        type_str(&mut app, "no-such-viewer-xyz");
+        press(&mut app, KeyCode::Enter);
+        // An unknown command is refused and kept for fixing; nothing is saved.
+        let (m, err) = app.message.clone().unwrap();
+        assert!(err && m.contains("viewer not found"), "{m}");
+        assert!(app.settings.as_ref().unwrap().editing.is_some());
+        assert_eq!(app.prefs.viewer, None);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.settings.as_ref().unwrap().editing.is_none());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.settings.is_none());
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

@@ -391,6 +391,8 @@ pub fn draw(f: &mut Frame, app: &App) {
         Some(Node::Task(_, id)) => tasks::get(&app.tasks, id).map(|t| TaskInfo {
             has_children: !tasks::children(&app.tasks, id).is_empty(),
             done: tasks::effective_status(&app.tasks, t) == Status::Done,
+            review: tasks::effective_status(&app.tasks, t) == Status::Review,
+            has_result: app.has_result(t.id),
             archived: t.archived,
             top_level: t.parent.is_none(),
         }),
@@ -625,7 +627,18 @@ pub fn draw(f: &mut Frame, app: &App) {
                 "h / l / Space",
                 "on a day group header: collapse / expand it",
             ),
-            ("Space", "task: toggle done"),
+            (
+                "Space",
+                "task: toggle done; a task in review: approve it (done)",
+            ),
+            (
+                "b",
+                "send a task in review or done back to its agent (doing again)",
+            ),
+            (
+                "o",
+                "open the task's Markdown result in the viewer (S: set the viewer)",
+            ),
             ("h / l", "task: collapse / expand its subtasks"),
             ("g", "assign the task to an agent (starts it if stopped)"),
             ("d", "delete the task with its subtasks (y/n)"),
@@ -637,7 +650,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             ("Other", ""),
             ("E", "edit agents.toml (then R)"),
             ("R", "reload the config"),
-            ("S", "settings (config path, editor, headroom)"),
+            ("S", "settings (config path, editor, viewer, headroom)"),
             ("?", "this help"),
             ("q / Esc", "quit (agents keep running)"),
             (
@@ -678,7 +691,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Some(m) = &app.settings {
         let area = f.area();
         let w = 72.min(area.width);
-        let h = 9.min(area.height);
+        let h = 10.min(area.height);
         let r = Rect::new(
             area.x + (area.width - w) / 2,
             area.y + (area.height - h) / 2,
@@ -711,8 +724,19 @@ pub fn draw(f: &mut Frame, app: &App) {
                 app.prefs.editor.as_deref().unwrap_or("(from config)")
             ),
         };
+        let viewer = match (&m.editing, m.sel) {
+            (Some(t), 3) => format!("Markdown viewer: {t}▏"),
+            _ => format!(
+                "Markdown viewer: {}",
+                app.prefs
+                    .viewer
+                    .as_deref()
+                    .unwrap_or("(auto: glow, mdcat, bat, less)")
+            ),
+        };
+        // `file` shows the typed text only while the config row itself is edited.
         let file = match (&m.editing, m.sel) {
-            (Some(_), 2) => format!(
+            (Some(_), 1..) => format!(
                 "Config file: {}",
                 app.prefs
                     .config_path
@@ -721,11 +745,16 @@ pub fn draw(f: &mut Frame, app: &App) {
             ),
             _ => file,
         };
-        let mut lines = vec![Line::from(file), headroom, Line::from(editor)];
+        let mut lines = vec![
+            Line::from(file),
+            headroom,
+            Line::from(editor),
+            Line::from(viewer),
+        ];
         lines[m.sel] = std::mem::take(&mut lines[m.sel]).patch_style(hl);
         lines.push(Line::from(""));
         lines.push(Line::from(
-            "Editor command applies at once; Headroom for agents started afterwards.".dark_gray(),
+            "Editor and viewer apply at once; Headroom for agents started afterwards.".dark_gray(),
         ));
         lines.push(Line::from(
             if m.editing.is_some() {
@@ -759,6 +788,7 @@ fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
     let (m, color) = match st {
         Status::Todo => ("[ ]", Color::Reset),
         Status::Doing => ("[~]", Color::Yellow),
+        Status::Review => ("[?]", Color::Magenta),
         Status::Done => ("[x]", Color::DarkGray),
     };
     let indent = if t.parent.is_some() { "      " } else { "    " };
@@ -783,6 +813,9 @@ fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
         ));
     }
     spans.push(Span::styled(t.title.clone(), title_style));
+    if app.has_result(t.id) {
+        spans.push(Span::raw(" ▤").dark_gray().add_modifier(Modifier::DIM));
+    }
     let badge = tasks::clock_badge(tasks::time_totals(&app.tasks, t.id, tasks::now()).active);
     if !badge.is_empty() {
         spans.push(Span::raw(badge).dark_gray());
@@ -797,6 +830,7 @@ fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
     let st_color = match st {
         Status::Todo => Color::DarkGray,
         Status::Doing => Color::Yellow,
+        Status::Review => Color::Magenta,
         Status::Done => Color::Cyan,
     };
     Row::new::<Vec<Cell>>(vec![
@@ -876,6 +910,9 @@ fn task_details(app: &App, t: &Task) -> Vec<Line<'static>> {
     if let Some(line) = tasks::time_line(&tasks::time_totals(&app.tasks, t.id, tasks::now())) {
         lines.push(Line::from(line));
     }
+    if let Some(f) = tasks::existing_result(&app.results_dir, t.id) {
+        lines.push(Line::from(vec!["Result: ".bold(), Span::raw(pretty(&f))]));
+    }
     lines
 }
 
@@ -942,6 +979,10 @@ struct TaskInfo {
     has_children: bool,
     /// Effective status is done.
     done: bool,
+    /// Effective status is review.
+    review: bool,
+    /// The task has a result file.
+    has_result: bool,
     archived: bool,
     top_level: bool,
 }
@@ -984,10 +1025,23 @@ fn footer_keys(node: Option<Node>, task: TaskInfo) -> Vec<(&'static str, &'stati
             let mut v = vec![
                 ("a", "new subtask"),
                 ("⏎", "edit"),
-                ("Space", "done/undone"),
+                (
+                    "Space",
+                    if task.review {
+                        "approve"
+                    } else {
+                        "done/undone"
+                    },
+                ),
                 ("g", "assign"),
                 ("d", "delete"),
             ];
+            if (task.review || task.done) && !task.has_children {
+                v.push(("b", "send back"));
+            }
+            if task.has_result {
+                v.push(("o", "view result"));
+            }
             if task.top_level {
                 v.extend([
                     ("t", "today"),
@@ -1069,6 +1123,8 @@ mod tests {
                 TaskInfo {
                     has_children: false,
                     done,
+                    review: false,
+                    has_result: false,
                     archived,
                     top_level,
                 },
@@ -1078,6 +1134,39 @@ mod tests {
         assert_eq!(a(&t(true, false, true)), Some("archive"));
         assert_eq!(a(&t(true, true, true)), Some("unarchive"));
         assert_eq!(a(&t(true, false, false)), None, "subtasks are not archived");
+        // Review: approve / send back / view; done: send back; open: plain done/undone.
+        let info = |review, done, has_result| {
+            footer_keys(
+                Some(Node::Task(0, 1)),
+                TaskInfo {
+                    review,
+                    done,
+                    has_result,
+                    top_level: true,
+                    ..Default::default()
+                },
+            )
+        };
+        let space =
+            |k: &[(&str, &'static str)]| k.iter().find(|(k, _)| *k == "Space").map(|(_, d)| *d);
+        let r = info(true, false, true);
+        assert_eq!(space(&r), Some("approve"));
+        assert!(has(&r, "b") && has(&r, "o"));
+        let d = info(false, true, false);
+        assert_eq!(space(&d), Some("done/undone"));
+        assert!(has(&d, "b") && !has(&d, "o"));
+        let o = info(false, false, false);
+        assert!(!has(&o, "b") && !has(&o, "o") && space(&o) == Some("done/undone"));
+        assert!(has(&info(false, false, true), "o"));
+        let parent = footer_keys(
+            Some(Node::Task(0, 1)),
+            TaskInfo {
+                has_children: true,
+                done: true,
+                ..Default::default()
+            },
+        );
+        assert!(!has(&parent, "b"), "a parent follows its subtasks");
         let header = footer_keys(Some(Node::TasksHeader(0)), TaskInfo::default());
         assert!(has(&header, "A") && has(&header, "v") && has(&header, "a"));
         assert!(has(
