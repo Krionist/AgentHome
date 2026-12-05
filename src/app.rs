@@ -808,12 +808,15 @@ impl App {
                     self.message = Some((format!("Delete '{id}' (and stop it)? (y/n)"), true));
                     self.confirm_delete = Some(id);
                 }
-                _ => {
-                    self.message = Some((
-                        "Select an agent (an instance cannot be deleted)".into(),
-                        true,
-                    ))
-                }
+                // An instance (`~N`) is not stored: deleting it means stopping it.
+                _ => match self.selected_instance().filter(|&(_, n)| n > 1) {
+                    Some((a, n)) => {
+                        let id = a.instance_id(n);
+                        self.message = Some((format!("Stop instance '{id}'? (y/n)"), true));
+                        self.confirm_stop = Some(id);
+                    }
+                    None => self.message = Some(("Select an agent or an instance".into(), true)),
+                },
             },
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('S') => {

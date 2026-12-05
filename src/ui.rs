@@ -409,7 +409,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 "a",
                 "new agent: on a repo for the repo, on the Project row for the project",
             ),
-            ("d", "delete the agent (y/n)"),
+            ("d", "delete the agent, or stop an instance (y/n)"),
             ("Other", ""),
             ("E", "edit agents.toml (then R)"),
             ("R", "reload the config"),
