@@ -805,6 +805,21 @@ pub fn draw(f: &mut Frame, app: &App) {
             ),
             ("tmux", tmux_help(app.open_mode())),
         ];
+        // Only the section of the selected row: task hints on tasks, agent hints elsewhere.
+        let on_tasks = matches!(
+            app.selected_node(),
+            Some(Node::TasksHeader(_) | Node::DayGroup(..) | Node::Task(..))
+        );
+        let mut skip = false;
+        let help: Vec<_> = help
+            .iter()
+            .filter(|(k, d)| {
+                if d.is_empty() {
+                    skip = (*k == "Agents" && on_tasks) || (*k == "Tasks" && !on_tasks);
+                }
+                !skip
+            })
+            .collect();
         let area = f.area();
         let w = 112.min(area.width);
         let h = (help.len() as u16 + 4).min(area.height);
