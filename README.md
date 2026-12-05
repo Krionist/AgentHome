@@ -138,7 +138,7 @@ shows `#<id>` for its unfinished assigned task.
 
 | Key (on a task row) | Action |
 |---|---|
-| `a` | New subtask (on a subtask: a sibling); on the Tasks header: new top-level task. Title, then description (optional) |
+| `a` | New subtask (on a subtask: a sibling); on the Tasks header: new top-level task for today; on a day group header: new top-level task on that day (Overdue: today, No date: no day). Title, then description (optional) |
 | `Enter` | Edit title and description |
 | `Space` | Toggle done (leaf tasks) |
 | `h` / `l` | Collapse / expand the subtasks |
@@ -146,6 +146,28 @@ shows `#<id>` for its unfinished assigned task.
 | `d` | Delete with its subtasks (y/n) |
 | `A` | Archive a done top-level task (archived: restore it); on the Tasks header: archive all done tasks of the project |
 | `v` | Show / hide archived tasks |
+| `t` | Move the task to today |
+| `m` | Move the task to another day: popup with one text field (prefilled with the current day; typing replaces it), `Enter` applies, an invalid day keeps the popup open with the error, `Esc` cancels |
+| `>` / `<` | Move the task one day later / earlier (a task without a day counts from today) |
+| `p` | Cycle the priority: none, `!` low, `!!` med, `!!!` high |
+
+`t`, `m`, `>`, `<` and `p` work on top-level tasks only; a subtask follows its parent's day and priority
+(on a subtask they report "use the parent task"). After a change the selection follows the task to its new group.
+
+**Day groups.** The top-level tasks are grouped by day under the `── Tasks ──` header. Each group has its own
+header row (`▾ Today · Sat Dec 5  (3)`: label and the number of non-archived tasks), the tasks below it
+sorted by priority (high first), then id; subtasks stay under their parent. Groups, in order: `Overdue` (not
+done and planned before today), then the days in ascending order (`Today · Sat Dec 5`, `Tomorrow · Sun Dec 6`,
+`Mon Dec 7` within the next 7 days, `Dec 14` later, `2027-01-03` in another year; a done task of a past day stays
+under its own day, e.g. `Fri Dec 4`), and `No date` last. Empty groups are not shown. `h` / `l` / `Space` collapse /
+expand a group header; past groups whose tasks are all done start collapsed. A new top-level task is planned
+for today by default. The priority is shown as `!!!` (red), `!!` (yellow), `!` (cyan) before the title, and `Day:` /
+`Priority:` are in the details panel. "Today" is the local date (via the `chrono` crate).
+
+Days are written as: `today`, `tomorrow`, `YYYY-MM-DD`, `MM-DD` (this year, next year if already past),
+`+N` / `-N` (days from today), a weekday (`mon`..`sun` or `monday`..`sunday`: the next such day, never today),
+`none` (no day). They are stored in `tasks.json` as `"day": "YYYY-MM-DD"` and `"priority": "low|med|high"`
+(left out when unset, so old files stay readable: a task without a day is in `No date`).
 
 After a new task is created, the assign popup opens right away (`Esc` leaves the task unassigned).
 
@@ -166,13 +188,16 @@ request to report the result) is the agent's first prompt:
 **CLI (`agenthome task`)** works on `tasks.json` only (it does not read the config), so agents can use it:
 
 ```
-agenthome task list [--project <name>] [--all]  # #id [x|~| ] status  project  title  (assignee); subtasks indented; --all: with archived
+agenthome task list [--project <name>] [--all]  # grouped by day (header line per group); #id [x|~| ] status  project  !!! title  (assignee); subtasks indented; --all: with archived
 agenthome task archive <id>                # a done top-level task (and its subtasks)
 agenthome task archive --done [--project <name>]  # every done task (all projects without --project)
 agenthome task unarchive <id>
 agenthome task done|doing|todo <id>        # a task with subtasks: error, its status follows its subtasks
 agenthome task show <id>                   # the task text (title, description, parent, how to finish)
-agenthome task add <project> <title> [--description <text>] [--parent <id>]
+agenthome task add <project> <title> [--description <text>] [--parent <id>] [--day <day>] [--priority <none|low|med|high>]  # day: today by default, ignored for subtasks
+agenthome task move <id> <day>             # today, tomorrow, YYYY-MM-DD, MM-DD, +N, -N, mon..sun, none (top-level tasks)
+agenthome task today <id>
+agenthome task priority <id> <none|low|med|high>
 ```
 
 An assigned agent's prompt tells it to run `agenthome task done <id>` when finished, so it ticks the task off

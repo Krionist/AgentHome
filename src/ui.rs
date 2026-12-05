@@ -4,7 +4,7 @@ use crate::app::{App, AssignStep, Node, Step, TaskField};
 use crate::config::{Agent, pretty};
 use crate::launch::{self, State};
 use crate::prefs;
-use crate::tasks::{self, Status, Task};
+use crate::tasks::{self, DayGroup, Priority, Status, Task};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -183,6 +183,22 @@ pub fn draw(f: &mut Frame, app: &App) {
                         Span::raw(hint).dark_gray(),
                     ])
                 }
+                Node::DayGroup(pi, g) => {
+                    let (collapsed, n) = app.day_group_view(pi, g);
+                    let arrow = if collapsed { "▸" } else { "▾" };
+                    Row::new(vec![
+                        Span::raw(""),
+                        Span::styled(
+                            format!("  {arrow} {}", g.label(app.today())),
+                            if g == DayGroup::Overdue {
+                                Style::new().fg(Color::Red).bold()
+                            } else {
+                                Style::new().bold()
+                            },
+                        ),
+                        Span::raw(format!("({n})")).dark_gray(),
+                    ])
+                }
                 Node::Task(_, id) => match tasks::get(&app.tasks, id) {
                     Some(t) => task_row(app, t),
                     None => Row::new(vec![Span::raw("")]),
@@ -255,6 +271,17 @@ pub fn draw(f: &mut Frame, app: &App) {
                 Line::from(vec!["Tasks: ".bold(), Span::raw(n.to_string())]),
                 Line::from("a: new task".dark_gray()),
                 Line::from("A: archive done tasks, v: show/hide archived".dark_gray()),
+            ]
+        }
+        (Some(Node::DayGroup(pi, g)), Some(_)) => {
+            let (_, n) = app.day_group_view(pi, g);
+            vec![
+                Line::from(vec![
+                    "Day: ".bold(),
+                    Span::raw(g.label(app.today())),
+                    Span::raw(format!("  ({n})")).dark_gray(),
+                ]),
+                Line::from("a: new task on this day, h/l/Space: collapse/expand".dark_gray()),
             ]
         }
         (Some(Node::Task(_, id)), Some(_)) => match tasks::get(&app.tasks, id) {
@@ -430,6 +457,28 @@ pub fn draw(f: &mut Frame, app: &App) {
         }
     }
 
+    if let Some(d) = &app.day_form {
+        let r = centered(f.area(), 72, 5);
+        f.render_widget(Clear, r);
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(format!("Day: {}▏", d.input)),
+                Line::from(""),
+                Line::from(
+                    "today, tomorrow, YYYY-MM-DD, MM-DD, +N/-N, mon..sun, none. Enter: move, Esc: cancel"
+                        .dark_gray(),
+                ),
+            ])
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(" Move task #{} to day ", d.task)),
+            ),
+            r,
+        );
+    }
+
     if let Some(t) = &app.task_form {
         let r = centered(f.area(), 72, 8);
         f.render_widget(Clear, r);
@@ -437,7 +486,12 @@ pub fn draw(f: &mut Frame, app: &App) {
         let title = match (t.edit, t.parent) {
             (Some(id), _) => format!(" Edit task #{id} "),
             (None, Some(p)) => format!(" New subtask of #{p}: {} ", t.project),
-            (None, None) => format!(" New task: {} ", t.project),
+            (None, None) => format!(
+                " New task ({}): {} ",
+                t.day
+                    .map_or("No date".into(), |d| DayGroup::Day(d).label(app.today())),
+                t.project
+            ),
         };
         f.render_widget(
             Paragraph::new(vec![
@@ -559,6 +613,18 @@ pub fn draw(f: &mut Frame, app: &App) {
                 "on the Tasks header: new task; on a task: new subtask (then pick an agent, Esc to skip)",
             ),
             ("Enter", "edit the task's title and description"),
+            ("t", "top-level task: move it to today"),
+            (
+                "m",
+                "move it to another day (today, tomorrow, 2026-12-24, 12-24, +3, mon, none)",
+            ),
+            ("> / <", "move it one day later / earlier"),
+            ("p", "cycle the priority (none, !, !!, !!!)"),
+            ("a", "on a day group header: new task on that day"),
+            (
+                "h / l / Space",
+                "on a day group header: collapse / expand it",
+            ),
             ("Space", "task: toggle done"),
             ("h / l", "task: collapse / expand its subtasks"),
             ("g", "assign the task to an agent (starts it if stopped)"),
@@ -709,10 +775,14 @@ fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
         Style::new()
     };
     let arch = if t.archived { "▣ " } else { "" };
-    let mut spans = vec![Span::styled(
-        format!("{fold}{arch}{}", t.title),
-        title_style,
-    )];
+    let mut spans = vec![Span::styled(format!("{fold}{arch}"), title_style)];
+    if t.parent.is_none() && t.priority != Priority::None {
+        spans.push(Span::styled(
+            format!("{} ", t.priority.mark()),
+            Style::new().fg(priority_color(t.priority)).bold(),
+        ));
+    }
+    spans.push(Span::styled(t.title.clone(), title_style));
     if let Some((d, n)) = tasks::progress(&app.tasks, t.id) {
         spans.push(Span::raw(format!("  {d}/{n}")).dark_gray());
     }
@@ -739,6 +809,14 @@ fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
     ])
 }
 
+fn priority_color(p: Priority) -> Color {
+    match p {
+        Priority::High => Color::Red,
+        Priority::Med => Color::Yellow,
+        Priority::Low | Priority::None => Color::Cyan,
+    }
+}
+
 /// Details panel lines of a task.
 fn task_details(app: &App, t: &Task) -> Vec<Line<'static>> {
     let st = tasks::effective_status(&app.tasks, t);
@@ -758,6 +836,19 @@ fn task_details(app: &App, t: &Task) -> Vec<Line<'static>> {
         ]),
         Line::from(vec!["Status: ".bold(), Span::raw(label)]),
     ];
+    if t.parent.is_none() {
+        lines.push(Line::from(vec![
+            "Day: ".bold(),
+            match t.day {
+                Some(d) => Span::raw(tasks::DayGroup::Day(d).label(app.today())),
+                None => "-".dark_gray(),
+            },
+        ]));
+        lines.push(Line::from(vec![
+            "Priority: ".bold(),
+            Span::raw(t.priority.label()),
+        ]));
+    }
     if t.archived {
         lines.push(Line::from(vec!["Archived: ".bold(), Span::raw("yes")]));
     }
@@ -876,6 +967,11 @@ fn footer_keys(node: Option<Node>, task: TaskInfo) -> Vec<(&'static str, &'stati
             ("A", "archive done"),
             ("v", "show/hide archived"),
         ],
+        Some(Node::DayGroup(..)) => vec![
+            ("a", "new task"),
+            ("h/l", "collapse"),
+            ("v", "show/hide archived"),
+        ],
         Some(Node::Task(..)) => {
             let mut v = vec![
                 ("a", "new subtask"),
@@ -884,6 +980,14 @@ fn footer_keys(node: Option<Node>, task: TaskInfo) -> Vec<(&'static str, &'stati
                 ("g", "assign"),
                 ("d", "delete"),
             ];
+            if task.top_level {
+                v.extend([
+                    ("t", "today"),
+                    ("m", "move"),
+                    ("</>", "day"),
+                    ("p", "priority"),
+                ]);
+            }
             if task.has_children {
                 v.push(("h/l", "collapse/expand"));
             }
@@ -978,6 +1082,26 @@ mod tests {
             ),
             "h/l"
         ));
+
+        // Planning keys only on a top-level task.
+        let plan = |top_level| {
+            footer_keys(
+                Some(Node::Task(0, 1)),
+                TaskInfo {
+                    top_level,
+                    ..Default::default()
+                },
+            )
+        };
+        for k in ["t", "m", "</>", "p"] {
+            assert!(has(&plan(true), k) && !has(&plan(false), k), "{k}");
+        }
+        let group = footer_keys(
+            Some(Node::DayGroup(0, DayGroup::NoDate)),
+            TaskInfo::default(),
+        );
+        assert!(has(&group, "a") && has(&group, "h/l") && !has(&group, "g") && !has(&group, "t"));
+        assert!(group.contains(&("a", "new task")));
 
         let repo = footer_keys(Some(Node::Repo(0, 0)), TaskInfo::default());
         assert!(has(&repo, "a") && !has(&repo, "g") && !has(&repo, "s"));

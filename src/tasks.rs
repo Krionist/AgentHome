@@ -2,6 +2,7 @@
 //! subtasks (two levels at most). All logic works on a plain `Vec<Task>`.
 
 use anyhow::{Context, Result, bail};
+use chrono::{Datelike, NaiveDate, TimeDelta, Weekday};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -30,6 +31,65 @@ impl Status {
     }
 }
 
+/// Task priority; the order is the sort order (High is the greatest).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Priority {
+    #[default]
+    None,
+    Low,
+    Med,
+    High,
+}
+
+impl Priority {
+    pub fn label(self) -> &'static str {
+        match self {
+            Priority::None => "none",
+            Priority::Low => "low",
+            Priority::Med => "med",
+            Priority::High => "high",
+        }
+    }
+
+    /// The marker shown before the title (`!!!` high, `!!` med, `!` low, empty: none).
+    pub fn mark(self) -> &'static str {
+        match self {
+            Priority::None => "",
+            Priority::Low => "!",
+            Priority::Med => "!!",
+            Priority::High => "!!!",
+        }
+    }
+
+    pub fn parse(input: &str) -> Result<Priority> {
+        match input.trim().to_lowercase().as_str() {
+            "none" => Ok(Priority::None),
+            "low" => Ok(Priority::Low),
+            "med" => Ok(Priority::Med),
+            "high" => Ok(Priority::High),
+            _ => bail!(
+                "unknown priority '{}': use none, low, med or high",
+                input.trim()
+            ),
+        }
+    }
+
+    /// none -> low -> med -> high -> none.
+    pub fn next(self) -> Priority {
+        match self {
+            Priority::None => Priority::Low,
+            Priority::Low => Priority::Med,
+            Priority::Med => Priority::High,
+            Priority::High => Priority::None,
+        }
+    }
+
+    fn is_none(&self) -> bool {
+        *self == Priority::None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Task {
     pub id: u32,
@@ -51,6 +111,12 @@ pub struct Task {
     /// Archived (top-level tasks only; its subtasks are archived with it).
     #[serde(default, skip_serializing_if = "is_false")]
     pub archived: bool,
+    /// The day the task is planned for (top-level tasks only; a subtask follows its parent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day: Option<NaiveDate>,
+    /// Priority (top-level tasks only; a subtask follows its parent).
+    #[serde(default, skip_serializing_if = "Priority::is_none")]
+    pub priority: Priority,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -98,12 +164,34 @@ fn get_mut(tasks: &mut [Task], id: u32) -> Result<&mut Task> {
 
 /// Adds a task and returns its id (max id + 1). `parent` must be an existing top-level task
 /// of the same project.
+#[cfg(test)]
 pub fn add(
     tasks: &mut Vec<Task>,
     project: &str,
     title: &str,
     description: &str,
     parent: Option<u32>,
+) -> Result<u32> {
+    add_planned(
+        tasks,
+        project,
+        title,
+        description,
+        parent,
+        None,
+        Priority::None,
+    )
+}
+
+/// Like `add`, with a day and a priority. A subtask gets neither (it follows its parent).
+pub fn add_planned(
+    tasks: &mut Vec<Task>,
+    project: &str,
+    title: &str,
+    description: &str,
+    parent: Option<u32>,
+    day: Option<NaiveDate>,
+    priority: Priority,
 ) -> Result<u32> {
     let title = title.trim();
     if title.is_empty() {
@@ -134,6 +222,12 @@ pub fn add(
         parent,
         notified: true,
         archived: false,
+        day: day.filter(|_| parent.is_none()),
+        priority: if parent.is_none() {
+            priority
+        } else {
+            Priority::None
+        },
     });
     Ok(id)
 }
@@ -305,6 +399,188 @@ pub fn toggle_done(tasks: &mut [Task], id: u32) -> Result<()> {
     Ok(())
 }
 
+/// Local date of today.
+pub fn today() -> NaiveDate {
+    chrono::Local::now().date_naive()
+}
+
+/// Parses a day: `today`, `tomorrow`, `YYYY-MM-DD`, `MM-DD` (this year, or next if already
+/// past), `+N` / `-N` (days from today), a weekday (`mon`..`sun` or the full name: the next
+/// such day, never today) or `none` (no day).
+pub fn parse_day(input: &str, today: NaiveDate) -> Result<Option<NaiveDate>> {
+    let s = input.trim().to_lowercase();
+    let bad = || {
+        anyhow::anyhow!(
+            "invalid day '{}': use today, tomorrow, YYYY-MM-DD, MM-DD, +N, -N, a weekday (mon..sun) or none",
+            input.trim()
+        )
+    };
+    let offset = |n: i64| {
+        TimeDelta::try_days(n)
+            .and_then(|d| today.checked_add_signed(d))
+            .map(Some)
+            .ok_or_else(bad)
+    };
+    match s.as_str() {
+        "" => return Err(bad()),
+        "none" => return Ok(None),
+        "today" => return Ok(Some(today)),
+        "tomorrow" => return offset(1),
+        _ => {}
+    }
+    if (s.starts_with('+') || s.starts_with('-'))
+        && let Ok(n) = s.parse::<i64>()
+    {
+        return offset(n);
+    }
+    let parts: Vec<&str> = s.split('-').collect();
+    let num = |p: &str| p.parse::<u32>().ok().filter(|_| !p.starts_with('+'));
+    match parts.as_slice() {
+        [y, m, d] => {
+            let (y, m, d) = (y.parse::<i32>().map_err(|_| bad())?, num(m), num(d));
+            let (Some(m), Some(d)) = (m, d) else {
+                return Err(bad());
+            };
+            return NaiveDate::from_ymd_opt(y, m, d).map(Some).ok_or_else(bad);
+        }
+        [m, d] => {
+            let (Some(m), Some(d)) = (num(m), num(d)) else {
+                return Err(bad());
+            };
+            let this = NaiveDate::from_ymd_opt(today.year(), m, d).ok_or_else(bad)?;
+            if this >= today {
+                return Ok(Some(this));
+            }
+            return NaiveDate::from_ymd_opt(today.year() + 1, m, d)
+                .map(Some)
+                .ok_or_else(bad);
+        }
+        _ => {}
+    }
+    let wd: Weekday = s.parse().map_err(|_| bad())?;
+    let ahead = (wd.num_days_from_monday() + 7 - today.weekday().num_days_from_monday()) % 7;
+    offset(if ahead == 0 { 7 } else { ahead.into() })
+}
+
+/// A top-level task, for the day/priority functions.
+fn top_level_mut(tasks: &mut [Task], id: u32) -> Result<&mut Task> {
+    let t = get_mut(tasks, id)?;
+    if t.parent.is_some() {
+        bail!("task #{id} is a subtask: change the parent task");
+    }
+    Ok(t)
+}
+
+/// Moves a top-level task to a day (`None`: no day).
+pub fn set_day(tasks: &mut [Task], id: u32, day: Option<NaiveDate>) -> Result<()> {
+    top_level_mut(tasks, id)?.day = day;
+    Ok(())
+}
+
+/// Moves a top-level task by `delta` days (a task without a day counts from `today`).
+pub fn shift_day(tasks: &mut [Task], id: u32, delta: i64, today: NaiveDate) -> Result<()> {
+    let t = top_level_mut(tasks, id)?;
+    t.day = Some(
+        TimeDelta::try_days(delta)
+            .and_then(|d| t.day.unwrap_or(today).checked_add_signed(d))
+            .context("the date is out of range")?,
+    );
+    Ok(())
+}
+
+pub fn set_priority(tasks: &mut [Task], id: u32, priority: Priority) -> Result<()> {
+    top_level_mut(tasks, id)?.priority = priority;
+    Ok(())
+}
+
+/// none -> low -> med -> high -> none; returns the new priority.
+pub fn cycle_priority(tasks: &mut [Task], id: u32) -> Result<Priority> {
+    let t = top_level_mut(tasks, id)?;
+    t.priority = t.priority.next();
+    Ok(t.priority)
+}
+
+/// Day group of a top-level task. The order is the display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DayGroup {
+    /// Not done and planned before today.
+    Overdue,
+    Day(NaiveDate),
+    NoDate,
+}
+
+impl DayGroup {
+    /// Stable key (for the collapsed set).
+    pub fn key(self) -> String {
+        match self {
+            DayGroup::Overdue => "overdue".into(),
+            DayGroup::Day(d) => d.format("%Y-%m-%d").to_string(),
+            DayGroup::NoDate => "none".into(),
+        }
+    }
+
+    /// Group header text.
+    pub fn label(self, today: NaiveDate) -> String {
+        let d = match self {
+            DayGroup::Overdue => return "Overdue".into(),
+            DayGroup::NoDate => return "No date".into(),
+            DayGroup::Day(d) => d,
+        };
+        let ahead = (d - today).num_days();
+        let long = d.format("%a %b %-d");
+        match ahead {
+            0 => format!("Today · {long}"),
+            1 => format!("Tomorrow · {long}"),
+            _ if d.year() != today.year() => d.format("%Y-%m-%d").to_string(),
+            2..=7 | ..0 => long.to_string(),
+            _ => d.format("%b %-d").to_string(),
+        }
+    }
+}
+
+pub fn group_key(tasks: &[Task], t: &Task, today: NaiveDate) -> DayGroup {
+    match t.day {
+        None => DayGroup::NoDate,
+        Some(d) if d < today && effective_status(tasks, t) != Status::Done => DayGroup::Overdue,
+        Some(d) => DayGroup::Day(d),
+    }
+}
+
+/// Splits top-level tasks into day groups (display order). Within a group: priority
+/// (high first), then id.
+pub fn group_tasks<'a>(
+    tasks: &'a [Task],
+    tops: Vec<&'a Task>,
+    today: NaiveDate,
+) -> Vec<(DayGroup, Vec<&'a Task>)> {
+    let mut groups: Vec<(DayGroup, Vec<&Task>)> = Vec::new();
+    for t in tops {
+        let g = group_key(tasks, t, today);
+        match groups.iter_mut().find(|(k, _)| *k == g) {
+            Some((_, v)) => v.push(t),
+            None => groups.push((g, vec![t])),
+        }
+    }
+    groups.sort_by_key(|(g, _)| *g);
+    for (_, v) in &mut groups {
+        v.sort_by_key(|t| (std::cmp::Reverse(t.priority), t.id));
+    }
+    groups
+}
+
+/// Past day groups whose tasks are all done start collapsed.
+pub fn default_collapsed(
+    tasks: &[Task],
+    group: DayGroup,
+    members: &[&Task],
+    today: NaiveDate,
+) -> bool {
+    matches!(group, DayGroup::Day(d) if d < today)
+        && members
+            .iter()
+            .all(|t| effective_status(tasks, t) == Status::Done)
+}
+
 /// The first prompt an agent gets for the task.
 pub fn prompt_for(tasks: &[Task], t: &Task) -> String {
     let mut s = format!("Task #{}: {}\n", t.id, t.title);
@@ -381,18 +657,41 @@ pub fn cli_set(path: &Path, id: u32, status: Status) -> Result<String> {
     Ok(format!("task #{id} marked {}", status.label()))
 }
 
-/// `agenthome task add`: returns the confirmation.
+/// `agenthome task add`: returns the confirmation. `day` is ignored for a subtask.
 pub fn cli_add(
     path: &Path,
     project: &str,
     title: &str,
     description: &str,
     parent: Option<u32>,
+    day: Option<NaiveDate>,
+    priority: Priority,
 ) -> Result<String> {
     let mut v = load(path)?;
-    let id = add(&mut v, project, title, description, parent)?;
+    let id = add_planned(&mut v, project, title, description, parent, day, priority)?;
     save(path, &v)?;
     Ok(format!("task #{id} added"))
+}
+
+/// `agenthome task move <id> <day>`: `day` as `parse_day` reads it.
+pub fn cli_move(path: &Path, id: u32, day: &str, today: NaiveDate) -> Result<String> {
+    let day = parse_day(day, today)?;
+    let mut v = load(path)?;
+    set_day(&mut v, id, day)?;
+    save(path, &v)?;
+    Ok(match day {
+        Some(d) => format!("task #{id} moved to {}", d.format("%Y-%m-%d")),
+        None => format!("task #{id} has no day now"),
+    })
+}
+
+/// `agenthome task priority <id> <p>`.
+pub fn cli_priority(path: &Path, id: u32, priority: &str) -> Result<String> {
+    let p = Priority::parse(priority)?;
+    let mut v = load(path)?;
+    set_priority(&mut v, id, p)?;
+    save(path, &v)?;
+    Ok(format!("task #{id} priority {}", p.label()))
 }
 
 /// `agenthome task archive|unarchive <id>`: returns the confirmation.
@@ -427,16 +726,16 @@ pub fn cli_archive_done(path: &Path, project: Option<&str>) -> Result<String> {
     Ok(format!("{n} task(s) archived"))
 }
 
-/// `agenthome task list`: one line per task, subtasks indented under their parent. Archived
-/// tasks (status shown as `archived`) are listed only with `all`.
-pub fn cli_list(path: &Path, project: Option<&str>, all: bool) -> Result<Vec<String>> {
+/// `agenthome task list`: tasks grouped by day (group header line, then its tasks with the
+/// priority mark before the title; subtasks indented under their parent). Archived tasks
+/// (status shown as `archived`) are listed only with `all`.
+pub fn cli_list(
+    path: &Path,
+    project: Option<&str>,
+    all: bool,
+    today: NaiveDate,
+) -> Result<Vec<String>> {
     let v = load(path)?;
-    let mut projects: Vec<&str> = Vec::new();
-    for t in &v {
-        if !projects.contains(&t.project.as_str()) {
-            projects.push(&t.project);
-        }
-    }
     let line = |t: &Task, indent: &str| {
         let st = effective_status(&v, t);
         let mark = match st {
@@ -448,22 +747,29 @@ pub fn cli_list(path: &Path, project: Option<&str>, all: bool) -> Result<Vec<Str
             .assignee
             .as_ref()
             .map_or(String::new(), |a| format!("  ({a})"));
+        let prio = match t.parent {
+            None if t.priority != Priority::None => format!("{} ", t.priority.mark()),
+            _ => String::new(),
+        };
         format!(
-            "{indent}#{} [{mark}] {:<5}  {}  {}{who}",
+            "{indent}#{} [{mark}] {:<5}  {}  {prio}{}{who}",
             t.id,
             if t.archived { "archived" } else { st.label() },
             t.project,
             t.title
         )
     };
+    let tops = v
+        .iter()
+        .filter(|t| t.parent.is_none() && (all || !t.archived))
+        .filter(|t| project.is_none_or(|p| p == t.project))
+        .collect();
     let mut out = Vec::new();
-    for p in projects
-        .into_iter()
-        .filter(|p| project.is_none_or(|q| q == *p))
-    {
-        for t in top_level(&v, p).into_iter().filter(|t| all || !t.archived) {
-            out.push(line(t, ""));
-            out.extend(children(&v, t.id).into_iter().map(|c| line(c, "  ")));
+    for (g, members) in group_tasks(&v, tops, today) {
+        out.push(g.label(today));
+        for t in members {
+            out.push(line(t, "  "));
+            out.extend(children(&v, t.id).into_iter().map(|c| line(c, "    ")));
         }
     }
     Ok(out)
@@ -697,27 +1003,72 @@ mod tests {
     #[test]
     fn cli_add_and_list() {
         let f = temp_store("list");
-        assert!(cli_list(&f, None, false).unwrap().is_empty());
-        assert_eq!(cli_add(&f, "p", "Top", "", None).unwrap(), "task #1 added");
-        cli_add(&f, "p", "Sub", "d", Some(1)).unwrap();
-        cli_add(&f, "q", "Other", "", None).unwrap();
-        cli_add(&f, "p", "Late", "", None).unwrap();
-        assert!(cli_add(&f, "p", "x", "", Some(9)).is_err());
+        let (t0, t1) = (d(2026, 12, 5), d(2026, 12, 6));
+        let n = Priority::None;
+        assert!(cli_list(&f, None, false, t0).unwrap().is_empty());
+        assert_eq!(
+            cli_add(&f, "p", "Top", "", None, Some(t0), n).unwrap(),
+            "task #1 added"
+        );
+        cli_add(&f, "p", "Sub", "d", Some(1), Some(t1), Priority::High).unwrap();
+        cli_add(&f, "q", "Other", "", None, Some(t0), Priority::High).unwrap();
+        cli_add(&f, "p", "Late", "", None, Some(t1), n).unwrap();
+        assert!(cli_add(&f, "p", "x", "", Some(9), None, n).is_err());
         cli_set(&f, 2, Status::Done).unwrap();
         let mut v = load(&f).unwrap();
+        assert_eq!((v[1].day, v[1].priority), (None, Priority::None));
         assign(&mut v, 4, "p/dev", true).unwrap();
         save(&f, &v).unwrap();
         assert_eq!(
-            cli_list(&f, None, false).unwrap(),
+            cli_list(&f, None, false, t0).unwrap(),
             [
-                "#1 [x] done   p  Top",
-                "  #2 [x] done   p  Sub",
-                "#4 [~] doing  p  Late  (p/dev)",
-                "#3 [ ] todo   q  Other",
+                "Today · Sat Dec 5",
+                "  #3 [ ] todo   q  !!! Other",
+                "  #1 [x] done   p  Top",
+                "    #2 [x] done   p  Sub",
+                "Tomorrow · Sun Dec 6",
+                "  #4 [~] doing  p  Late  (p/dev)",
             ]
         );
-        assert_eq!(cli_list(&f, Some("q"), false).unwrap().len(), 1);
-        assert!(cli_list(&f, Some("none"), false).unwrap().is_empty());
+        assert_eq!(cli_list(&f, Some("q"), false, t0).unwrap().len(), 2);
+        assert!(cli_list(&f, Some("none"), false, t0).unwrap().is_empty());
+        std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn cli_move_today_priority() {
+        let f = temp_store("move");
+        let t0 = d(2026, 12, 5);
+        cli_add(&f, "p", "A", "", None, None, Priority::None).unwrap();
+        cli_add(&f, "p", "B", "", Some(1), None, Priority::None).unwrap();
+        assert_eq!(
+            cli_move(&f, 1, "+3", t0).unwrap(),
+            "task #1 moved to 2026-12-08"
+        );
+        assert_eq!(
+            cli_move(&f, 1, "none", t0).unwrap(),
+            "task #1 has no day now"
+        );
+        assert_eq!(
+            cli_move(&f, 1, "today", t0).unwrap(),
+            "task #1 moved to 2026-12-05"
+        );
+        assert!(cli_move(&f, 1, "soon", t0).is_err());
+        assert!(
+            cli_move(&f, 2, "today", t0)
+                .unwrap_err()
+                .to_string()
+                .contains("subtask")
+        );
+        assert_eq!(cli_priority(&f, 1, "med").unwrap(), "task #1 priority med");
+        assert!(cli_priority(&f, 1, "urgent").is_err());
+        assert!(cli_priority(&f, 2, "low").is_err());
+        let v = load(&f).unwrap();
+        assert_eq!((v[0].day, v[0].priority), (Some(t0), Priority::Med));
+        assert_eq!(
+            cli_list(&f, None, false, t0).unwrap()[..2],
+            ["Today · Sat Dec 5", "  #1 [ ] todo   p  !! A"]
+        );
         std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
     }
 
@@ -797,9 +1148,10 @@ mod tests {
     #[test]
     fn cli_archive_and_list_all() {
         let f = temp_store("archive");
-        cli_add(&f, "p", "A", "", None).unwrap();
-        cli_add(&f, "p", "B", "", None).unwrap();
-        cli_add(&f, "q", "C", "", None).unwrap();
+        let n = Priority::None;
+        cli_add(&f, "p", "A", "", None, None, n).unwrap();
+        cli_add(&f, "p", "B", "", None, None, n).unwrap();
+        cli_add(&f, "q", "C", "", None, None, n).unwrap();
         for id in [1, 3] {
             cli_set(&f, id, Status::Done).unwrap();
         }
@@ -810,13 +1162,15 @@ mod tests {
                 .contains("only done")
         );
         assert_eq!(cli_archive(&f, 1, false).unwrap(), "task #1 archived");
-        assert_eq!(cli_list(&f, None, false).unwrap().len(), 2);
+        let t0 = d(2026, 12, 5);
+        assert_eq!(cli_list(&f, None, false, t0).unwrap().len(), 3);
         assert_eq!(
-            cli_list(&f, None, true).unwrap(),
+            cli_list(&f, None, true, t0).unwrap(),
             [
-                "#1 [x] archived  p  A",
-                "#2 [ ] todo   p  B",
-                "#3 [x] done   q  C"
+                "No date",
+                "  #1 [x] archived  p  A",
+                "  #2 [ ] todo   p  B",
+                "  #3 [x] done   q  C"
             ]
         );
         assert_eq!(cli_archive(&f, 1, true).unwrap(), "task #1 unarchived");
@@ -826,7 +1180,7 @@ mod tests {
         );
         assert_eq!(cli_archive_done(&f, None).unwrap(), "1 task(s) archived");
         assert_eq!(cli_archive_done(&f, None).unwrap(), "0 task(s) archived");
-        assert_eq!(cli_list(&f, None, false).unwrap().len(), 1);
+        assert_eq!(cli_list(&f, None, false, t0).unwrap().len(), 2);
         std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
     }
 
@@ -846,5 +1200,202 @@ mod tests {
         std::fs::write(&f, "not json").unwrap();
         assert!(load(&f).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    /// 2026-12-05 is a Saturday.
+    const TODAY: (i32, u32, u32) = (2026, 12, 5);
+
+    fn today() -> NaiveDate {
+        d(TODAY.0, TODAY.1, TODAY.2)
+    }
+
+    #[test]
+    fn parse_day_forms() {
+        let t = today();
+        let p = |s: &str| parse_day(s, t).unwrap();
+        assert_eq!(p("today"), Some(t));
+        assert_eq!(p(" Tomorrow "), Some(d(2026, 12, 6)));
+        assert_eq!(p("none"), None);
+        assert_eq!(p("2027-01-03"), Some(d(2027, 1, 3)));
+        assert_eq!(p("2026-1-3"), Some(d(2026, 1, 3)));
+        assert_eq!(p("12-25"), Some(d(2026, 12, 25)));
+        assert_eq!(p("12-05"), Some(t), "today itself stays this year");
+        assert_eq!(p("12-04"), Some(d(2027, 12, 4)), "past MM-DD: next year");
+        assert_eq!(p("01-02"), Some(d(2027, 1, 2)));
+        assert_eq!(p("+0"), Some(t));
+        assert_eq!(p("+3"), Some(d(2026, 12, 8)));
+        assert_eq!(p("-5"), Some(d(2026, 11, 30)));
+        assert_eq!(p("+30"), Some(d(2027, 1, 4)));
+        assert_eq!(p("sun"), Some(d(2026, 12, 6)));
+        assert_eq!(p("Monday"), Some(d(2026, 12, 7)));
+        assert_eq!(p("fri"), Some(d(2026, 12, 11)));
+        assert_eq!(
+            p("sat"),
+            Some(d(2026, 12, 12)),
+            "the weekday of today is +7"
+        );
+        assert_eq!(p("saturday"), Some(d(2026, 12, 12)));
+        for bad in [
+            "",
+            "  ",
+            "soon",
+            "13-01",
+            "2026-02-30",
+            "02-30",
+            "+x",
+            "1-2-3-4",
+            "++2",
+        ] {
+            let e = parse_day(bad, t).unwrap_err().to_string();
+            assert!(e.starts_with("invalid day"), "{bad}: {e}");
+        }
+        assert!(parse_day("+99999999999", t).is_err());
+    }
+
+    #[test]
+    fn shift_set_and_priority() {
+        let t = today();
+        let mut v = sample();
+        shift_day(&mut v, 4, 1, t).unwrap();
+        assert_eq!(get(&v, 4).unwrap().day, Some(d(2026, 12, 6)), "from today");
+        shift_day(&mut v, 4, -3, t).unwrap();
+        assert_eq!(get(&v, 4).unwrap().day, Some(d(2026, 12, 3)));
+        set_day(&mut v, 4, None).unwrap();
+        assert_eq!(get(&v, 4).unwrap().day, None);
+        for r in [
+            set_day(&mut v, 2, None),
+            shift_day(&mut v, 2, 1, t),
+            set_priority(&mut v, 2, Priority::High),
+        ] {
+            assert!(r.unwrap_err().to_string().contains("subtask"));
+        }
+        assert!(cycle_priority(&mut v, 2).is_err());
+        assert!(shift_day(&mut v, 99, 1, t).is_err());
+        assert!(shift_day(&mut v, 4, i64::MAX, t).is_err());
+        let seq: Vec<Priority> = (0..5).map(|_| cycle_priority(&mut v, 4).unwrap()).collect();
+        assert_eq!(
+            seq,
+            [
+                Priority::Low,
+                Priority::Med,
+                Priority::High,
+                Priority::None,
+                Priority::Low
+            ]
+        );
+        assert_eq!(Priority::parse(" HIGH ").unwrap(), Priority::High);
+        assert!(Priority::parse("x").is_err());
+    }
+
+    #[test]
+    fn subtask_gets_no_day_or_priority() {
+        let mut v = Vec::new();
+        let p = add_planned(&mut v, "s", "P", "", None, Some(today()), Priority::Low).unwrap();
+        let c = add_planned(&mut v, "s", "C", "", Some(p), Some(today()), Priority::High).unwrap();
+        assert_eq!((v[0].day, v[0].priority), (Some(today()), Priority::Low));
+        assert_eq!(
+            (get(&v, c).unwrap().day, get(&v, c).unwrap().priority),
+            (None, Priority::None)
+        );
+    }
+
+    #[test]
+    fn grouping_and_order() {
+        let t = today();
+        let mut v = Vec::new();
+        let mut mk = |title: &str, day: Option<NaiveDate>, pr| {
+            add_planned(&mut v, "s", title, "", None, day, pr).unwrap()
+        };
+        let late_open = mk("late", Some(d(2026, 12, 1)), Priority::None); // 1
+        let late_done = mk("late done", Some(d(2026, 12, 2)), Priority::None); // 2
+        let low = mk("low", Some(t), Priority::Low); // 3
+        let high = mk("high", Some(t), Priority::High); // 4
+        let low2 = mk("low2", Some(t), Priority::Low); // 5
+        let tomorrow = mk("tomorrow", Some(d(2026, 12, 6)), Priority::None); // 6
+        let nodate = mk("nodate", None, Priority::High); // 7
+        let nodate_done = mk("nodate done", None, Priority::None); // 8
+        let sub = add(&mut v, "s", "sub", "", Some(late_open)).unwrap();
+        set_status(&mut v, late_done, Status::Done).unwrap();
+        set_status(&mut v, nodate_done, Status::Done).unwrap();
+        let g = |id| group_key(&v, get(&v, id).unwrap(), t);
+        assert_eq!(g(late_open), DayGroup::Overdue);
+        assert_eq!(
+            g(late_done),
+            DayGroup::Day(d(2026, 12, 2)),
+            "done keeps its own day"
+        );
+        assert_eq!(g(nodate_done), DayGroup::NoDate);
+        // A parent with all subtasks done is done, so not overdue.
+        set_status(&mut v, sub, Status::Done).unwrap();
+        assert_eq!(
+            group_key(&v, get(&v, late_open).unwrap(), t),
+            DayGroup::Day(d(2026, 12, 1))
+        );
+        set_status(&mut v, sub, Status::Todo).unwrap();
+
+        let tops = top_level(&v, "s");
+        let groups = group_tasks(&v, tops, t);
+        let ids = |i: usize| groups[i].1.iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(
+            groups.iter().map(|(g, _)| *g).collect::<Vec<_>>(),
+            [
+                DayGroup::Overdue,
+                DayGroup::Day(d(2026, 12, 2)),
+                DayGroup::Day(t),
+                DayGroup::Day(d(2026, 12, 6)),
+                DayGroup::NoDate
+            ]
+        );
+        assert_eq!(ids(0), [late_open]);
+        assert_eq!(ids(2), [high, low, low2], "priority, then id");
+        assert_eq!(ids(3), [tomorrow]);
+        assert_eq!(ids(4), [nodate, nodate_done], "high first");
+
+        // Past, all done: collapsed by default; otherwise not.
+        let (gk, members) = &groups[1];
+        assert!(default_collapsed(&v, *gk, members, t));
+        assert!(!default_collapsed(&v, groups[0].0, &groups[0].1, t));
+        assert!(!default_collapsed(&v, groups[2].0, &groups[2].1, t));
+        assert!(!default_collapsed(&v, groups[4].0, &groups[4].1, t));
+        assert_eq!(DayGroup::Overdue.key(), "overdue");
+        assert_eq!(DayGroup::Day(t).key(), "2026-12-05");
+        assert_eq!(DayGroup::NoDate.key(), "none");
+    }
+
+    #[test]
+    fn group_labels() {
+        let t = today();
+        let l = |g: DayGroup| g.label(t);
+        assert_eq!(l(DayGroup::Overdue), "Overdue");
+        assert_eq!(l(DayGroup::NoDate), "No date");
+        assert_eq!(l(DayGroup::Day(t)), "Today · Sat Dec 5");
+        assert_eq!(l(DayGroup::Day(d(2026, 12, 6))), "Tomorrow · Sun Dec 6");
+        assert_eq!(l(DayGroup::Day(d(2026, 12, 7))), "Mon Dec 7");
+        assert_eq!(l(DayGroup::Day(d(2026, 12, 12))), "Sat Dec 12");
+        assert_eq!(l(DayGroup::Day(d(2026, 12, 14))), "Dec 14");
+        assert_eq!(l(DayGroup::Day(d(2027, 1, 3))), "2027-01-03");
+        assert_eq!(l(DayGroup::Day(d(2026, 12, 4))), "Fri Dec 4");
+        assert_eq!(l(DayGroup::Day(d(2025, 12, 4))), "2025-12-04");
+    }
+
+    #[test]
+    fn day_priority_json_compat() {
+        let old = r#"[{"id":1,"project":"p","title":"t","status":"todo"}]"#;
+        let mut v: Vec<Task> = serde_json::from_str(old).unwrap();
+        assert_eq!((v[0].day, v[0].priority), (None, Priority::None));
+        let s = serde_json::to_string(&v).unwrap();
+        assert!(!s.contains("day") && !s.contains("priority"), "{s}");
+        v[0].day = Some(d(2026, 12, 5));
+        v[0].priority = Priority::Med;
+        let s = serde_json::to_string(&v).unwrap();
+        assert!(
+            s.contains("\"day\":\"2026-12-05\"") && s.contains("\"priority\":\"med\""),
+            "{s}"
+        );
+        assert_eq!(serde_json::from_str::<Vec<Task>>(&s).unwrap(), v);
     }
 }

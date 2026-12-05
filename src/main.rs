@@ -96,7 +96,7 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum TaskCmd {
-    /// List tasks (subtasks indented under their parent)
+    /// List tasks grouped by day (subtasks indented under their parent)
     List {
         /// Only this project
         #[arg(long)]
@@ -136,15 +136,32 @@ enum TaskCmd {
         /// Parent task id (makes it a subtask)
         #[arg(long)]
         parent: Option<u32>,
+        /// Day: today (default), tomorrow, YYYY-MM-DD, MM-DD, +N, -N, mon..sun or none
+        #[arg(long, allow_hyphen_values = true)]
+        day: Option<String>,
+        /// Priority: none (default), low, med or high
+        #[arg(long, default_value = "none")]
+        priority: String,
     },
+    /// Move a top-level task to another day (today, tomorrow, YYYY-MM-DD, MM-DD, +N, -N, mon..sun, none)
+    Move {
+        id: u32,
+        #[arg(allow_hyphen_values = true)]
+        day: String,
+    },
+    /// Move a top-level task to today
+    Today { id: u32 },
+    /// Set a top-level task's priority (none, low, med, high)
+    Priority { id: u32, priority: String },
 }
 
 /// `agenthome task ...`: works on tasks.json only, never loads the config.
 fn run_task(action: TaskCmd) -> Result<()> {
     use tasks::Status;
     let path = tasks::default_path();
+    let today = tasks::today();
     match action {
-        TaskCmd::List { project, all } => tasks::cli_list(&path, project.as_deref(), all)?
+        TaskCmd::List { project, all } => tasks::cli_list(&path, project.as_deref(), all, today)?
             .iter()
             .for_each(|l| println!("{l}")),
         TaskCmd::Archive {
@@ -165,10 +182,24 @@ fn run_task(action: TaskCmd) -> Result<()> {
             title,
             description,
             parent,
-        } => println!(
-            "{}",
-            tasks::cli_add(&path, &project, &title, &description, parent)?
-        ),
+            day,
+            priority,
+        } => {
+            let day = match day {
+                Some(d) => tasks::parse_day(&d, today)?,
+                None => Some(today),
+            };
+            let priority = tasks::Priority::parse(&priority)?;
+            println!(
+                "{}",
+                tasks::cli_add(&path, &project, &title, &description, parent, day, priority)?
+            )
+        }
+        TaskCmd::Move { id, day } => println!("{}", tasks::cli_move(&path, id, &day, today)?),
+        TaskCmd::Today { id } => println!("{}", tasks::cli_move(&path, id, "today", today)?),
+        TaskCmd::Priority { id, priority } => {
+            println!("{}", tasks::cli_priority(&path, id, &priority)?)
+        }
     }
     Ok(())
 }

@@ -2,9 +2,10 @@
 
 use crate::config::{self, Agent, Config, types_path};
 use crate::prefs::{self, Prefs};
-use crate::tasks::{self, Task};
+use crate::tasks::{self, DayGroup, Priority, Task};
 use crate::{editor, launch, tmux};
 use anyhow::{Result, anyhow};
+use chrono::NaiveDate;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -29,6 +30,8 @@ pub enum Node {
     Instance(usize, usize, usize, u32),
     /// The `Tasks` section header (after the repos); selectable because `a` lives on it.
     TasksHeader(usize),
+    /// A day group header inside the Tasks section (collapsible).
+    DayGroup(usize, DayGroup),
     /// A task (top-level or subtask) of the project, by id.
     Task(usize, u32),
 }
@@ -43,6 +46,11 @@ impl Node {
 /// Key of a collapsed top-level task in `App::collapsed`.
 fn task_key(id: u32) -> String {
     format!("task:{id}")
+}
+
+/// Key of a day group in `App::collapsed` / `App::day_open`.
+fn day_key(project: &str, g: DayGroup) -> String {
+    format!("day:{project}:{}", g.key())
 }
 
 /// Next selectable row from `from` in direction `dir` (+1/-1), wrapping around.
@@ -99,6 +107,16 @@ pub struct TaskForm {
     pub field: TaskField,
     pub title: String,
     pub description: String,
+    /// New top-level task: its day.
+    pub day: Option<NaiveDate>,
+}
+
+/// State of the "move task to another day" popup (one text field).
+pub struct DayForm {
+    pub task: u32,
+    pub input: String,
+    /// The first typed character replaces the prefilled text.
+    pub fresh: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -158,6 +176,8 @@ pub struct App {
     pub confirm_delete: Option<String>,
     /// The new/edit task popup, if open.
     pub task_form: Option<TaskForm>,
+    /// The move-to-day popup, if open.
+    pub day_form: Option<DayForm>,
     /// The assign-task popup, if open.
     pub assigning: Option<Assign>,
     /// Id of the task to delete, awaiting confirmation.
@@ -171,6 +191,10 @@ pub struct App {
     pub collapsed: HashSet<String>,
     /// Archived tasks are listed (not persisted).
     pub show_archived: bool,
+    /// Past, all-done day groups start collapsed; these were expanded by hand.
+    day_open: HashSet<String>,
+    /// Overrides the local date (tests).
+    pub fixed_today: Option<NaiveDate>,
     pub quit: bool,
     /// Set when a tmux session must be entered (outside tmux the main loop handles it).
     pub pending_attach: Option<String>,
@@ -230,6 +254,7 @@ impl App {
             creating: None,
             confirm_delete: None,
             task_form: None,
+            day_form: None,
             assigning: None,
             confirm_delete_task: None,
             tasks: Vec::new(),
@@ -237,6 +262,8 @@ impl App {
             tasks_mtime: None,
             collapsed: HashSet::new(),
             show_archived: false,
+            day_open: HashSet::new(),
+            fixed_today: None,
             quit: false,
             pending_attach: None,
             viewer: None,
@@ -278,20 +305,89 @@ impl App {
             }
         }
         v.push(Node::TasksHeader(pi));
-        for t in tasks::top_level(&self.tasks, &p.name)
-            .into_iter()
-            .filter(|t| self.show_archived || !t.archived)
-        {
-            v.push(Node::Task(pi, t.id));
-            if !self.collapsed.contains(&task_key(t.id)) {
-                v.extend(
-                    tasks::children(&self.tasks, t.id)
-                        .into_iter()
-                        .map(|c| Node::Task(pi, c.id)),
-                );
+        for (g, members) in self.day_groups(&p.name) {
+            v.push(Node::DayGroup(pi, g));
+            if self.day_collapsed(&p.name, g, &members) {
+                continue;
+            }
+            for t in members {
+                v.push(Node::Task(pi, t.id));
+                if !self.collapsed.contains(&task_key(t.id)) {
+                    v.extend(
+                        tasks::children(&self.tasks, t.id)
+                            .into_iter()
+                            .map(|c| Node::Task(pi, c.id)),
+                    );
+                }
             }
         }
         v
+    }
+
+    /// Today (local date, unless fixed for tests).
+    pub fn today(&self) -> NaiveDate {
+        self.fixed_today.unwrap_or_else(tasks::today)
+    }
+
+    /// The visible (non-empty) day groups of the project's top-level tasks.
+    fn day_groups(&self, project: &str) -> Vec<(DayGroup, Vec<&Task>)> {
+        let tops = tasks::top_level(&self.tasks, project)
+            .into_iter()
+            .filter(|t| self.show_archived || !t.archived)
+            .collect();
+        tasks::group_tasks(&self.tasks, tops, self.today())
+    }
+
+    fn day_collapsed(&self, project: &str, g: DayGroup, members: &[&Task]) -> bool {
+        let key = day_key(project, g);
+        self.collapsed.contains(&key)
+            || (!self.day_open.contains(&key)
+                && tasks::default_collapsed(&self.tasks, g, members, self.today()))
+    }
+
+    /// (collapsed, number of non-archived tasks) of a day group row.
+    pub fn day_group_view(&self, pi: usize, g: DayGroup) -> (bool, usize) {
+        let Some(p) = self.project_name(pi) else {
+            return (false, 0);
+        };
+        self.day_groups(&p)
+            .iter()
+            .find(|(k, _)| *k == g)
+            .map_or((false, 0), |(_, m)| {
+                (
+                    self.day_collapsed(&p, g, m),
+                    m.iter().filter(|t| !t.archived).count(),
+                )
+            })
+    }
+
+    fn set_day_collapsed(&mut self, project: &str, g: DayGroup, collapse: bool) {
+        let key = day_key(project, g);
+        if collapse {
+            self.day_open.remove(&key);
+            self.collapsed.insert(key);
+        } else {
+            self.collapsed.remove(&key);
+            self.day_open.insert(key);
+        }
+    }
+
+    fn project_name(&self, pi: usize) -> Option<String> {
+        Some(self.config.as_ref()?.projects.get(pi)?.name.clone())
+    }
+
+    /// Expands the day group of a task (so that its row is visible).
+    fn reveal_task(&mut self, id: u32) {
+        let Some(t) = tasks::get(&self.tasks, id) else {
+            return;
+        };
+        let top = t
+            .parent
+            .and_then(|p| tasks::get(&self.tasks, p))
+            .unwrap_or(t);
+        let g = tasks::group_key(&self.tasks, top, self.today());
+        let project = top.project.clone();
+        self.set_day_collapsed(&project, g, false);
     }
 
     pub fn selected_node(&self) -> Option<Node> {
@@ -315,6 +411,7 @@ impl App {
             | Node::ReposHeader(_)
             | Node::Repo(..)
             | Node::TasksHeader(_)
+            | Node::DayGroup(..)
             | Node::Task(..) => None,
         }
     }
@@ -649,6 +746,12 @@ impl App {
             Some(Node::Task(_, id)) => tasks::get(&self.tasks, id).map(|t| t.parent.unwrap_or(id)),
             _ => None,
         };
+        // New top-level task: today, or the day of the group it is created on (no date: none).
+        let day = match node {
+            Some(Node::DayGroup(_, DayGroup::Day(d))) => Some(d),
+            Some(Node::DayGroup(_, DayGroup::NoDate)) => None,
+            _ => Some(self.today()),
+        };
         self.task_form = Some(TaskForm {
             project: p,
             parent,
@@ -656,6 +759,7 @@ impl App {
             field: TaskField::Title,
             title: String::new(),
             description: String::new(),
+            day,
         });
     }
 
@@ -674,6 +778,7 @@ impl App {
             field: TaskField::Title,
             title: t.title.clone(),
             description: t.description.clone(),
+            day: t.day,
         });
     }
 
@@ -700,7 +805,15 @@ impl App {
                     Some(id) => self
                         .change_tasks(|t| tasks::edit(t, id, &f.title, &f.description).map(|_| id)),
                     None => self.change_tasks(|t| {
-                        tasks::add(t, &f.project, &f.title, &f.description, f.parent)
+                        tasks::add_planned(
+                            t,
+                            &f.project,
+                            &f.title,
+                            &f.description,
+                            f.parent,
+                            f.day,
+                            Priority::None,
+                        )
                     }),
                 };
                 match r {
@@ -708,6 +821,7 @@ impl App {
                         if let Some(pid) = f.parent {
                             self.collapsed.remove(&task_key(pid));
                         }
+                        self.reveal_task(id);
                         self.select(Node::Task(self.tab, id));
                         let verb = if f.edit.is_some() {
                             "updated"
@@ -729,6 +843,107 @@ impl App {
             _ => {}
         }
         self.task_form = Some(f);
+    }
+
+    /// `t` / `m` / `>` / `<` / `p` on a task: plans the top-level task (day, priority).
+    fn plan_key(&mut self, node: Option<Node>, key: char) {
+        let Some(Node::Task(pi, id)) = node else {
+            self.message = Some(("Select a task".into(), true));
+            return;
+        };
+        let Some(t) = tasks::get(&self.tasks, id) else {
+            return;
+        };
+        if t.parent.is_some() {
+            self.message = Some((
+                "Subtasks follow their parent: use the parent task".into(),
+                true,
+            ));
+            return;
+        }
+        let today = self.today();
+        let r = match key {
+            'm' => {
+                self.day_form = Some(DayForm {
+                    task: id,
+                    input: t
+                        .day
+                        .map_or("none".into(), |d| d.format("%Y-%m-%d").to_string()),
+                    fresh: true,
+                });
+                return;
+            }
+            't' => self.change_tasks(|v| tasks::set_day(v, id, Some(today))),
+            '>' | '<' => {
+                let delta = if key == '>' { 1 } else { -1 };
+                self.change_tasks(|v| tasks::shift_day(v, id, delta, today))
+            }
+            _ => self
+                .change_tasks(|v| tasks::cycle_priority(v, id))
+                .map(|p| self.info(format!("Task #{id} priority: {}", p.label()))),
+        };
+        match r {
+            Ok(()) => {
+                if key != 'p' {
+                    self.info(self.day_message(id));
+                }
+                self.follow_task(pi, id);
+            }
+            Err(e) => self.message = Some((format!("{e:#}"), true)),
+        }
+    }
+
+    /// "Task #3 moved to Tomorrow · Sun Dec 6".
+    fn day_message(&self, id: u32) -> String {
+        let day = tasks::get(&self.tasks, id).and_then(|t| t.day);
+        let label = match day {
+            Some(d) => DayGroup::Day(d).label(self.today()),
+            None => "No date".into(),
+        };
+        format!("Task #{id} moved to {label}")
+    }
+
+    /// After a change: the group may differ, so reveal the task and select it again.
+    fn follow_task(&mut self, pi: usize, id: u32) {
+        self.reveal_task(id);
+        self.select(Node::Task(pi, id));
+        self.clamp_selected();
+    }
+
+    fn on_day_form_key(&mut self, mut f: DayForm, k: KeyEvent) {
+        match k.code {
+            KeyCode::Esc => return,
+            KeyCode::Char(ch) => {
+                if f.fresh {
+                    f.input.clear();
+                    f.fresh = false;
+                }
+                f.input.push(ch);
+            }
+            KeyCode::Backspace => {
+                f.fresh = false;
+                f.input.pop();
+            }
+            KeyCode::Enter => {
+                let id = f.task;
+                let today = self.today();
+                let r = tasks::parse_day(&f.input, today)
+                    .and_then(|day| self.change_tasks(|v| tasks::set_day(v, id, day)));
+                match r {
+                    Ok(()) => {
+                        self.info(self.day_message(id));
+                        self.follow_task(self.tab, id);
+                    }
+                    Err(e) => {
+                        self.message = Some((format!("{e:#}"), true));
+                        self.day_form = Some(f);
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        self.day_form = Some(f);
     }
 
     /// `g`: opens the assign popup for a leaf task.
@@ -1071,6 +1286,10 @@ impl App {
             self.on_task_form_key(f, k);
             return;
         }
+        if let Some(f) = self.day_form.take() {
+            self.on_day_form_key(f, k);
+            return;
+        }
         if let Some(a) = self.assigning.take() {
             self.on_assign_key(a, k);
             return;
@@ -1140,7 +1359,11 @@ impl App {
                 }
             }
             KeyCode::Char('l') | KeyCode::Right => {
-                if let Some(k) = node.and_then(|n| self.group_key(n)) {
+                if let Some(Node::DayGroup(pi, g)) = node {
+                    if let Some(p) = self.project_name(pi) {
+                        self.set_day_collapsed(&p, g, false);
+                    }
+                } else if let Some(k) = node.and_then(|n| self.group_key(n)) {
                     self.collapsed.remove(&k);
                 }
             }
@@ -1158,10 +1381,21 @@ impl App {
                     self.collapsed.extend(self.group_key(parent));
                     self.select(parent);
                 }
-                Some(Node::Task(_, id)) => match self.change_tasks(|t| tasks::toggle_done(t, id)) {
-                    Ok(()) => {}
-                    Err(e) => self.message = Some((format!("{e:#}"), true)),
-                },
+                Some(Node::DayGroup(pi, g)) => {
+                    if let Some(p) = self.project_name(pi) {
+                        let collapsed = self
+                            .day_groups(&p)
+                            .iter()
+                            .any(|(k, m)| *k == g && self.day_collapsed(&p, g, m));
+                        self.set_day_collapsed(&p, g, !collapsed);
+                    }
+                }
+                Some(Node::Task(pi, id)) => {
+                    match self.change_tasks(|t| tasks::toggle_done(t, id)) {
+                        Ok(()) => self.follow_task(pi, id),
+                        Err(e) => self.message = Some((format!("{e:#}"), true)),
+                    }
+                }
                 // The project is not collapsible; its agents have no collapsible parent.
                 Some(
                     Node::Project(_)
@@ -1173,6 +1407,11 @@ impl App {
                 | None => {}
             },
             KeyCode::Char('h') | KeyCode::Left => match node {
+                Some(Node::DayGroup(pi, g)) => {
+                    if let Some(p) = self.project_name(pi) {
+                        self.set_day_collapsed(&p, g, true);
+                    }
+                }
                 Some(Node::Agent(pi, ri, _) | Node::Instance(pi, ri, ..)) => {
                     let parent = Node::Repo(pi, ri);
                     self.collapsed.extend(self.group_key(parent));
@@ -1257,7 +1496,7 @@ impl App {
             KeyCode::Enter if matches!(node, Some(Node::ReposHeader(_))) => {
                 self.message = Some(("Select a repo".into(), true));
             }
-            KeyCode::Enter if matches!(node, Some(Node::TasksHeader(_))) => {
+            KeyCode::Enter if matches!(node, Some(Node::TasksHeader(_) | Node::DayGroup(..))) => {
                 self.message = Some(("Select a task (a: new task)".into(), true));
             }
             KeyCode::Enter if matches!(node, Some(Node::Task(..))) => {
@@ -1279,10 +1518,21 @@ impl App {
                     Err(e) => self.message = Some((format!("{e:#}"), true)),
                 }
             }
-            KeyCode::Char('a') if matches!(node, Some(Node::TasksHeader(_) | Node::Task(..))) => {
+            KeyCode::Char('a')
+                if matches!(
+                    node,
+                    Some(Node::TasksHeader(_) | Node::DayGroup(..) | Node::Task(..))
+                ) =>
+            {
                 self.new_task(node);
             }
-            KeyCode::Char('v') if matches!(node, Some(Node::TasksHeader(_) | Node::Task(..))) => {
+            KeyCode::Char(c @ ('t' | 'm' | '>' | '<' | 'p')) => self.plan_key(node, c),
+            KeyCode::Char('v')
+                if matches!(
+                    node,
+                    Some(Node::TasksHeader(_) | Node::DayGroup(..) | Node::Task(..))
+                ) =>
+            {
                 self.show_archived = !self.show_archived;
                 self.clamp_selected();
                 let what = if self.show_archived {
@@ -1316,7 +1566,10 @@ impl App {
                         let r = &c.projects[pi].repos[ri];
                         (r.id.clone(), r.error.is_some())
                     }
-                    Node::ReposHeader(_) | Node::TasksHeader(_) | Node::Task(..) => {
+                    Node::ReposHeader(_)
+                    | Node::TasksHeader(_)
+                    | Node::DayGroup(..)
+                    | Node::Task(..) => {
                         self.message = Some(("Select a repo".into(), true));
                         return;
                     }
@@ -1462,6 +1715,11 @@ mod task_tests {
         assert!(l.contains(&format!("{}...", "x".repeat(77))) && !l.contains('\n'));
     }
 
+    /// 2026-12-05 is a Saturday (the fixed "today" of these tests).
+    fn day(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
     fn press(app: &mut App, code: KeyCode) {
         app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
     }
@@ -1492,6 +1750,7 @@ mod task_tests {
         let tasks_path = base.join("state/tasks.json");
         let mut app = App::blank(base.join("projects.toml"), Prefs::default(), tasks_path);
         app.config = Some(cfg);
+        app.fixed_today = Some(day(2026, 12, 5));
         (app, base)
     }
 
@@ -1512,12 +1771,17 @@ mod task_tests {
         let s = tasks::add(&mut t, "shop", "S", "", Some(p)).unwrap();
         tasks::add(&mut t, "other", "X", "", None).unwrap();
         app.tasks = t;
-        let tail = [Node::TasksHeader(0), Node::Task(0, p), Node::Task(0, s)];
+        let tail = [
+            Node::TasksHeader(0),
+            Node::DayGroup(0, DayGroup::NoDate),
+            Node::Task(0, p),
+            Node::Task(0, s),
+        ];
         assert_eq!(app.rows()[3..], tail);
         // `h` on the subtask collapses and selects the parent; `l` expands.
-        app.selected = 5;
+        app.selected = 6;
         press(&mut app, KeyCode::Char('h'));
-        assert_eq!(app.rows()[3..], tail[..2]);
+        assert_eq!(app.rows()[3..], tail[..3]);
         assert_eq!(app.selected_node(), Some(Node::Task(0, p)));
         press(&mut app, KeyCode::Char('l'));
         assert_eq!(app.rows()[3..], tail);
@@ -1703,5 +1967,250 @@ mod task_tests {
     fn tasks_header_is_selectable() {
         let rows = [Node::Repo(0, 0), Node::TasksHeader(0), Node::Task(0, 1)];
         assert_eq!(next_selectable(&rows, 0, 1), 1);
+    }
+
+    /// Adds a top-level task (id returned) to `app.tasks`.
+    fn put(app: &mut App, title: &str, d: Option<NaiveDate>, pr: Priority) -> u32 {
+        tasks::add_planned(&mut app.tasks, "shop", title, "", None, d, pr).unwrap()
+    }
+
+    /// Saves `app.tasks` so that `change_tasks` (which re-reads the file) sees them.
+    fn save(app: &App) {
+        tasks::save(&app.tasks_path, &app.tasks).unwrap();
+    }
+
+    #[test]
+    fn day_groups_rows_and_collapse() {
+        let (mut app, base) = app("groups");
+        let t = day(2026, 12, 5);
+        let over = put(&mut app, "over", Some(day(2026, 12, 1)), Priority::None); // 1
+        let past = put(&mut app, "past", Some(day(2026, 12, 2)), Priority::None); // 2
+        let low = put(&mut app, "low", Some(t), Priority::None); // 3
+        let high = put(&mut app, "high", Some(t), Priority::High); // 4
+        let tom = put(&mut app, "tom", Some(day(2026, 12, 6)), Priority::None); // 5
+        let nod = put(&mut app, "nod", None, Priority::None); // 6
+        let sub = tasks::add(&mut app.tasks, "shop", "sub", "", Some(high)).unwrap(); // 7
+        tasks::set_status(&mut app.tasks, past, tasks::Status::Done).unwrap();
+        let g = |d| Node::DayGroup(0, d);
+        let task = |id| Node::Task(0, id);
+        let mut tail = vec![
+            Node::TasksHeader(0),
+            g(DayGroup::Overdue),
+            task(over),
+            g(DayGroup::Day(day(2026, 12, 2))), // past and all done: collapsed
+            g(DayGroup::Day(t)),
+            task(high),
+            task(sub),
+            task(low),
+            g(DayGroup::Day(day(2026, 12, 6))),
+            task(tom),
+            g(DayGroup::NoDate),
+            task(nod),
+        ];
+        assert_eq!(app.rows()[3..], tail);
+        assert_eq!(app.day_group_view(0, DayGroup::Day(t)), (false, 2));
+        assert_eq!(
+            app.day_group_view(0, DayGroup::Day(day(2026, 12, 2))),
+            (true, 1)
+        );
+        // `l` / Space expand the default-collapsed group, `h` collapses it again.
+        app.select(g(DayGroup::Day(day(2026, 12, 2))));
+        press(&mut app, KeyCode::Char('l'));
+        tail.insert(4, task(past));
+        assert_eq!(app.rows()[3..], tail);
+        press(&mut app, KeyCode::Char('h'));
+        tail.remove(4);
+        assert_eq!(app.rows()[3..], tail);
+        press(&mut app, KeyCode::Char(' '));
+        tail.insert(4, task(past));
+        assert_eq!(app.rows()[3..], tail);
+        press(&mut app, KeyCode::Char(' '));
+        tail.remove(4);
+        assert_eq!(app.rows()[3..], tail);
+        // A normal group collapses with `h` (selection stays on the header) and Space toggles.
+        app.select(g(DayGroup::Day(t)));
+        press(&mut app, KeyCode::Char('h'));
+        assert!(app.collapsed.contains("day:shop:2026-12-05"));
+        assert_eq!(app.selected_node(), Some(g(DayGroup::Day(t))));
+        assert_eq!(app.rows()[3..8], tail[..5].to_vec()[..5]);
+        assert_eq!(app.rows()[8], g(DayGroup::Day(day(2026, 12, 6))));
+        assert_eq!(app.day_group_view(0, DayGroup::Day(t)), (true, 2));
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.rows()[3..], tail);
+        // Empty groups do not show: archive the only task of a day.
+        app.tasks.retain(|x| x.id != tom);
+        assert!(!app.rows().contains(&g(DayGroup::Day(day(2026, 12, 6)))));
+        assert!(app.selected_node().is_some());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn plan_keys_today_move_shift_priority() {
+        let (mut app, base) = app("plan");
+        let t = day(2026, 12, 5);
+        let a = put(&mut app, "A", Some(day(2026, 12, 20)), Priority::None);
+        let b = put(&mut app, "B", Some(t), Priority::None);
+        let sub = tasks::add(&mut app.tasks, "shop", "S", "", Some(b)).unwrap();
+        save(&app);
+        let day_of = |app: &App, id| tasks::get(&app.tasks, id).unwrap().day;
+        // `t`: today; the selection follows the task to its new row.
+        app.select(Node::Task(0, a));
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(day_of(&app, a), Some(t));
+        assert_eq!(app.selected_node(), Some(Node::Task(0, a)));
+        assert_eq!(tasks::load(&app.tasks_path).unwrap(), app.tasks);
+        // `>` / `<` shift by a day; the task changes group and stays selected.
+        press(&mut app, KeyCode::Char('>'));
+        assert_eq!(day_of(&app, a), Some(day(2026, 12, 6)));
+        assert_eq!(app.selected_node(), Some(Node::Task(0, a)));
+        assert_eq!(
+            app.message.as_ref().unwrap().0,
+            "Task #1 moved to Tomorrow · Sun Dec 6"
+        );
+        app.on_key(KeyEvent::new(KeyCode::Char('<'), KeyModifiers::SHIFT));
+        press(&mut app, KeyCode::Char('<'));
+        assert_eq!(day_of(&app, a), Some(day(2026, 12, 4)));
+        assert_eq!(app.selected_node(), Some(Node::Task(0, a)));
+        // `p` cycles the priority.
+        for want in [Priority::Low, Priority::Med, Priority::High, Priority::None] {
+            press(&mut app, KeyCode::Char('p'));
+            assert_eq!(tasks::get(&app.tasks, a).unwrap().priority, want);
+        }
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.message.as_ref().unwrap().0, "Task #1 priority: low");
+        // `m`: popup prefilled with the day; the first typed char replaces it.
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(app.day_form.as_ref().unwrap().input, "2026-12-04");
+        type_str(&mut app, "bogus");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.day_form.is_some(), "an error keeps the popup");
+        assert!(app.message.as_ref().unwrap().0.starts_with("invalid day"));
+        assert!(app.message.as_ref().unwrap().1);
+        assert_eq!(day_of(&app, a), Some(day(2026, 12, 4)));
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Backspace);
+        }
+        type_str(&mut app, "mon");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.day_form.is_none());
+        assert_eq!(day_of(&app, a), Some(day(2026, 12, 7)));
+        assert_eq!(app.selected_node(), Some(Node::Task(0, a)));
+        press(&mut app, KeyCode::Char('m'));
+        type_str(&mut app, "none");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(day_of(&app, a), None);
+        assert_eq!(app.selected_node(), Some(Node::Task(0, a)));
+        press(&mut app, KeyCode::Char('m'));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.day_form.is_none());
+        assert_eq!(day_of(&app, a), None);
+        // `>` on a task without a day counts from today.
+        press(&mut app, KeyCode::Char('>'));
+        assert_eq!(day_of(&app, a), Some(day(2026, 12, 6)));
+        // A moved task lands in a collapsed group: the group opens, the task is selected.
+        app.collapsed.insert("day:shop:2026-12-09".into());
+        press(&mut app, KeyCode::Char('m'));
+        type_str(&mut app, "12-09");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.selected_node(), Some(Node::Task(0, a)));
+        // A subtask follows its parent: errors, nothing changes.
+        app.select(Node::Task(0, sub));
+        for k in ['t', 'm', '>', '<', 'p'] {
+            press(&mut app, KeyCode::Char(k));
+            let (m, err) = app.message.clone().unwrap();
+            assert!(m.contains("use the parent task") && err, "{k}: {m}");
+            assert!(app.day_form.is_none());
+        }
+        assert_eq!(day_of(&app, sub), None);
+        assert_eq!(
+            tasks::get(&app.tasks, sub).unwrap().priority,
+            Priority::None
+        );
+        // On a header: nothing to plan.
+        app.select(Node::TasksHeader(0));
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.message.as_ref().unwrap().0, "Select a task");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn space_follows_the_task_to_its_new_group() {
+        let (mut app, base) = app("space");
+        let over = put(&mut app, "over", Some(day(2026, 12, 1)), Priority::None);
+        put(&mut app, "other", Some(day(2026, 12, 1)), Priority::None);
+        save(&app);
+        app.select(Node::Task(0, over));
+        // Done and past: it leaves Overdue for its own day; that group opens and the cursor follows.
+        press(&mut app, KeyCode::Char(' '));
+        let g = Node::DayGroup(0, DayGroup::Day(day(2026, 12, 1)));
+        let rows = app.rows();
+        let gi = rows.iter().position(|&r| r == g).unwrap();
+        assert_eq!(rows[gi + 1], Node::Task(0, over));
+        assert_eq!(app.selected_node(), Some(Node::Task(0, over)));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn new_task_day_follows_the_selected_row() {
+        let (mut app, base) = app("newday");
+        let t = day(2026, 12, 5);
+        let far = put(&mut app, "far", Some(day(2026, 12, 24)), Priority::None);
+        put(&mut app, "x", None, Priority::None);
+        put(&mut app, "late", Some(day(2026, 12, 1)), Priority::None);
+        save(&app);
+        let create = |app: &mut App, from: Node, title: &str| -> u32 {
+            app.select(from);
+            press(app, KeyCode::Char('a'));
+            type_str(app, title);
+            press(app, KeyCode::Enter);
+            press(app, KeyCode::Enter);
+            press(app, KeyCode::Esc);
+            let id = app.tasks.iter().map(|t| t.id).max().unwrap();
+            assert_eq!(app.selected_node(), Some(Node::Task(0, id)));
+            id
+        };
+        let day_of = |app: &App, id| tasks::get(&app.tasks, id).unwrap().day;
+        let c = create(&mut app, Node::TasksHeader(0), "from header");
+        assert_eq!(day_of(&app, c), Some(t));
+        let c = create(
+            &mut app,
+            Node::DayGroup(0, DayGroup::Day(day(2026, 12, 24))),
+            "on day",
+        );
+        assert_eq!(day_of(&app, c), Some(day(2026, 12, 24)));
+        let c = create(&mut app, Node::DayGroup(0, DayGroup::NoDate), "no date");
+        assert_eq!(day_of(&app, c), None);
+        let c = create(&mut app, Node::DayGroup(0, DayGroup::Overdue), "overdue");
+        assert_eq!(day_of(&app, c), Some(t));
+        // On a task: a subtask, without a day.
+        let c = create(&mut app, Node::Task(0, far), "sub");
+        assert_eq!(tasks::get(&app.tasks, c).unwrap().parent, Some(far));
+        assert_eq!(day_of(&app, c), None);
+        // Creating on a collapsed group reveals the new task.
+        let g = DayGroup::Day(day(2026, 12, 24));
+        app.select(Node::DayGroup(0, g));
+        press(&mut app, KeyCode::Char('h'));
+        let c = create(&mut app, Node::DayGroup(0, g), "again");
+        assert_eq!(day_of(&app, c), Some(day(2026, 12, 24)));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn group_header_row_is_selectable_and_not_an_agent() {
+        let (mut app, base) = app("hdr");
+        put(&mut app, "x", None, Priority::None);
+        app.select(Node::DayGroup(0, DayGroup::NoDate));
+        assert_eq!(
+            app.selected_node(),
+            Some(Node::DayGroup(0, DayGroup::NoDate))
+        );
+        assert!(app.selected_instance().is_none());
+        assert!(Node::DayGroup(0, DayGroup::NoDate).selectable());
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.message.as_ref().unwrap().0,
+            "Select a task (a: new task)"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }
