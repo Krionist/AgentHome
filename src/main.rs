@@ -6,6 +6,7 @@ mod mcp;
 mod prefs;
 mod store;
 mod tasks;
+mod theme;
 mod tmux;
 mod ui;
 mod worktree;
