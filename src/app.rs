@@ -255,6 +255,7 @@ pub struct App {
     /// The bottom view pane (inside tmux), if open.
     viewer: Option<String>,
     last_refresh: Instant,
+    started: Instant,
     /// Modification time of `agents.json` at the last load (None: missing file).
     state_mtime: Option<SystemTime>,
     /// mtimes of the config files at the last load; a change (editor saved) reloads on refresh.
@@ -364,6 +365,7 @@ impl App {
             pending_edit: false,
             viewer: None,
             last_refresh: Instant::now(),
+            started: Instant::now(),
             state_mtime: None,
             files_stamp: None,
         }
@@ -1690,9 +1692,26 @@ impl App {
         self.refresh();
     }
 
-    /// Waits for an event (up to 250 ms) and handles it.
+    /// Animation clock: 10 frames per second since start.
+    pub fn frame(&self) -> u64 {
+        (self.started.elapsed().as_millis() / 100) as u64
+    }
+
+    /// Whether any agent instance is running (same rule as the UI's running count).
+    pub fn any_running(&self) -> bool {
+        self.config.as_ref().is_some_and(|c| {
+            c.agents().any(|a| {
+                self.states(a)
+                    .iter()
+                    .any(|s| !matches!(s, launch::State::Stopped | launch::State::Invalid))
+            })
+        })
+    }
+
+    /// Waits for an event (up to 100 ms while agents run for animation, else 250 ms) and handles it.
     pub fn tick(&mut self) -> Result<()> {
-        if event::poll(Duration::from_millis(250))? {
+        let wait = if self.any_running() { 100 } else { 250 };
+        if event::poll(Duration::from_millis(wait))? {
             match event::read()? {
                 Event::Key(k) if k.kind == KeyEventKind::Press => self.on_key(k),
                 Event::Mouse(m) => self.on_mouse(m),
