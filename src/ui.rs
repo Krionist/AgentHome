@@ -11,12 +11,13 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState,
+    Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState,
     Tabs, Wrap,
 };
 
 pub fn draw(f: &mut Frame, app: &App) {
     *app.hits.borrow_mut() = Default::default();
+    f.render_widget(theme::block().borders(Borders::NONE), f.area());
     let tabs_h = u16::from(app.config.is_some());
     // Compact mode: with the bottom agent pane open, hide the details panel and the key help.
     let compact = app.viewer_open();
@@ -69,7 +70,12 @@ pub fn draw(f: &mut Frame, app: &App) {
         f.render_widget(
             Tabs::new(titles)
                 .select(app.tab)
-                .highlight_style(Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)),
+                .highlight_style(
+                    Style::new()
+                        .bg(theme::BORDER)
+                        .fg(theme::BG)
+                        .add_modifier(Modifier::BOLD),
+                ),
             tabs_area,
         );
     }
@@ -86,7 +92,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
 
     // Agent list
-    let block = Block::default()
+    let block = theme::block()
         .borders(Borders::ALL)
         .title(Span::styled(" AgentHome ", Style::new().bold()))
         .title_bottom(
@@ -258,7 +264,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         .areas(list_area);
         let titles = [" Project agents ", " Repos ", " Tasks "];
         for (i, ((lo, hi), area)) in bounds.into_iter().zip([a1, a2, a3]).enumerate() {
-            let mut b = Block::default()
+            let mut b = theme::block()
                 .borders(Borders::ALL)
                 .title(Span::styled(titles[i], Style::new().bold()));
             if i == 2 {
@@ -277,7 +283,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                     Constraint::Length(8),
                     Constraint::Length(6),
                     Constraint::Length(9),
-                    Constraint::Length(11),
+                    Constraint::Length(12),
                 ],
             )
             .block(b)
@@ -440,7 +446,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     f.render_widget(
         Paragraph::new(details)
             .wrap(Wrap { trim: true })
-            .block(Block::default().borders(Borders::ALL).title(" Details ")),
+            .block(theme::block().borders(Borders::ALL).title(" Details ")),
         detail_area,
     );
 
@@ -484,8 +490,8 @@ pub fn draw(f: &mut Frame, app: &App) {
     let keys = footer_keys(app.selected_node(), task_info);
     let mut spans = vec![Span::raw(" ")];
     for (k, d) in keys {
-        spans.push(Span::styled(k, Style::new().bold().fg(Color::Cyan)));
-        spans.push(Span::raw(format!(" {d}  ")));
+        spans.push(theme::keycap(k));
+        spans.push(Span::styled(format!(" {d}  "), Style::new().fg(theme::DIM)));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), help_area);
 
@@ -500,7 +506,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             h,
         );
         f.render_widget(Clear, r);
-        let block = Block::default()
+        let block = theme::block()
             .borders(Borders::ALL)
             .title(format!(" New agent: {} ", c.scope));
         match c.step {
@@ -556,7 +562,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             ])
             .wrap(Wrap { trim: false })
             .block(
-                Block::default()
+                theme::block()
                     .borders(Borders::ALL)
                     .title(format!(" Move task #{} to day ", d.task)),
             ),
@@ -587,7 +593,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             .collect();
         let list = List::new(items)
             .block(
-                Block::default()
+                theme::block()
                     .borders(Borders::ALL)
                     .title(format!(" Task #{} depends on ", d.task))
                     .title_bottom(" j/k: move, Space: toggle, Enter: save, Esc: cancel "),
@@ -611,7 +617,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 ),
             ])
             .wrap(Wrap { trim: false })
-            .block(Block::default().borders(Borders::ALL).title(" Filter tasks ")),
+            .block(theme::block().borders(Borders::ALL).title(" Filter tasks ")),
             r,
         );
     }
@@ -630,7 +636,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 t.project
             ),
         };
-        let inner = Block::default().borders(Borders::ALL).title(title);
+        let inner = theme::block().borders(Borders::ALL).title(title);
         let body = inner.inner(r);
         f.render_widget(inner, r);
         let [title_a, desc_a, wt_a, help_a] = Layout::vertical([
@@ -666,7 +672,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             Paragraph::new(format!("{}{}", t.description, cursor(on)))
                 .wrap(Wrap { trim: false })
                 .block(
-                    Block::default()
+                    theme::block()
                         .borders(Borders::ALL)
                         .title(" Description ")
                         .border_style(if on {
@@ -696,7 +702,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             + 3;
         let r = centered(f.area(), 64, h.max(6));
         f.render_widget(Clear, r);
-        let block = Block::default().borders(Borders::ALL).title(if a.fresh {
+        let block = theme::block().borders(Borders::ALL).title(if a.fresh {
             format!(" Assign task #{} (Esc: leave unassigned) ", a.task)
         } else {
             format!(" Assign task #{} ", a.task)
@@ -902,7 +908,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                     Line::from(Span::styled(*k, Style::new().bold().underlined()))
                 } else {
                     Line::from(vec![
-                        Span::styled(format!("  {k:<18}"), Style::new().bold().fg(Color::Cyan)),
+                        Span::styled(format!("  {k:<18}"), Style::new().bold().fg(theme::ACCENT)),
                         Span::raw(*d),
                     ])
                 }
@@ -910,7 +916,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             .collect();
         lines.push(Line::from("Press any key to close".dark_gray()));
         f.render_widget(
-            Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" Keys ")),
+            Paragraph::new(lines).block(theme::block().borders(Borders::ALL).title(" Keys ")),
             r,
         );
     }
@@ -942,7 +948,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         ));
         f.render_widget(
             Paragraph::new(lines).block(
-                Block::default()
+                theme::block()
                     .borders(Borders::ALL)
                     .title(" Config files "),
             ),
@@ -975,7 +981,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             "j/k: move, Enter: send to the selected agent, Esc: cancel".dark_gray(),
         ));
         f.render_widget(
-            Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" Prompts ")),
+            Paragraph::new(lines).block(theme::block().borders(Borders::ALL).title(" Prompts ")),
             r,
         );
     }
@@ -1078,7 +1084,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         f.render_widget(
             Paragraph::new(lines)
                 .wrap(Wrap { trim: false })
-                .block(Block::default().borders(Borders::ALL).title(" Settings ")),
+                .block(theme::block().borders(Borders::ALL).title(" Settings ")),
             r,
         );
     }
@@ -1108,11 +1114,11 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
     let st = tasks::effective_status(&app.tasks, t);
     let (m, color) = match st {
-        Status::Todo => ("[ ]", Color::Reset),
-        Status::Doing => ("[~]", Color::Yellow),
-        Status::Review => ("[?]", Color::Magenta),
-        Status::Merge => ("[M]", Color::Blue),
-        Status::Done => ("[x]", Color::DarkGray),
+        Status::Todo => ("[ ]", theme::TEXT),
+        Status::Doing => ("[~]", theme::DOING),
+        Status::Review => ("[?]", theme::REVIEW),
+        Status::Merge => ("[M]", theme::MERGE),
+        Status::Done => ("[x]", theme::DONE),
     };
     let indent = if t.parent.is_some() { "      " } else { "    " };
     let fold = match tasks::children(&app.tasks, t.id).is_empty() {
@@ -1121,9 +1127,9 @@ fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
         false => "▾ ",
     };
     let title_style = if t.archived {
-        Style::new().fg(Color::DarkGray).add_modifier(Modifier::DIM)
+        Style::new().fg(theme::DONE).add_modifier(Modifier::DIM)
     } else if st == Status::Done {
-        Style::new().fg(Color::DarkGray)
+        Style::new().fg(theme::DONE)
     } else {
         Style::new()
     };
@@ -1158,11 +1164,11 @@ fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
     }
 
     let st_color = match st {
-        Status::Todo => Color::DarkGray,
-        Status::Doing => Color::Yellow,
-        Status::Review => Color::Magenta,
-        Status::Merge => Color::Blue,
-        Status::Done => Color::Cyan,
+        Status::Todo => theme::TEXT,
+        Status::Doing => theme::DOING,
+        Status::Review => theme::REVIEW,
+        Status::Merge => theme::MERGE,
+        Status::Done => theme::DONE,
     };
     Row::new::<Vec<Cell>>(vec![
         Cell::default(),
@@ -1172,7 +1178,7 @@ fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
         Cell::default(),
         Cell::default(),
         if t.archived {
-            Span::styled("archived", Style::new().fg(Color::DarkGray)).into()
+            Span::styled("archived", Style::new().fg(theme::DONE)).into()
         } else {
             Span::styled(st.label(), Style::new().fg(st_color)).into()
         },
@@ -1302,14 +1308,31 @@ fn state_text(st: State, resumable: bool) -> &'static str {
 
 fn state_style(st: State, resumable: bool) -> Style {
     if st == State::Stopped && resumable {
-        Style::new().fg(Color::Cyan).dim()
+        Style::new().fg(theme::ACCENT).dim()
     } else {
         style(st)
     }
 }
 
+fn state_color(st: State, resumable: bool) -> Color {
+    match st {
+        State::Stopped if resumable => theme::ACCENT,
+        State::Stopped => theme::DONE,
+        State::Invalid => theme::ERROR,
+        State::Idle => theme::OK,
+        State::Done => theme::ACCENT,
+        State::Working => theme::RUNNING,
+        State::Blocked => theme::DOING,
+    }
+}
+
 fn state_cell(st: State, resumable: bool) -> Cell<'static> {
-    Span::styled(state_text(st, resumable), state_style(st, resumable)).into()
+    let text = state_text(st, resumable).to_uppercase();
+    match st {
+        // Stopped agents stay quiet: dim text, no pill.
+        State::Stopped if !resumable => Span::styled(text, Style::new().fg(theme::DONE)).into(),
+        _ => theme::badge(&text, state_color(st, resumable)).into(),
+    }
 }
 
 /// Table cell with the agent's task and current activity (empty when not running).
@@ -1497,12 +1520,12 @@ fn running(app: &App, agents: &[&Agent]) -> usize {
 
 fn style(s: State) -> Style {
     match s {
-        State::Invalid => Style::new().fg(Color::Red),
-        State::Stopped => Style::new().fg(Color::DarkGray),
-        State::Idle => Style::new().fg(Color::Green),
-        State::Done => Style::new().fg(Color::Cyan),
-        State::Working => Style::new().fg(Color::Green).bold(),
-        State::Blocked => Style::new().fg(Color::Yellow).bold(),
+        State::Invalid => Style::new().fg(state_color(s, false)),
+        State::Stopped => Style::new().fg(state_color(s, false)),
+        State::Idle => Style::new().fg(state_color(s, false)),
+        State::Done => Style::new().fg(state_color(s, false)),
+        State::Working => Style::new().fg(state_color(s, false)).bold(),
+        State::Blocked => Style::new().fg(state_color(s, false)).bold(),
     }
 }
 
@@ -1729,7 +1752,7 @@ mod tests {
         }
         assert_eq!(
             state_style(State::Stopped, true),
-            Style::new().fg(Color::Cyan).dim()
+            Style::new().fg(theme::ACCENT).dim()
         );
         assert_eq!(state_style(State::Stopped, false), style(State::Stopped));
         assert_eq!(state_style(State::Working, true), style(State::Working));
