@@ -5,6 +5,7 @@ use crate::config::{Agent, pretty};
 use crate::launch::{self, State};
 use crate::prefs;
 use crate::tasks::{self, DayGroup, Priority, Status, Task};
+use crate::theme;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -20,8 +21,10 @@ pub fn draw(f: &mut Frame, app: &App) {
     // Compact mode: with the bottom agent pane open, hide the details panel and the key help.
     let compact = app.viewer_open();
     let (detail_h, help_h) = if compact { (0, 0) } else { (9, 1) };
-    let [tabs_area, list_area, detail_area, msg_area, help_area] = Layout::vertical([
+    let cards_h = if compact || app.config.is_none() { 0 } else { 3 };
+    let [tabs_area, cards_area, list_area, detail_area, msg_area, help_area] = Layout::vertical([
         Constraint::Length(tabs_h),
+        Constraint::Length(cards_h),
         Constraint::Min(5),
         Constraint::Length(detail_h),
         Constraint::Length(1),
@@ -69,6 +72,17 @@ pub fn draw(f: &mut Frame, app: &App) {
                 .highlight_style(Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)),
             tabs_area,
         );
+    }
+
+    if cards_h > 0
+        && let Some(c) = &app.config
+    {
+        let agents: Vec<&Agent> = c.agents().collect();
+        let s = stats(&app.tasks, running(app, &agents), agents.len());
+        let cols = Layout::horizontal([Constraint::Ratio(1, 3); 3]).split(cards_area);
+        theme::card(f, cols[0], "Agents running", &format!("{}/{}", s.running, s.agents));
+        theme::card(f, cols[1], "Tasks", &format!("{} todo · {} doing", s.todo, s.doing));
+        theme::card(f, cols[2], "Review/Merge", &s.review.to_string());
     }
 
     // Agent list
@@ -1450,6 +1464,28 @@ fn footer_keys(node: Option<Node>, task: TaskInfo) -> Vec<(&'static str, &'stati
     keys
 }
 
+struct Stats {
+    running: usize,
+    agents: usize,
+    todo: usize,
+    doing: usize,
+    /// Review + Merge.
+    review: usize,
+}
+
+fn stats(ts: &[Task], running: usize, agents: usize) -> Stats {
+    let mut s = Stats { running, agents, todo: 0, doing: 0, review: 0 };
+    for t in ts.iter().filter(|t| !t.archived) {
+        match tasks::effective_status(ts, t) {
+            Status::Todo => s.todo += 1,
+            Status::Doing => s.doing += 1,
+            Status::Review | Status::Merge => s.review += 1,
+            Status::Done => {}
+        }
+    }
+    s
+}
+
 /// Number of running instances (including additional ones).
 fn running(app: &App, agents: &[&Agent]) -> usize {
     agents
@@ -1484,6 +1520,20 @@ fn mark(s: State) -> Span<'static> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stats_count_task_statuses() {
+        let mut ts = Vec::new();
+        for _ in 0..4 {
+            tasks::add(&mut ts, "p", "t", "", None).unwrap();
+        }
+        ts[1].status = Status::Doing;
+        ts[2].status = Status::Review;
+        ts[3].status = Status::Merge;
+        let s = stats(&ts, 2, 5);
+        assert_eq!((s.running, s.agents), (2, 5));
+        assert_eq!((s.todo, s.doing, s.review), (1, 1, 2));
+    }
+
     use super::*;
 
     #[test]
