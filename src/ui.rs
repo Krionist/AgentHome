@@ -37,9 +37,11 @@ pub fn draw(f: &mut Frame, app: &App) {
         let agents: Vec<&Agent> = c.agents().collect();
         let s = stats(&app.tasks, running(app, &agents), agents.len());
         let cols = Layout::horizontal([Constraint::Ratio(1, 3); 3]).split(cards_area);
-        theme::card(f, cols[0], "Agents running", &format!("{}/{}", s.running, s.agents));
-        theme::card(f, cols[1], "Tasks", &format!("{} todo · {} doing", s.todo, s.doing));
-        theme::card(f, cols[2], "Review/Merge", &s.review.to_string());
+        let fg = if s.running == 0 { theme::DIM } else { theme::RUNNING };
+        let wave = Span::styled(theme::wave(app.frame(), s.running), Style::new().fg(fg));
+        theme::card(f, cols[0], "Agents running", &format!("{}/{}", s.running, s.agents), Some(wave));
+        theme::card(f, cols[1], "Tasks", &format!("{} todo · {} doing", s.todo, s.doing), None);
+        theme::card(f, cols[2], "Review/Merge", &s.review.to_string(), None);
     }
 
     // Agent list
@@ -67,7 +69,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         // For a group row the error comes from its own error field, the rest from the most important agent state.
         let group_mark = |err: bool, agents: &[&Agent]| {
             if err {
-                mark(State::Invalid)
+                mark(State::Invalid, app.frame())
             } else {
                 mark(
                     agents
@@ -76,6 +78,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                         .filter(|&s| s != State::Invalid)
                         .max()
                         .unwrap_or(State::Stopped),
+                    app.frame(),
                 )
             }
         };
@@ -1095,11 +1098,11 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
     let st = tasks::effective_status(&app.tasks, t);
     let (m, color) = match st {
-        Status::Todo => ("[ ]", theme::TEXT),
-        Status::Doing => ("[~]", theme::DOING),
-        Status::Review => ("[?]", theme::REVIEW),
-        Status::Merge => ("[M]", theme::MERGE),
-        Status::Done => ("[x]", theme::DONE),
+        Status::Todo => ("[ ]".to_string(), theme::TEXT),
+        Status::Doing => (format!("[{}]", theme::spinner(app.frame())), theme::DOING),
+        Status::Review => ("[?]".to_string(), theme::REVIEW),
+        Status::Merge => ("[M]".to_string(), theme::MERGE),
+        Status::Done => ("[x]".to_string(), theme::DONE),
     };
     let indent = if t.parent.is_some() { "      " } else { "    " };
     let fold = match tasks::children(&app.tasks, t.id).is_empty() {
@@ -1263,13 +1266,13 @@ fn agent_row<'a>(app: &App, a: &Agent, n: u32, indent: &str) -> Row<'a> {
         )
     };
     Row::new::<Vec<Cell>>(vec![
-        mark(st).into(),
+        mark(st, app.frame()).into(),
         name,
         info_line(app, a, n, st),
         model,
         mcp,
         skills,
-        state_cell(st, is_resumable(a, n, st)),
+        state_cell(st, is_resumable(a, n, st), app.frame()),
     ])
 }
 
@@ -1307,11 +1310,17 @@ fn state_color(st: State, resumable: bool) -> Color {
     }
 }
 
-fn state_cell(st: State, resumable: bool) -> Cell<'static> {
+fn state_cell(st: State, resumable: bool, frame: u64) -> Cell<'static> {
     let text = state_text(st, resumable).to_uppercase();
     match st {
         // Stopped agents stay quiet: dim text, no pill.
         State::Stopped if !resumable => Span::styled(text, Style::new().fg(theme::DONE)).into(),
+        State::Working => theme::badge(&text, theme::pulse(state_color(st, resumable), frame)).into(),
+        State::Blocked => {
+            let c = state_color(st, resumable);
+            let c = if (frame / 5) % 2 == 1 { theme::dim(c) } else { c };
+            theme::badge(&text, c).into()
+        }
         _ => theme::badge(&text, state_color(st, resumable)).into(),
     }
 }
@@ -1510,13 +1519,13 @@ fn style(s: State) -> Style {
     }
 }
 
-fn mark(s: State) -> Span<'static> {
+fn mark(s: State, frame: u64) -> Span<'static> {
     let m = match s {
         State::Invalid => "✗",
         State::Stopped => "○",
         State::Idle => "○",
         State::Done => "✓",
-        State::Working => "●",
+        State::Working => theme::spinner(frame),
         State::Blocked => "!",
     };
     Span::styled(m, style(s))
