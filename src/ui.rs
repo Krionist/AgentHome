@@ -12,19 +12,17 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState,
-    Tabs, Wrap,
+    Wrap,
 };
 
 pub fn draw(f: &mut Frame, app: &App) {
     *app.hits.borrow_mut() = Default::default();
     f.render_widget(theme::block().borders(Borders::NONE), f.area());
-    let tabs_h = u16::from(app.config.is_some());
     // Compact mode: with the bottom agent pane open, hide the details panel and the key help.
     let compact = app.viewer_open();
     let (detail_h, help_h) = if compact { (0, 0) } else { (9, 1) };
     let cards_h = if compact || app.config.is_none() { 0 } else { 3 };
-    let [tabs_area, cards_area, list_area, detail_area, msg_area, help_area] = Layout::vertical([
-        Constraint::Length(tabs_h),
+    let [cards_area, list_area, detail_area, msg_area, help_area] = Layout::vertical([
         Constraint::Length(cards_h),
         Constraint::Min(5),
         Constraint::Length(detail_h),
@@ -32,53 +30,6 @@ pub fn draw(f: &mut Frame, app: &App) {
         Constraint::Length(help_h),
     ])
     .areas(f.area());
-
-    if let Some(c) = &app.config {
-        let titles: Vec<Line> = c
-            .projects
-            .iter()
-            .map(|p| {
-                let agents: Vec<&Agent> = p
-                    .agents
-                    .iter()
-                    .chain(p.repos.iter().flat_map(|r| &r.agents))
-                    .collect();
-                let run = running(app, &agents);
-                let t = if run > 0 {
-                    format!(" {} ({run}) ", p.name)
-                } else {
-                    format!(" {} ", p.name)
-                };
-                if p.error.is_some() {
-                    Line::from(t.red())
-                } else {
-                    Line::from(t)
-                }
-            })
-            .collect();
-        // Tabs draws each title with one space of padding and a one-column divider.
-        let mut x = tabs_area.x;
-        app.hits.borrow_mut().tabs = titles
-            .iter()
-            .map(|t| {
-                let r = Rect::new(x, tabs_area.y, t.width() as u16 + 2, tabs_area.height)
-                    .intersection(tabs_area);
-                x += t.width() as u16 + 3;
-                r
-            })
-            .collect();
-        f.render_widget(
-            Tabs::new(titles)
-                .select(app.tab)
-                .highlight_style(
-                    Style::new()
-                        .bg(theme::BORDER)
-                        .fg(theme::BG)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            tabs_area,
-        );
-    }
 
     if cards_h > 0
         && let Some(c) = &app.config
@@ -262,11 +213,11 @@ pub fn draw(f: &mut Frame, app: &App) {
             Constraint::Min(3),
         ])
         .areas(list_area);
-        let titles = [" Project agents ", " Repos ", " Tasks "];
+        let titles = [format!(" {} · Project agents ", c.projects[app.tab].name), " Repos ".into(), " Tasks ".into()];
         for (i, ((lo, hi), area)) in bounds.into_iter().zip([a1, a2, a3]).enumerate() {
             let mut b = theme::block()
                 .borders(Borders::ALL)
-                .title(Span::styled(titles[i], Style::new().bold()));
+                .title(Span::styled(titles[i].as_str(), Style::new().bold()));
             if i == 2 {
                 b = b.title_bottom(
                     Line::from(format!(" {} ", app.config_path.display()))
@@ -766,7 +717,8 @@ pub fn draw(f: &mut Frame, app: &App) {
         let help: &[(&str, &str)] = &[
             ("Navigation", ""),
             ("j / k, ↓ / ↑", "move"),
-            ("Tab / Shift+Tab", "switch project tab"),
+            ("Tab / Shift+Tab", "next / previous section"),
+            ("P", "project picker"),
             ("h / ←, l / →", "collapse / expand the repo"),
             ("Space", "toggle collapse (on an agent: collapse its repo)"),
             ("Agents", ""),
@@ -917,6 +869,35 @@ pub fn draw(f: &mut Frame, app: &App) {
         lines.push(Line::from("Press any key to close".dark_gray()));
         f.render_widget(
             Paragraph::new(lines).block(theme::block().borders(Borders::ALL).title(" Keys ")),
+            r,
+        );
+    }
+
+    if let (Some(sel), Some(c)) = (app.project_menu, &app.config) {
+        let area = f.area();
+        let w = 40.min(area.width);
+        let h = (c.projects.len() as u16 + 4).min(area.height);
+        let r = Rect::new(
+            area.x + (area.width - w) / 2,
+            area.y + (area.height - h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, r);
+        let hl = Style::new().add_modifier(Modifier::REVERSED);
+        let mut lines: Vec<Line> = c
+            .projects
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let l = Line::from(format!(" {}", p.name));
+                if i == sel { l.patch_style(hl) } else { l }
+            })
+            .collect();
+        lines.push(Line::from(""));
+        lines.push(Line::from("j/k: move, Enter: open, Esc: cancel".dark_gray()));
+        f.render_widget(
+            Paragraph::new(lines).block(theme::block().borders(Borders::ALL).title(" Projects ")),
             r,
         );
     }

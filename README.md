@@ -9,7 +9,7 @@ role, MCP servers, skills and working directory, and runs in its own tmux sessio
 ~/.config/agenthome/projects.toml     [settings], [[project]]
   └─ <project>.toml                   optional `path`, [[repo]] list (name + path)
 ~/.config/agenthome/agents.toml       [[type]] agent types, [mcp.*], [skills]
-~/.config/agenthome/prompts.toml      optional `[[prompt]]` name + text, predefined prompts (`P` in the TUI)
+~/.config/agenthome/prompts.toml      optional `[[prompt]]` name + text, predefined prompts (`B` in the TUI)
 ~/.local/state/agenthome/agents.json  created agents (type + project [+ repo] + name), managed by the program
 ```
 
@@ -62,9 +62,9 @@ agenthome edit shop/backend/dev         # editor in the agent's directory
 agenthome --config <projects.toml> ...  # another config
 ```
 
-TUI keys: `j`/`k` or arrows move, `Tab`/`Shift+Tab` switch project tab, `h`/`l` (←/→) collapse/expand (`Space` toggles), `Enter` on the
+TUI keys: `j`/`k` or arrows move, `P` picks the project, `Tab`/`Shift+Tab` jump between the sections (Project agents, Repos, Tasks), `h`/`l` (←/→) collapse/expand (`Space` toggles), `Enter` on the
 `Project agents` header or a repo opens the editor (`[settings] editor` in `projects.toml`), on an agent attaches (starting it first if not running), `s` start, `x` stop (y/n), `n` new instance of the selected agent, `r` restart
-(re-reading the config; resumes the saved conversation), `F` fresh start (forget the saved conversation), `a` new agent for the project (on the `Project agents` header or a project-level agent) or the repo, `d` delete agent, or stop a running instance / forget a stopped one (y/n), `G` lazygit in the repo (opt-in, see Settings), `E` edit agents.toml, `C` config file menu, `P` predefined prompts popup (Enter types one into the selected running agent), `R` reload config, `S` settings, `?` key help popup, `q` quit.
+(re-reading the config; resumes the saved conversation), `F` fresh start (forget the saved conversation), `a` new agent for the project (on the `Project agents` header or a project-level agent) or the repo, `d` delete agent, or stop a running instance / forget a stopped one (y/n), `G` lazygit in the repo (opt-in, see Settings), `E` edit agents.toml, `C` config file menu, `B` predefined prompts popup (Enter types one into the selected running agent), `R` reload config, `S` settings, `?` key help popup, `q` quit.
 Each tab starts with a `Project agents` section header (working directory folder, running count of the project-level agents),
 followed by those agents, then a `Repos` header and the repos with their agents. The `Project agents` header cannot be
 collapsed; the `Repos` header is not selectable (navigation skips it).

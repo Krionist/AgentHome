@@ -183,8 +183,6 @@ pub struct SettingsMenu {
 /// Clickable areas of the last frame (filled by `ui::draw`).
 #[derive(Default)]
 pub struct Hits {
-    /// Area of each project tab.
-    pub tabs: Vec<Rect>,
     /// Row lists: (area with border, first row index, row count, scroll offset).
     pub lists: Vec<(Rect, usize, usize, usize)>,
 }
@@ -203,8 +201,10 @@ pub struct App {
     pub config_path: PathBuf,
     pub config: Option<Config>,
     pub load_error: Option<String>,
-    /// Index of the selected project tab.
+    /// Index of the selected project.
     pub tab: usize,
+    /// The project picker popup (selected index), if open.
+    pub project_menu: Option<usize>,
     pub selected: usize,
     pub running: HashSet<String>,
     pub message: Option<(String, bool)>, // (text, is_error)
@@ -335,6 +335,7 @@ impl App {
             config: None,
             load_error: None,
             tab: 0,
+            project_menu: None,
             selected: 0,
             running: HashSet::new(),
             message: None,
@@ -1708,6 +1709,7 @@ impl App {
     fn on_mouse(&mut self, m: MouseEvent) {
         let popup = self.settings.is_some()
             || self.config_menu.is_some()
+            || self.project_menu.is_some()
             || self.prompt_menu.is_some()
             || self.help
             || self.creating.is_some()
@@ -1730,16 +1732,6 @@ impl App {
             MouseEventKind::ScrollUp => self.on_key(KeyEvent::from(KeyCode::Up)),
             MouseEventKind::Down(MouseButton::Left) => {
                 let hits = self.hits.borrow();
-                if let Some(i) = hits.tabs.iter().position(|r| r.contains(pos)) {
-                    drop(hits);
-                    if i != self.tab {
-                        self.tab = i;
-                        self.selected = 0;
-                        self.clamp_selected();
-                        self.follow();
-                    }
-                    return;
-                }
                 let row = hits.lists.iter().find_map(|&(r, lo, n, off)| {
                     // Inside the border only.
                     let inner = r.inner(ratatui::layout::Margin::new(1, 1));
@@ -1755,6 +1747,28 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// `P`: pick the project; Enter switches to it.
+    fn on_project_menu_key(&mut self, sel: usize, k: KeyEvent) {
+        let n = self.config.as_ref().map_or(0, |c| c.projects.len());
+        if n == 0 {
+            return;
+        }
+        match k.code {
+            KeyCode::Char('j') | KeyCode::Down => self.project_menu = Some((sel + 1) % n),
+            KeyCode::Char('k') | KeyCode::Up => self.project_menu = Some((sel + n - 1) % n),
+            KeyCode::Enter => {
+                if sel != self.tab {
+                    self.tab = sel;
+                    self.selected = 0;
+                    self.clamp_selected();
+                    self.follow();
+                }
+            }
+            KeyCode::Esc => {}
+            _ => self.project_menu = Some(sel),
         }
     }
 
@@ -1984,6 +1998,10 @@ impl App {
             self.on_settings_key(s, k);
             return;
         }
+        if let Some(sel) = self.project_menu.take() {
+            self.on_project_menu_key(sel, k);
+            return;
+        }
         if let Some(sel) = self.config_menu.take() {
             self.on_config_menu_key(sel, k);
             return;
@@ -2110,18 +2128,24 @@ impl App {
                 self.follow();
             }
             KeyCode::Tab | KeyCode::BackTab => {
-                let np = self.config.as_ref().map_or(0, |c| c.projects.len());
-                if np > 0 {
-                    self.tab = if k.code == KeyCode::Tab {
-                        (self.tab + 1) % np
-                    } else {
-                        (self.tab + np - 1) % np
-                    };
-                    self.selected = 0;
-                    self.clamp_selected();
-                    self.follow();
+                // Jump to the first row of the next / previous section (Project agents, Repos, Tasks).
+                let rows = self.rows();
+                let at = |f: fn(&Node) -> bool| rows.iter().position(f);
+                let mut starts = vec![0];
+                if let Some(i) = at(|n| matches!(n, Node::ReposHeader(_))) {
+                    starts.push(next_selectable(&rows, i, 1));
                 }
+                if let Some(i) = at(|n| matches!(n, Node::TasksHeader(_))) {
+                    starts.push(i);
+                }
+                starts.dedup();
+                let cur = starts.iter().rposition(|&i| i <= self.selected).unwrap_or(0);
+                let n = starts.len();
+                let next = if k.code == KeyCode::Tab { (cur + 1) % n } else { (cur + n - 1) % n };
+                self.selected = starts[next];
+                self.follow();
             }
+            KeyCode::Char('P') if self.config.is_some() => self.project_menu = Some(self.tab),
             KeyCode::Char('l') | KeyCode::Right => {
                 if let Some(Node::DayGroup(pi, g)) = node {
                     if let Some(p) = self.project_name(pi) {
@@ -2437,7 +2461,7 @@ impl App {
                 });
             }
             KeyCode::Char('C') => self.config_menu = Some(0),
-            KeyCode::Char('P') => match config::load_prompts(&prompts_path(&self.config_path)) {
+            KeyCode::Char('B') => match config::load_prompts(&prompts_path(&self.config_path)) {
                 Ok(p) if p.is_empty() => {
                     self.info("No prompts: add [[prompt]] name/text in prompts.toml (C)")
                 }
@@ -2579,6 +2603,25 @@ mod task_tests {
         app.config = Some(cfg);
         app.fixed_today = Some(day(2026, 12, 5));
         (app, base)
+    }
+
+    #[test]
+    fn tab_jumps_between_sections_and_p_picks_the_project() {
+        let (mut app, base) = app("tabsec");
+        assert_eq!(app.selected, 0);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.selected_node(), Some(Node::Repo(0, 0)));
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.selected_node(), Some(Node::TasksHeader(0)));
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.selected_node(), Some(Node::Project(0)));
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(app.selected_node(), Some(Node::TasksHeader(0)));
+        press(&mut app, KeyCode::Char('P'));
+        assert_eq!(app.project_menu, Some(0));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.project_menu, None);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
@@ -3160,13 +3203,13 @@ mod task_tests {
     #[test]
     fn prompt_menu_opens_from_prompts_toml_and_needs_a_running_agent() {
         let (mut app, base) = app("prompts");
-        press(&mut app, KeyCode::Char('P'));
+        press(&mut app, KeyCode::Char('B'));
         assert!(app.prompt_menu.is_none()); // no file: just a hint
         config::write(
             &base.join("prompts.toml"),
             "[[prompt]]\nname = \"a\"\ntext = \"x\"\n[[prompt]]\nname = \"b\"\ntext = \"y\"\n",
         );
-        press(&mut app, KeyCode::Char('P'));
+        press(&mut app, KeyCode::Char('B'));
         press(&mut app, KeyCode::Char('j'));
         assert_eq!(app.prompt_menu.as_ref().unwrap().1, 1);
         press(&mut app, KeyCode::Enter); // nothing running selected
@@ -3235,14 +3278,11 @@ mod task_tests {
         };
         // One list at (0,1) 20x10 whose rows start at index 0; a tab at (0,0) 5x1.
         *app.hits.borrow_mut() = Hits {
-            tabs: vec![Rect::new(0, 0, 5, 1)],
             lists: vec![(Rect::new(0, 1, 20, 10), 0, app.rows().len(), 0)],
         };
         let target = app.rows().iter().rposition(|n| n.selectable()).unwrap();
         click(&mut app, 3, 2 + target as u16); // border at y=1, first row at y=2
         assert_eq!(app.selected, target);
-        click(&mut app, 2, 0); // tab 0
-        assert_eq!(app.tab, 0);
         app.on_mouse(MouseEvent {
             kind: MouseEventKind::ScrollUp,
             column: 3,
