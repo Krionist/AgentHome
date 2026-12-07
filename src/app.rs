@@ -295,6 +295,16 @@ fn short_title(title: &str) -> String {
 }
 
 /// The line typed into an idle agent's session when a task is assigned to it.
+/// `Task #3`, or for a parent `Tasks #2, #3 (subtasks of #1)`.
+fn targets_label(parent: u32, ids: &[u32]) -> String {
+    if ids == [parent] {
+        return format!("Task #{parent}");
+    }
+    let list: Vec<String> = ids.iter().map(|i| format!("#{i}")).collect();
+    let s = if ids.len() == 1 { "Task" } else { "Tasks" };
+    format!("{s} {} (subtasks of #{parent})", list.join(", "))
+}
+
 fn wake_line(id: u32, title: &str) -> String {
     format!(
         "AgentHome: task #{id} was assigned to you: {}. Run `agenthome task show {id}` for the details.",
@@ -1321,7 +1331,7 @@ impl App {
         self.deps_form = Some(f);
     }
 
-    /// `g`: opens the assign popup for a leaf task.
+    /// `g`: opens the assign popup for a leaf task, or a parent (its open unassigned subtasks).
     fn open_assign(&mut self, id: u32, fresh: bool) {
         let Some(c) = &self.config else { return };
         let Some(p) = c.projects.get(self.tab) else {
@@ -1330,11 +1340,7 @@ impl App {
         if tasks::get(&self.tasks, id).is_none() {
             return;
         }
-        if !tasks::children(&self.tasks, id).is_empty() {
-            self.message = Some((format!("Task #{id} has subtasks: assign a subtask"), true));
-            return;
-        }
-        if let Err(e) = tasks::check_unblocked(&self.tasks, id) {
+        if let Err(e) = tasks::assign_targets(&self.tasks, id) {
             self.message = Some((format!("{e:#}"), true));
             return;
         }
@@ -1473,10 +1479,32 @@ impl App {
         Ok(Some(path))
     }
 
-    /// Assigns the task to an existing agent: a stopped one is started with the task as its
-    /// first prompt (no attach); a running one is only assigned.
-    fn assign_existing(&mut self, task: u32, agent: &str) -> Result<String> {
-        let wt_dir = self.prepare_worktree(task, agent)?;
+    /// The leaf tasks to assign for `id` (see `tasks::assign_targets`), freshly read.
+    fn assign_targets(&self, id: u32) -> Result<Vec<u32>> {
+        tasks::assign_targets(&tasks::load(&self.tasks_path)?, id)
+    }
+
+    /// Assigns all `ids` to `agent`; only `ids[0]` counts as delivered when `first_notified`,
+    /// the rest reach the agent through the hook.
+    fn assign_all(&mut self, ids: &[u32], agent: &str, first_notified: bool) -> Result<()> {
+        let now = tasks::now();
+        self.change_tasks(|t| {
+            for (n, &i) in ids.iter().enumerate() {
+                tasks::assign(t, i, agent, n == 0 && first_notified, now)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Assigns the task (a parent: its open unassigned subtasks) to an existing agent: a stopped
+    /// one is started with the (first) task as its first prompt (no attach); a running one is only assigned.
+    fn assign_existing(&mut self, parent: u32, agent: &str) -> Result<String> {
+        let ids = self.assign_targets(parent)?;
+        let task = ids[0];
+        let mut wt_dirs = Vec::new();
+        for &i in &ids {
+            wt_dirs.extend(self.prepare_worktree(i, agent)?);
+        }
         let text = self.task_prompt(task)?;
         let cfg = self
             .config
@@ -1491,12 +1519,12 @@ impl App {
         let running = self.is_running(a, 1);
         if !running {
             let mut a = a.clone();
-            a.extra_dirs.extend(wt_dir);
+            a.extra_dirs.extend(wt_dirs);
             a.prompt = Some(text);
             a.prompt_is_task = true; // passed even when the saved session is resumed
             launch::start(cfg, &a, 1)?;
         }
-        self.change_tasks(|t| tasks::assign(t, task, agent, !running, tasks::now()))?;
+        self.assign_all(&ids, agent, !running)?;
         let delivery = if running {
             let title = self.task_title(task);
             self.deliver_running(agent, &wake_line(task, &title))?
@@ -1504,13 +1532,14 @@ impl App {
             None
         };
         self.refresh();
+        let what = targets_label(parent, &ids);
         Ok(match delivery {
-            None => format!("Task #{task} assigned to {agent} and started"),
+            None => format!("{what} assigned to {agent} and started"),
             Some(Delivery::Woken) => {
-                format!("Task #{task} assigned to {agent} and delivered (the agent was woken up)")
+                format!("{what} assigned to {agent} and delivered (the agent was woken up)")
             }
             Some(Delivery::Pending(st)) => format!(
-                "Task #{task} assigned to {agent} (it is {st}: it will see the task at its next step)"
+                "{what} assigned to {agent} (it is {st}: it will see the task at its next step)"
             ),
         })
     }
@@ -1668,8 +1697,11 @@ impl App {
     /// Creates an agent (the task text is its stored first prompt), starts it and assigns the task.
     /// Returns (status message, is_error).
     fn create_and_assign(&mut self, a: &Assign) -> Result<(String, bool)> {
-        self.prepare_worktree(a.task, &a.scopes[a.scope_sel])?;
-        let text = self.task_prompt(a.task)?;
+        let ids = self.assign_targets(a.task)?;
+        for &i in &ids {
+            self.prepare_worktree(i, &a.scopes[a.scope_sel])?;
+        }
+        let text = self.task_prompt(ids[0])?;
         let cfg = self
             .config
             .as_ref()
@@ -1682,18 +1714,16 @@ impl App {
         )?;
         self.reload();
         let started = self.with_instance(&id, launch::start);
-        self.change_tasks(|t| tasks::assign(t, a.task, &id, true, tasks::now()))?;
+        self.assign_all(&ids, &id, true)?;
         self.refresh();
+        let what = targets_label(a.task, &ids);
         Ok(match started {
             Ok(_) => (
-                format!("Task #{} assigned to {id} (new agent) and started", a.task),
+                format!("{what} assigned to {id} (new agent) and started"),
                 false,
             ),
             Err(e) => (
-                format!(
-                    "Task #{} assigned to {id}, but it failed to start: {e:#}",
-                    a.task
-                ),
+                format!("{what} assigned to {id}, but it failed to start: {e:#}"),
                 true,
             ),
         })
@@ -2944,10 +2974,11 @@ mod task_tests {
         press(&mut app, KeyCode::Char(' '));
         assert_eq!(app.tasks[1].status, tasks::Status::Done);
         assert_eq!(tasks::load(&app.tasks_path).unwrap(), app.tasks);
-        // `g` on a parent: error, no popup.
+        // `g` on a parent with an open unassigned subtask: the popup opens.
         app.select(Node::Task(0, 1));
         press(&mut app, KeyCode::Char('g'));
-        assert!(app.assigning.is_none() && app.message.as_ref().unwrap().1);
+        assert_eq!(app.assigning.as_ref().unwrap().task, 1);
+        press(&mut app, KeyCode::Esc);
         // `d` + y deletes the parent with its subtasks; n cancels.
         press(&mut app, KeyCode::Char('d'));
         press(&mut app, KeyCode::Char('n'));
@@ -3830,6 +3861,9 @@ mod task_tests {
         type_str(&mut app, "x"); // ignored
         press(&mut app, KeyCode::Char(' '));
         assert!(app.task_form.as_ref().unwrap().worktree);
+        press(&mut app, KeyCode::BackTab); // Shift+Tab: description
+        assert!(app.task_form.as_ref().unwrap().field == TaskField::Description);
+        press(&mut app, KeyCode::Tab); // checkbox
         press(&mut app, KeyCode::Tab); // back to the title
         assert!(app.task_form.as_ref().unwrap().field == TaskField::Title);
         press(&mut app, KeyCode::Tab);

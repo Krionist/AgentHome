@@ -159,7 +159,7 @@ Each project tab has a third section, `── Tasks ──`, below the project a
 A task has a title, an optional description and a status (todo / doing / review / merge / done). A top-level task can
 have subtasks (two levels at most). A task with subtasks shows `done/total` (only done subtasks count) and its
 status follows its subtasks (any doing: doing; else any in review: review; else all done: done; some done:
-doing); only leaf tasks are toggled or assigned.
+doing); only leaf tasks are toggled. `g` on a parent assigns all its open, unassigned subtasks to the chosen agent (it starts with the first, the rest arrive via the hook).
 Marks: `[ ]` todo, `[~]` doing, `[?]` review (magenta), `[M]` merge (blue), `[x]` done; the assignee is shown dimmed after the title, and an agent's row
 shows `#<id>` for its unfinished assigned task.
 

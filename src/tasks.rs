@@ -421,6 +421,25 @@ pub fn assign(tasks: &mut [Task], id: u32, agent: &str, notified: bool, now: i64
     Ok(())
 }
 
+/// The leaf tasks `g` on `id` assigns: the task itself, or for a parent its open (not done, not
+/// archived) unassigned subtasks. Errors if blocked or nothing is left to assign.
+pub fn assign_targets(tasks: &[Task], id: u32) -> Result<Vec<u32>> {
+    let c = children(tasks, id);
+    check_unblocked(tasks, id)?;
+    if c.is_empty() {
+        return Ok(vec![id]);
+    }
+    let v: Vec<u32> = c
+        .iter()
+        .filter(|t| t.assignee.is_none() && t.status != Status::Done && !t.archived)
+        .map(|t| t.id)
+        .collect();
+    if v.is_empty() {
+        bail!("task #{id} has no open unassigned subtasks");
+    }
+    Ok(v)
+}
+
 /// Open (not done) dependencies of a task, in `blocked_by` order. A dependency that is done
 /// (effective status), archived (it was done) or deleted does not count.
 pub fn open_blockers(tasks: &[Task], t: &Task) -> Vec<u32> {
@@ -1631,6 +1650,19 @@ mod tests {
         set_status(&mut v, 4, Status::Done, 1000).unwrap();
         assign(&mut v, 4, "shop/dev", true, 1000).unwrap();
         assert_eq!(get(&v, 4).unwrap().status, Status::Done, "done stays done");
+    }
+
+    #[test]
+    fn assign_targets_of_parent_are_open_unassigned_subtasks() {
+        let mut v = sample();
+        add(&mut v, "shop", "Sub C", "", Some(1)).unwrap(); // 5
+        assert_eq!(assign_targets(&v, 4).unwrap(), vec![4]);
+        assert_eq!(assign_targets(&v, 1).unwrap(), vec![2, 3, 5]);
+        assign(&mut v, 2, "shop/dev", true, 1000).unwrap();
+        set_status(&mut v, 3, Status::Done, 1000).unwrap();
+        assert_eq!(assign_targets(&v, 1).unwrap(), vec![5]);
+        assign(&mut v, 5, "shop/dev", true, 1000).unwrap();
+        assert!(assign_targets(&v, 1).is_err());
     }
 
     #[test]
