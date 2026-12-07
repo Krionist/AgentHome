@@ -555,6 +555,32 @@ fn first_line(s: &str, max: usize) -> String {
     }
 }
 
+/// Desktop notification text when the agent just became blocked or done; `None` otherwise
+/// (also when the state didn't change, so a permission prompt after `AskUserQuestion` stays one notice).
+fn notice(old: &str, new: &str, input: &serde_json::Value) -> Option<String> {
+    if old == new {
+        return None;
+    }
+    let s = |k: &str| input.get(k).and_then(|x| x.as_str()).unwrap_or("");
+    let (prefix, detail) = match new {
+        "blocked" => {
+            let q = input
+                .pointer("/tool_input/questions/0/question")
+                .and_then(|x| x.as_str())
+                .unwrap_or_else(|| s("message"));
+            ("Waiting for you", q)
+        }
+        "done" => ("Done", s("last_assistant_message")),
+        _ => return None,
+    };
+    let detail = first_line(detail, 160);
+    Some(if detail.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}: {detail}")
+    })
+}
+
 /// Task / activity change based on the hook event (stdin JSON).
 fn hook_info(input: &serde_json::Value) -> InfoUpdate {
     let s = |v: &serde_json::Value, k: &str| {
@@ -650,7 +676,15 @@ pub fn hook(file: &Path) {
         return;
     };
     if let Some(state) = hook_state(&v) {
+        let old = fs::read_to_string(file).unwrap_or_default();
         let _ = fs::write(file, state);
+        if let Some(body) = notice(old.trim(), state, &v) {
+            let who = agent_id_of(file).unwrap_or_else(|| "agent".into());
+            // Spawned, not waited on: without a notification daemon notify-send can hang on D-Bus.
+            let _ = std::process::Command::new("notify-send")
+                .args(["--app-name=AgentHome", &format!("AgentHome: {who}"), &body])
+                .spawn();
+        }
     }
     write_info(&file.with_file_name("info.json"), hook_info(&v));
     // Not on SessionEnd: after a forced restart it could bring back a session that was just forgotten.
@@ -872,6 +906,32 @@ rev = "skills/rev"
         ] {
             assert_eq!(st.should_wake(), w, "{st:?}");
         }
+    }
+
+    #[test]
+    fn notices_only_on_blocked_or_done_transitions() {
+        let ask = json!({"tool_input": {"questions": [{"question": "Which db?\nmore"}]}});
+        assert_eq!(
+            notice("working", "blocked", &ask).as_deref(),
+            Some("Waiting for you: Which db?")
+        );
+        assert_eq!(notice("blocked", "blocked", &ask), None);
+        let perm = json!({"message": "Claude needs your permission to use Bash"});
+        assert_eq!(
+            notice("working", "blocked", &perm).as_deref(),
+            Some("Waiting for you: Claude needs your permission to use Bash")
+        );
+        let stop = json!({"last_assistant_message": "\nAll tests pass."});
+        assert_eq!(
+            notice("working", "done", &stop).as_deref(),
+            Some("Done: All tests pass.")
+        );
+        assert_eq!(
+            notice("working", "done", &json!({})).as_deref(),
+            Some("Done")
+        );
+        assert_eq!(notice("done", "done", &stop), None);
+        assert_eq!(notice("idle", "working", &stop), None);
     }
 
     #[test]

@@ -424,6 +424,10 @@ At launch the agent gets a few AgentHome hooks alongside its own hooks (`Session
 Project and repo rows show the most important state among their children (blocked > working > done).
 After an Esc interrupt there is no `Stop` event, so "working" stays until the next prompt.
 
+When an agent becomes **blocked** (permission request, `AskUserQuestion`) or **done** (`Stop`), the hook also
+sends a desktop notification via `notify-send` (`AgentHome: <agent>`, with the question or the first line of the
+last answer). Only on a state change, so one question gives one notice; nothing happens if `notify-send` is missing.
+
 The same hooks also write an `info.json` next to the `status` file. In the tree, a running agent's
 row shows its task (first line of the last prompt) and, dimmed after ` · `, its current activity
 (the in-progress `TodoWrite` item, or the tool in use such as `Bash: cargo test` or `Edit app.rs`);
