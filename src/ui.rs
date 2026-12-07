@@ -860,7 +860,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 "channel of the selected task, repo (or its agent) or project: members, messages; post as user, @name wakes or starts an agent",
             ),
             (
-                "p",
+                "B",
                 "predefined prompts (prompts.toml): Enter sends one to the selected running agent",
             ),
             (
