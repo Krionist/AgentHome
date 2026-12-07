@@ -609,6 +609,10 @@ pub fn draw(f: &mut Frame, app: &App) {
         );
     }
 
+    if let Some(c) = &app.channel_view {
+        draw_channel(f, app, c);
+    }
+
     if let Some(t) = &app.task_form {
         let r = centered(f.area(), 90, 19);
         f.render_widget(Clear, r);
@@ -851,6 +855,10 @@ pub fn draw(f: &mut Frame, app: &App) {
             ("Esc", "clear the active filter (quits when there is none)"),
             ("Other", ""),
             ("E", "edit agents.toml (then R)"),
+            (
+                "c",
+                "channel of the selected task, repo (or its agent) or project: members, messages; post as user, @name wakes or starts an agent",
+            ),
             (
                 "p",
                 "predefined prompts (prompts.toml): Enter sends one to the selected running agent",
@@ -1189,6 +1197,114 @@ fn path_hints(app: &App) -> Line<'static> {
         s.push_str(&format!("  … +{}", h.len() - MAX));
     }
     Line::from(s.cyan())
+}
+
+/// The channel popup: members (with state) on the left, the newest messages on the right, input below.
+fn draw_channel(f: &mut Frame, app: &App, c: &crate::app::ChannelView) {
+    let area = f.area();
+    let r = centered(area, area.width * 9 / 10, area.height * 8 / 10);
+    f.render_widget(Clear, r);
+    let block = theme::block()
+        .borders(Borders::ALL)
+        .title(format!(" #{} ", c.channel));
+    let body = block.inner(r);
+    f.render_widget(block, r);
+    let [top, input, help] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(body);
+    let [left, right] =
+        Layout::horizontal([Constraint::Length(30), Constraint::Min(10)]).areas(top);
+
+    let mut members: Vec<Line> = vec![Line::from("Members".bold())];
+    match app
+        .config
+        .as_ref()
+        .map(|cfg| crate::channel::members(cfg, &app.tasks, &c.channel).map(|v| (cfg, v)))
+    {
+        Some(Ok((cfg, v))) => {
+            for a in v {
+                let st = State::of(cfg, a, 1, &app.running);
+                members.push(Line::from(vec![
+                    mark(st, app.frame()),
+                    Span::raw(" "),
+                    Span::styled(a.id.clone(), style(st)),
+                ]));
+            }
+            if members.len() == 1 {
+                members.push(Line::from("none".dark_gray()));
+            }
+        }
+        Some(Err(e)) => members.push(Line::from(format!("{e:#}").red())),
+        None => {}
+    }
+    f.render_widget(Paragraph::new(members).wrap(Wrap { trim: false }), left);
+
+    // Wrapped by hand so the newest line can be kept at the bottom.
+    let w = right.width.saturating_sub(3).max(1) as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    for m in &c.messages {
+        let head = crate::channel::format(&crate::channel::Message {
+            text: String::new(),
+            ..m.clone()
+        });
+        lines.push(Line::from(
+            head.trim_end_matches([':', ' '])
+                .to_string()
+                .fg(if m.from == crate::channel::USER {
+                    theme::pal().accent
+                } else {
+                    theme::pal().running
+                }),
+        ));
+        for l in m.text.lines() {
+            let chars: Vec<char> = l.chars().collect();
+            for chunk in chars.chunks(w).map(|c| c.iter().collect::<String>()) {
+                let spans: Vec<Span> = chunk
+                    .split_inclusive(' ')
+                    .map(|word| {
+                        if word.starts_with('@') {
+                            Span::styled(
+                                word.to_string(),
+                                Style::new().fg(theme::pal().doing).bold(),
+                            )
+                        } else {
+                            Span::raw(word.to_string())
+                        }
+                    })
+                    .collect();
+                lines.push(Line::from(spans));
+            }
+        }
+    }
+    if lines.is_empty() {
+        lines.push(Line::from("no messages yet".dark_gray()));
+    }
+    let h = right.height as usize;
+    let end = lines
+        .len()
+        .saturating_sub(c.scroll as usize)
+        .max(h.min(lines.len()));
+    let start = end.saturating_sub(h);
+    f.render_widget(
+        Paragraph::new(lines[start..end].to_vec()),
+        Rect {
+            x: right.x + 2,
+            width: right.width.saturating_sub(2),
+            ..right
+        },
+    );
+
+    f.render_widget(Paragraph::new(format!("> {}▏", c.input)), input);
+    f.render_widget(
+        Paragraph::new(
+            "Enter: post as user (@name tags: wakes or starts the agent), ↑/↓ PgUp/PgDn: scroll, Esc: close"
+                .dark_gray(),
+        ),
+        help,
+    );
 }
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {

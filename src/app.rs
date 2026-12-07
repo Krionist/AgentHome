@@ -128,6 +128,27 @@ pub struct DayForm {
     pub fresh: bool,
 }
 
+/// The channel popup (`c`): a channel's members and messages, and the user's input line.
+pub struct ChannelView {
+    pub channel: String,
+    pub messages: Vec<crate::channel::Message>,
+    pub input: String,
+    /// Lines scrolled up from the newest message.
+    pub scroll: u16,
+    mtime: Option<SystemTime>,
+}
+
+impl ChannelView {
+    /// Re-reads the messages when the channel file changed.
+    fn reload(&mut self) {
+        let m = mtime(&crate::channel::file(&self.channel));
+        if m != self.mtime {
+            self.mtime = m;
+            self.messages = crate::channel::messages(&self.channel);
+        }
+    }
+}
+
 /// State of the one-line filter popup.
 pub struct FilterForm {
     pub input: String,
@@ -242,6 +263,8 @@ pub struct App {
     pub assigning: Option<Assign>,
     /// The filter popup, if open.
     pub filter_form: Option<FilterForm>,
+    /// The channel popup, if open.
+    pub channel_view: Option<ChannelView>,
     /// The dependencies popup, if open.
     pub deps_form: Option<DepsForm>,
     /// Active Tasks filter (not persisted; empty: none). Always valid for `tasks::parse_filter`.
@@ -377,6 +400,7 @@ impl App {
             day_form: None,
             assigning: None,
             filter_form: None,
+            channel_view: None,
             deps_form: None,
             filter: String::new(),
             confirm_delete_task: None,
@@ -772,6 +796,9 @@ impl App {
         {
             self.reload();
             self.info("Config file changed, reloaded");
+        }
+        if let Some(c) = &mut self.channel_view {
+            c.reload();
         }
         if mtime(&self.tasks_path) != self.tasks_mtime {
             self.load_tasks();
@@ -1228,6 +1255,75 @@ impl App {
     }
 
     /// `/`: opens the filter popup (prefilled with the current filter).
+    /// The channel of the selected row: a task's, a repo's (repo, its agents), else the project's.
+    fn selected_channel(&self) -> Option<String> {
+        let c = self.config.as_ref()?;
+        let repo = |pi: usize, ri: usize| c.projects.get(pi)?.repos.get(ri).map(|r| r.id.clone());
+        let project = |pi: usize| c.projects.get(pi).map(|p| p.name.clone());
+        match self.selected_node()? {
+            Node::Task(_, id) => {
+                let top = tasks::get(&self.tasks, id)
+                    .and_then(|t| t.parent)
+                    .unwrap_or(id);
+                Some(format!("task-{top}"))
+            }
+            Node::Repo(pi, ri) | Node::Agent(pi, ri, _) | Node::Instance(pi, ri, _, _) => {
+                repo(pi, ri)
+            }
+            Node::Project(pi)
+            | Node::ReposHeader(pi)
+            | Node::ProjectAgent(pi, _)
+            | Node::ProjectInstance(pi, _, _)
+            | Node::TasksHeader(pi)
+            | Node::DayGroup(pi, _) => project(pi),
+        }
+    }
+
+    fn open_channel(&mut self) {
+        let Some(channel) = self.selected_channel() else {
+            return self.info("No channel here: select a project, repo, agent or task");
+        };
+        self.channel_view = Some(ChannelView {
+            messages: crate::channel::messages(&channel),
+            mtime: mtime(&crate::channel::file(&channel)),
+            channel,
+            input: String::new(),
+            scroll: 0,
+        });
+    }
+
+    fn on_channel_key(&mut self, mut c: ChannelView, k: KeyEvent) {
+        match k.code {
+            KeyCode::Esc => return,
+            KeyCode::Char(ch) => c.input.push(ch),
+            KeyCode::Backspace => {
+                c.input.pop();
+            }
+            KeyCode::PageUp | KeyCode::Up => c.scroll = c.scroll.saturating_add(5),
+            KeyCode::PageDown | KeyCode::Down => c.scroll = c.scroll.saturating_sub(5),
+            KeyCode::Enter if !c.input.trim().is_empty() => {
+                let res = match &self.config {
+                    Some(cfg) => {
+                        crate::channel::post(cfg, &c.channel, crate::channel::USER, &c.input)
+                    }
+                    None => Err(anyhow!("no config loaded")),
+                };
+                match res {
+                    Ok(s) => {
+                        c.input.clear();
+                        c.scroll = 0;
+                        c.reload();
+                        self.info(s);
+                        self.refresh(); // a tagged agent may have been started
+                    }
+                    Err(e) => self.message = Some((format!("{e:#}"), true)),
+                }
+            }
+            _ => {}
+        }
+        self.channel_view = Some(c);
+    }
+
     fn open_filter(&mut self) {
         self.filter_form = Some(FilterForm {
             input: self.filter.clone(),
@@ -1815,6 +1911,7 @@ impl App {
             || self.day_form.is_some()
             || self.assigning.is_some()
             || self.filter_form.is_some()
+            || self.channel_view.is_some()
             || self.deps_form.is_some()
             || self.confirm_delete_task.is_some()
             || self.confirm_delete.is_some()
@@ -2244,6 +2341,10 @@ impl App {
         }
         if let Some(f) = self.filter_form.take() {
             self.on_filter_key(f, k);
+            return;
+        }
+        if let Some(c) = self.channel_view.take() {
+            self.on_channel_key(c, k);
             return;
         }
         if let Some(f) = self.deps_form.take() {
@@ -2692,6 +2793,7 @@ impl App {
                     editing: None,
                 });
             }
+            KeyCode::Char('c') => self.open_channel(),
             KeyCode::Char('C') => self.config_menu = Some(0),
             KeyCode::Char('B') => match config::load_prompts(&prompts_path(&self.config_path)) {
                 Ok(p) if p.is_empty() => {
@@ -3573,6 +3675,37 @@ mod task_tests {
         press(&mut app, KeyCode::Enter); // nothing running selected
         assert!(app.message.as_ref().unwrap().1);
         assert!(app.prompt_menu.is_none());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+    #[test]
+    fn channel_popup_follows_the_selection_and_posts_as_user() {
+        let (mut app, base) = app("chanview");
+        config::STATE_DIR_OVERRIDE.with(|o| *o.borrow_mut() = Some(base.join("state")));
+        press(&mut app, KeyCode::Char('c'));
+        assert_eq!(app.channel_view.as_ref().unwrap().channel, "shop");
+        press(&mut app, KeyCode::Esc);
+        app.select(Node::Repo(0, 0));
+        press(&mut app, KeyCode::Char('c'));
+        assert_eq!(app.channel_view.as_ref().unwrap().channel, "shop/be");
+        press(&mut app, KeyCode::Enter); // empty: nothing
+        for ch in "hi @x".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter); // unknown tag: error, input kept
+        assert!(app.message.as_ref().unwrap().1);
+        assert_eq!(app.channel_view.as_ref().unwrap().input, "hi @x");
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Enter);
+        let c = app.channel_view.as_ref().unwrap();
+        assert!(c.input.is_empty());
+        assert_eq!(c.messages.len(), 1);
+        assert_eq!(
+            (c.messages[0].from.as_str(), c.messages[0].text.as_str()),
+            ("user", "hi")
+        );
+        press(&mut app, KeyCode::Esc);
+        assert!(app.channel_view.is_none());
         std::fs::remove_dir_all(&base).unwrap();
     }
 

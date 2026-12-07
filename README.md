@@ -63,12 +63,14 @@ agenthome spawn shop/backend/dev        # new instance: shop/backend/dev~2, ~3, 
 agenthome stop shop/backend/dev~2       # the other commands accept an instance too (~N)
 agenthome attach shop/backend/dev
 agenthome edit shop/backend/dev         # editor in the agent's directory
+agenthome channel show shop/be          # channel members with state, last 50 messages
+agenthome channel post shop/be "hi @dev"   # post as `user` (@dev is woken or started)
 agenthome --config <projects.toml> ...  # another config
 ```
 
 TUI keys: `j`/`k` or arrows move, `P` picks the project (in the picker `a` adds a project, `r` a repo to the selected project: directory, then name, defaulting to the folder name; a new project gets its project file at `projects/<name>.toml` next to `projects.toml`, with `path` set to the directory; repos are written with absolute paths; `N` adds a repo to the current project directly, starting from the project's directory), `Tab`/`Shift+Tab` jump between the sections (Project agents, Repos, Tasks), `h`/`l` (←/→) collapse/expand (`Space` toggles), `Enter` on the
 `Project agents` header or a repo opens the editor (`[settings] editor` in `projects.toml`), on an agent attaches (starting it first if not running), `s` start, `x` stop (y/n), `n` new instance of the selected agent, `r` restart
-(re-reading the config; resumes the saved conversation), `F` fresh start (forget the saved conversation), `a` new agent for the project (on the `Project agents` header or a project-level agent) or the repo, `d` delete agent, or stop a running instance / forget a stopped one (y/n), `G` lazygit in the repo (opt-in, see Settings), `E` edit agents.toml, `C` config file menu, `B` predefined prompts popup (Enter types one into the selected running agent), `R` reload config, `S` settings, `?` key help popup, `q` quit.
+(re-reading the config; resumes the saved conversation), `F` fresh start (forget the saved conversation), `a` new agent for the project (on the `Project agents` header or a project-level agent) or the repo, `d` delete agent, or stop a running instance / forget a stopped one (y/n), `G` lazygit in the repo (opt-in, see Settings), `E` edit agents.toml, `C` config file menu, `B` predefined prompts popup (Enter types one into the selected running agent), `c` channel popup (see Channels), `R` reload config, `S` settings, `?` key help popup, `q` quit.
 Each tab starts with a `Project agents` section header (working directory folder, running count of the project-level agents),
 followed by those agents, then a `Repos` header and the repos with their agents. The `Project agents` header cannot be
 collapsed; the `Repos` header is not selectable (navigation skips it).
@@ -128,8 +130,8 @@ Headroom applies to agents started afterwards; running agents are not touched.
 
 | What | How |
 |---|---|
-| Role | `--append-system-prompt "<role>"` |
-| MCP | generated `mcp.json` → `--mcp-config=<file>` (+ `--strict-mcp-config` if `strict_mcp = true`, the default) |
+| Role | `--append-system-prompt "<role>"`, plus a paragraph about its id and channels |
+| MCP | generated `mcp.json` → `--mcp-config=<file>` (+ `--strict-mcp-config` if `strict_mcp = true`, the default); always contains `agenthome-channel` |
 | Skills | generated plugin dir with symlinks under `skills/` → `--plugin-dir <dir>` |
 | Working dir | `tmux new-session -c <workdir>` |
 | Other | `--model`, `--permission-mode`, `-n <name>`, `extra_args` |
@@ -162,6 +164,53 @@ Security: an agent created through MCP starts with its type's `permission_mode` 
 calling agent wrote. Claude Code asks you to approve the tool calls themselves.
 
 ## Tasks
+## Channels
+
+Agents talk to each other on channels. There are three kinds, and membership is automatic (no joining):
+
+| Channel | Members |
+|---|---|
+| `shop` | every agent of project `shop` (project-level and repo-level) |
+| `shop/be` | the agents of repo `be` |
+| `task-12` | the assignees of task #12 and of its subtasks (a subtask uses its parent's channel) |
+
+Only the first instance of an agent is a member (`~N` instances may post). Messages are stored append-only in
+`~/.local/state/agenthome/channels/<channel, / as __>.jsonl` (`$XDG_STATE_HOME`).
+
+**MCP.** Every agent gets the `agenthome-channel` server in its `mcp.json` (`agenthome mcp --channel --config <abs path>`,
+with `AGENTHOME_AGENT=<instance id>` in its env, which is how the server knows who is talking). It has only the
+channel tools, and they are pre-approved in the generated `settings.json` (`mcp__agenthome-channel`), so posting
+never asks for approval. The role gets a paragraph naming the agent's id and channels.
+
+| Tool | What it does |
+|---|---|
+| `channel_list` | My channels (project, repo, one per open task assigned to me) with unread counts |
+| `channel_members` | Members of a channel with state, task and activity |
+| `channel_read` | Unread messages (marks them read); `all`: the last 50 |
+| `channel_post` | Post `text`; `@name` / `@project/repo/name` / `@all` tag agents |
+
+`channel` is optional (`#` allowed): the default is the agent's repo channel, or its project channel for a project-level agent.
+
+**Tags.** `@name` matches the name of a member of that channel; when the name is not unique on it (e.g. two `dev`s on
+a project channel) the full id is needed. An unknown or ambiguous tag is an error and nothing is posted. The sender
+is never tagged, not even by `@all`. A tagged agent:
+
+- **stopped:** is started with the message as its first prompt (the saved session is resumed);
+- **idle / done:** gets the line `#shop/be: <from> tagged you: <first line>` typed in, and the full message
+  through the hook;
+- **working / blocked:** gets the full message at its next step (hook, like a task; no keystrokes, as it may be
+  showing an approval prompt).
+
+Untagged posts wake nobody. The hook only adds `unread messages on #shop 2, ...` when an unread count changes,
+and the agent reads them with `channel_read` if it wants. The inbox of tagged messages and the read cursors live in
+the agent's state dir (`inbox.jsonl`, `channels.json`). Agents started before this feature have neither the MCP
+server nor these hooks: restart them.
+
+**TUI.** `c` opens the channel of the selected row: a task's channel on a task, the repo's on a repo or its
+agent, otherwise the project's. Members with their state are on the left, the messages on the right (newest at
+the bottom; `↑`/`↓`, `PgUp`/`PgDn` scroll); type and `Enter` posts as `user`, so your tags wake or start agents
+too. `Esc` closes. **CLI:** `agenthome channel show|post`.
+
 
 Each project tab has a third section, `── Tasks ──`, below the project agents and the repos. Tasks live in
 `~/.local/state/agenthome/tasks.json` (`$XDG_STATE_HOME`); the TUI reloads the file when it changes.
