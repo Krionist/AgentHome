@@ -190,11 +190,11 @@ shows `#<id>` for its unfinished assigned task.
 (on a subtask they report "use the parent task"). After a change the selection follows the task to its new group.
 
 **Day groups.** The top-level tasks are grouped by day under the `── Tasks ──` header. Each group has its own
-header row (`▾ Today · Sat Dec 5  (3)`: label and the number of non-archived tasks), the tasks below it
+header row (`▾ Today · 2026-12-05  (3)`: label and the number of non-archived tasks), the tasks below it
 sorted by priority (high first), then id; subtasks stay under their parent. Groups, in order: `Overdue` (not
-done and planned before today), then the days in ascending order (`Today · Sat Dec 5`, `Tomorrow · Sun Dec 6`,
-`Mon Dec 7` within the next 7 days, `Dec 14` later, `2027-01-03` in another year; a done task of a past day stays
-under its own day, e.g. `Fri Dec 4`), and `No date` last. Empty groups are not shown. `h` / `l` / `Space` collapse /
+done and planned before today), then the days in ascending order (`Today · 2026-12-05`, `Tomorrow · 2026-12-06`,
+`Mon 2026-12-07` within the next 7 days, `2026-12-14` later; dates are always `YYYY-MM-DD`; a done task of a past day stays
+under its own day, e.g. `Fri 2026-12-04`), and `No date` last. Empty groups are not shown. `h` / `l` / `Space` collapse /
 expand a group header; past groups whose tasks are all done start collapsed. A new top-level task is planned
 for today by default. The priority is shown as `!!!` (red), `!!` (yellow), `!` (cyan) before the title, and `Day:` /
 `Priority:` are in the details panel. "Today" is the local date (via the `chrono` crate).
@@ -247,7 +247,7 @@ An unknown `is:` / `!` term is an error. Example: `@dev is:open !high login`.
 **Time tracking.** Each task shows three numbers: `active` (time its agent was `working`), `waiting` (time it
 was `blocked`, i.e. waiting for your approval or answer) and `elapsed` (from the first assignment to done, or to
 now while open). The task row shows ` ⏱ 12m` (active; a parent task: the sum of its subtasks) after the title,
-a day group header shows the group's sum (`Today · Sat Dec 5  (3) ⏱ 1h20m`), the details panel has a
+a day group header shows the group's sum (`Today · 2026-12-05  (3) ⏱ 1h20m`), the details panel has a
 `Time: active 12m · waiting 3m · elapsed 1h20m` line, and `agenthome task list` / `task show` print the same.
 If several agents worked on a task, their active times add up, so it can exceed the elapsed time.
 

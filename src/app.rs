@@ -1152,7 +1152,7 @@ impl App {
         }
     }
 
-    /// "Task #3 moved to Tomorrow · Sun Dec 6".
+    /// "Task #3 moved to Tomorrow · 2026-12-06".
     fn day_message(&self, id: u32) -> String {
         let day = tasks::get(&self.tasks, id).and_then(|t| t.day);
         let label = match day {
@@ -3144,7 +3144,7 @@ mod task_tests {
         assert_eq!(app.selected_node(), Some(Node::Task(0, a)));
         assert_eq!(
             app.message.as_ref().unwrap().0,
-            "Task #1 moved to Tomorrow · Sun Dec 6"
+            "Task #1 moved to Tomorrow · 2026-12-06"
         );
         app.on_key(KeyEvent::new(KeyCode::Char('<'), KeyModifiers::SHIFT));
         press(&mut app, KeyCode::Char('<'));

@@ -973,14 +973,12 @@ impl DayGroup {
             DayGroup::NoDate => return "No date".into(),
             DayGroup::Day(d) => d,
         };
-        let ahead = (d - today).num_days();
-        let long = d.format("%a %b %-d");
-        match ahead {
-            0 => format!("Today · {long}"),
-            1 => format!("Tomorrow · {long}"),
-            _ if d.year() != today.year() => d.format("%Y-%m-%d").to_string(),
-            2..=7 | ..0 => long.to_string(),
-            _ => d.format("%b %-d").to_string(),
+        let date = d.format("%Y-%m-%d");
+        match (d - today).num_days() {
+            0 => format!("Today · {date}"),
+            1 => format!("Tomorrow · {date}"),
+            2..=7 | ..0 => d.format("%a %Y-%m-%d").to_string(),
+            _ => date.to_string(),
         }
     }
 }
@@ -1868,11 +1866,11 @@ mod tests {
         assert_eq!(
             cli_list(&f, None, false, t0, 1000).unwrap(),
             [
-                "Today · Sat Dec 5",
+                "Today · 2026-12-05",
                 "  #3 [ ] todo   q  !!! Other",
                 "  #1 [x] done   p  Top",
                 "    #2 [x] done   p  Sub",
-                "Tomorrow · Sun Dec 6",
+                "Tomorrow · 2026-12-06",
                 "  #4 [~] doing  p  Late  (p/dev)",
             ]
         );
@@ -1917,7 +1915,7 @@ mod tests {
         assert_eq!((v[0].day, v[0].priority), (Some(t0), Priority::Med));
         assert_eq!(
             cli_list(&f, None, false, t0, 1000).unwrap()[..2],
-            ["Today · Sat Dec 5", "  #1 [ ] todo   p  !! A"]
+            ["Today · 2026-12-05", "  #1 [ ] todo   p  !! A"]
         );
         std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
     }
@@ -2222,14 +2220,14 @@ mod tests {
         let l = |g: DayGroup| g.label(t);
         assert_eq!(l(DayGroup::Overdue), "Overdue");
         assert_eq!(l(DayGroup::NoDate), "No date");
-        assert_eq!(l(DayGroup::Day(t)), "Today · Sat Dec 5");
-        assert_eq!(l(DayGroup::Day(d(2026, 12, 6))), "Tomorrow · Sun Dec 6");
-        assert_eq!(l(DayGroup::Day(d(2026, 12, 7))), "Mon Dec 7");
-        assert_eq!(l(DayGroup::Day(d(2026, 12, 12))), "Sat Dec 12");
-        assert_eq!(l(DayGroup::Day(d(2026, 12, 14))), "Dec 14");
+        assert_eq!(l(DayGroup::Day(t)), "Today · 2026-12-05");
+        assert_eq!(l(DayGroup::Day(d(2026, 12, 6))), "Tomorrow · 2026-12-06");
+        assert_eq!(l(DayGroup::Day(d(2026, 12, 7))), "Mon 2026-12-07");
+        assert_eq!(l(DayGroup::Day(d(2026, 12, 12))), "Sat 2026-12-12");
+        assert_eq!(l(DayGroup::Day(d(2026, 12, 14))), "2026-12-14");
         assert_eq!(l(DayGroup::Day(d(2027, 1, 3))), "2027-01-03");
-        assert_eq!(l(DayGroup::Day(d(2026, 12, 4))), "Fri Dec 4");
-        assert_eq!(l(DayGroup::Day(d(2025, 12, 4))), "2025-12-04");
+        assert_eq!(l(DayGroup::Day(d(2026, 12, 4))), "Fri 2026-12-04");
+        assert_eq!(l(DayGroup::Day(d(2025, 12, 4))), "Thu 2025-12-04");
     }
 
     #[test]
