@@ -232,6 +232,48 @@ pub fn resumable_session(agent: &Agent, n: u32) -> Option<SavedSession> {
     read_session(&agent_dir(agent, n).join("session.json")).filter(resumable)
 }
 
+/// `agenthome list --json`: every agent instance (first + running extras) with its project, state,
+/// task and activity, plus the open tasks assigned to it (`tasks`: id, title, status), for scripts
+/// such as the Omarchy bar widget.
+pub fn agents_json(
+    cfg: &Config,
+    running: &HashSet<String>,
+    tasks: &[crate::tasks::Task],
+) -> serde_json::Value {
+    let mut v = Vec::new();
+    for p in &cfg.projects {
+        for a in p
+            .agents
+            .iter()
+            .chain(p.repos.iter().flat_map(|r| &r.agents))
+        {
+            for n in std::iter::once(1).chain(extra_instances(cfg, a, running)) {
+                let i = info(a, n);
+                let open: Vec<_> = tasks
+                    .iter()
+                    .filter(|t| {
+                        n == 1
+                            && t.assignee.as_deref() == Some(a.id.as_str())
+                            && !t.archived
+                            && t.status != crate::tasks::Status::Done
+                    })
+                    .map(|t| serde_json::json!({"id": t.id, "title": t.title, "status": t.status.label()}))
+                    .collect();
+                v.push(serde_json::json!({
+                    "tasks": open,
+                    "id": a.instance_id(n),
+                    "project": p.name,
+                    "state": State::of(cfg, a, n, running).label(),
+                    "task": i.task,
+                    "activity": i.activity,
+                    "dir": crate::config::pretty(&a.dir),
+                }));
+            }
+        }
+    }
+    serde_json::json!({ "agents": v })
+}
+
 /// State label for lists (CLI, MCP): `stopped` becomes `stopped (resumable)` with a resumable session.
 pub fn state_text(cfg: &Config, agent: &Agent, n: u32, running: &HashSet<String>) -> String {
     let st = State::of(cfg, agent, n, running);
@@ -1139,6 +1181,28 @@ rev = "skills/rev"
         );
         let cfg = Config::load_with(&base.join("projects.toml"), &state_json).unwrap();
         (cfg, base)
+    }
+
+    #[test]
+    fn agents_json_lists_instances_with_project() {
+        let (cfg, base) = fixture("json");
+        let mut t = Vec::new();
+        crate::tasks::add(&mut t, "p", "Fix it", "", None).unwrap();
+        crate::tasks::add(&mut t, "p", "Other", "", None).unwrap();
+        crate::tasks::assign(&mut t, 1, "p/r/be", true, 0).unwrap();
+        let v = agents_json(&cfg, &HashSet::new(), &t);
+        let a = &v["agents"][0];
+        assert_eq!(v["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            (a["id"].as_str(), a["project"].as_str()),
+            (Some("p/r/be"), Some("p"))
+        );
+        assert_eq!(a["state"], "stopped");
+        assert_eq!(
+            a["tasks"],
+            serde_json::json!([{"id": 1, "title": "Fix it", "status": "doing"}])
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     fn saved(id: &str, tp: Option<&str>) -> SavedSession {

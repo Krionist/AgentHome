@@ -37,7 +37,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Projects, repos and agents with their state
-    List,
+    List {
+        /// Agents as JSON (id, project, state, task, activity, dir), e.g. for a bar widget
+        #[arg(long)]
+        json: bool,
+    },
     /// Start an agent
     Start {
         /// project/repo/agent or project/agent (or instance: …~2)
@@ -335,7 +339,12 @@ fn run_cmd(path: &Path, prefs: &prefs::Prefs, cmd: Cmd) -> Result<()> {
         eprintln!("{w}");
     }
     match cmd {
-        Cmd::List => {
+        Cmd::List { json: true } => {
+            // A broken tasks.json only drops the task list.
+            let tasks = tasks::load(&tasks::default_path()).unwrap_or_default();
+            println!("{}", launch::agents_json(&cfg, &tmux::sessions(), &tasks))
+        }
+        Cmd::List { json: false } => {
             let running = tmux::sessions();
             let print_agents = |agents: &[config::Agent], indent: &str| {
                 for a in agents {
