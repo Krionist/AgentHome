@@ -422,7 +422,8 @@ At launch the agent gets a few AgentHome hooks alongside its own hooks (`Session
 | `○` gray | stopped | no tmux session |
 
 Project and repo rows show the most important state among their children (blocked > working > done).
-After an Esc interrupt there is no `Stop` event, so "working" stays until the next prompt.
+After an Esc interrupt there is no `Stop` event; the TUI notices the `[Request interrupted by user]`
+marker in the transcript (checked every refresh) and switches the agent to "idle".
 
 When an agent becomes **blocked** (permission request, `AskUserQuestion`) or **done** (`Stop`), the hook also
 sends a desktop notification via `notify-send` (`AgentHome: <agent>`, with the question or the first line of the

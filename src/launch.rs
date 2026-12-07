@@ -522,7 +522,7 @@ fn sh_quote(s: &str) -> String {
 }
 
 /// New state based on the hook event (stdin JSON); `None`: keep the old one.
-// ponytail: no Stop event on an Esc interrupt, so it stays "working" until the next prompt.
+// No Stop event on an Esc interrupt: `clear_interrupts` (run by the TUI) catches that from the transcript.
 fn hook_state(input: &serde_json::Value) -> Option<&'static str> {
     let field = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("");
     match field("hook_event_name") {
@@ -707,6 +707,82 @@ fn write_info(file: &Path, u: InfoUpdate) {
         "activity": pick(u.activity, old.activity).unwrap_or_default(),
     });
     let _ = fs::write(file, new.to_string());
+}
+
+/// Claude Code fires no hook on an Esc interrupt, so a `working` status would stick. Every status
+/// file under the state dir that says `working` becomes `idle` when the transcript changed after it
+/// and its last message is the interrupt marker. Errors are ignored.
+pub fn clear_interrupts() {
+    for status in status_files(&state_dir(), 4) {
+        if !fs::read_to_string(&status).is_ok_and(|s| s == "working") {
+            continue;
+        }
+        let transcript = read_session(&status.with_file_name("session.json"))
+            .and_then(|s| s.transcript_path)
+            .map(PathBuf::from);
+        let mtime = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+        if let Some(t) = transcript
+            && mtime(&t) > mtime(&status)
+            && ends_interrupted(&t)
+        {
+            let _ = fs::write(&status, "idle");
+        }
+    }
+}
+
+/// `status` files under `dir`, at most `depth` levels down.
+fn status_files(dir: &Path, depth: u32) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() && depth > 0 {
+            out.extend(status_files(&p, depth - 1));
+        } else if e.file_name() == "status" {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Whether the last user/assistant message in the transcript is Claude Code's
+/// `[Request interrupted by user…]` marker.
+// ponytail: only the last 1 MB is read; huge trailing entries hide the marker (status stays working).
+fn ends_interrupted(transcript: &Path) -> bool {
+    use std::io::{Seek, SeekFrom};
+    const TAIL: u64 = 1 << 20;
+    let Ok(mut f) = fs::File::open(transcript) else {
+        return false;
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let _ = f.seek(SeekFrom::Start(len.saturating_sub(TAIL)));
+    let mut buf = Vec::new();
+    let _ = f.read_to_end(&mut buf);
+    last_message_interrupted(&String::from_utf8_lossy(&buf))
+}
+
+fn last_message_interrupted(text: &str) -> bool {
+    for line in text.lines().rev() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        match v["type"].as_str() {
+            Some("user") => {}
+            Some("assistant") => return false,
+            _ => continue,
+        }
+        let content = &v["message"]["content"];
+        let texts: Vec<&str> = match content.as_array() {
+            Some(a) => a.iter().filter_map(|b| b["text"].as_str()).collect(),
+            None => content.as_str().into_iter().collect(),
+        };
+        return texts
+            .iter()
+            .any(|t| t.starts_with("[Request interrupted by user"));
+    }
+    false
 }
 
 /// `agenthome hook <file>`: entry point of the Claude Code hook. Never fails, so it doesn't disturb the agent.
@@ -1461,5 +1537,21 @@ rev = "skills/rev"
         forget_instance(a, 1);
         assert_eq!(state_text(&cfg, a, 1, &running), "stopped");
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn interrupt_marker_is_the_last_message() {
+        let intr = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#;
+        let tool = r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"no"},{"type":"text","text":"[Request interrupted by user for tool use]"}]}}"#;
+        let snap = r#"{"type":"file-history-snapshot"}"#;
+        let prompt = r#"{"type":"user","message":{"content":"next prompt"}}"#;
+        let asst = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#;
+        assert!(last_message_interrupted(&format!(
+            "{asst}\n{intr}\n{snap}\n"
+        )));
+        assert!(last_message_interrupted(&format!("{asst}\n{tool}")));
+        assert!(!last_message_interrupted(&format!("{intr}\n{prompt}")));
+        assert!(!last_message_interrupted(&format!("{intr}\n{asst}")));
+        assert!(!last_message_interrupted("partial line"));
     }
 }

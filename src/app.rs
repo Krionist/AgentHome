@@ -777,6 +777,7 @@ impl App {
             }
         }
         self.running = tmux::sessions();
+        launch::clear_interrupts();
         self.last_refresh = Instant::now();
         // The bottom pane may have been closed (e.g. the agent stopped); forget it.
         if self.viewer.as_ref().is_some_and(|p| !tmux::pane_alive(p)) {
