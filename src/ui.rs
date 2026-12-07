@@ -216,7 +216,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             Constraint::Min(3),
         ])
         .areas(list_area);
-        let titles = [format!(" {} · Project agents ", c.projects[app.tab].name), " Repos ".into(), " Tasks ".into()];
+        let titles = [c.projects.get(app.tab).map_or(" Project agents ".into(), |p| format!(" {} · Project agents ", p.name)), " Repos ".into(), " Tasks ".into()];
         for (i, ((lo, hi), area)) in bounds.into_iter().zip([a1, a2, a3]).enumerate() {
             let mut b = theme::block()
                 .borders(Borders::ALL)
@@ -279,7 +279,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             lines
         }
         (None | Some(Node::ReposHeader(_)), _) | (_, None) => vec![Line::from(
-            "No projects in the config ([[project]] in projects.toml).".dark_gray(),
+            "No projects yet: press P, then a to add one.".dark_gray(),
         )],
         (Some(Node::TasksHeader(pi)), Some(c)) => {
             let n = app
@@ -721,7 +721,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             ("Navigation", ""),
             ("j / k, ↓ / ↑", "move"),
             ("Tab / Shift+Tab", "next / previous section"),
-            ("P", "project picker"),
+            ("P", "project picker (a: add project, r: add repo)"),
             ("h / ←, l / →", "collapse / expand the repo"),
             ("Space", "toggle collapse (on an agent: collapse its repo)"),
             ("Agents", ""),
@@ -733,6 +733,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 "G",
                 "repo: open lazygit in its directory (off by default: enable in S)",
             ),
+            ("N", "add a repo to the current project (directory, then name)"),
             ("s", "start the agent"),
             ("x", "stop (y/n)"),
             (
@@ -878,8 +879,8 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     if let (Some(sel), Some(c)) = (app.project_menu, &app.config) {
         let area = f.area();
-        let w = 40.min(area.width);
-        let h = (c.projects.len() as u16 + 4).min(area.height);
+        let w = 52.min(area.width);
+        let h = (c.projects.len().max(1) as u16 + 5).min(area.height);
         let r = Rect::new(
             area.x + (area.width - w) / 2,
             area.y + (area.height - h) / 2,
@@ -893,14 +894,59 @@ pub fn draw(f: &mut Frame, app: &App) {
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                let l = Line::from(format!(" {}", p.name));
+                let repos = match p.repos.len() {
+                    1 => "1 repo".to_string(),
+                    n => format!("{n} repos"),
+                };
+                let l = Line::from(vec![
+                    Span::raw(format!(" {}  ", p.name)),
+                    Span::styled(repos, Style::new().dark_gray()),
+                ]);
                 if i == sel { l.patch_style(hl) } else { l }
             })
             .collect();
+        if c.projects.is_empty() {
+            lines.push(Line::from(" No projects yet".dark_gray()));
+        }
         lines.push(Line::from(""));
-        lines.push(Line::from("j/k: move, Enter: open, Esc: cancel".dark_gray()));
+        lines.push(Line::from(
+            "j/k: move, Enter: open, a: add project, r: add repo, Esc: cancel".dark_gray(),
+        ));
         f.render_widget(
-            Paragraph::new(lines).block(theme::block().borders(Borders::ALL).title(" Projects ")),
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(theme::block().borders(Borders::ALL).title(" Projects ")),
+            r,
+        );
+    }
+
+    if let Some(pf) = &app.project_form {
+        let r = centered(f.area(), 80, 7);
+        f.render_widget(Clear, r);
+        let title = match pf.project.and_then(|i| app.config.as_ref()?.projects.get(i)) {
+            Some(p) => format!(" New repo in {} ", p.name),
+            None => " New project ".to_string(),
+        };
+        let what = if pf.project.is_some() { "Repo" } else { "Project" };
+        let field = |label: String, v: &str, on: bool| {
+            let l = Line::from(format!("{label}{v}{}", if on { "▏" } else { "" }));
+            if on { l } else { l.dark_gray() }
+        };
+        let help = if pf.naming {
+            "Enter: add, Esc: back to the directory"
+        } else if pf.project.is_some() {
+            "The repo's directory (~ allowed). Enter: next, Esc: cancel"
+        } else {
+            "Working directory of the project agents (~ allowed). Enter: next, Esc: cancel"
+        };
+        f.render_widget(
+            Paragraph::new(vec![
+                field("Directory: ".into(), &pf.dir, !pf.naming),
+                field(format!("{what} name: "), &pf.name, pf.naming),
+                Line::from(""),
+                Line::from(help.dark_gray()),
+            ])
+            .block(theme::block().borders(Borders::ALL).title(title)),
             r,
         );
     }
@@ -1473,7 +1519,7 @@ fn footer_keys(node: Option<Node>, task: TaskInfo) -> Vec<(&'static str, &'stati
     {
         keys.push(("Esc", "clear filter"));
     }
-    keys.extend([("Tab", "project"), ("?", "help"), ("q", "quit")]);
+    keys.extend([("P", "projects"), ("?", "help"), ("q", "quit")]);
     keys
 }
 

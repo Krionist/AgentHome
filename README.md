@@ -66,7 +66,7 @@ agenthome edit shop/backend/dev         # editor in the agent's directory
 agenthome --config <projects.toml> ...  # another config
 ```
 
-TUI keys: `j`/`k` or arrows move, `P` picks the project, `Tab`/`Shift+Tab` jump between the sections (Project agents, Repos, Tasks), `h`/`l` (←/→) collapse/expand (`Space` toggles), `Enter` on the
+TUI keys: `j`/`k` or arrows move, `P` picks the project (in the picker `a` adds a project, `r` a repo to the selected project: directory, then name, defaulting to the folder name; a new project gets its project file at `projects/<name>.toml` next to `projects.toml`, with `path` set to the directory; repos are written with absolute paths; `N` adds a repo to the current project directly, starting from the project's directory), `Tab`/`Shift+Tab` jump between the sections (Project agents, Repos, Tasks), `h`/`l` (←/→) collapse/expand (`Space` toggles), `Enter` on the
 `Project agents` header or a repo opens the editor (`[settings] editor` in `projects.toml`), on an agent attaches (starting it first if not running), `s` start, `x` stop (y/n), `n` new instance of the selected agent, `r` restart
 (re-reading the config; resumes the saved conversation), `F` fresh start (forget the saved conversation), `a` new agent for the project (on the `Project agents` header or a project-level agent) or the repo, `d` delete agent, or stop a running instance / forget a stopped one (y/n), `G` lazygit in the repo (opt-in, see Settings), `E` edit agents.toml, `C` config file menu, `B` predefined prompts popup (Enter types one into the selected running agent), `R` reload config, `S` settings, `?` key help popup, `q` quit.
 Each tab starts with a `Project agents` section header (working directory folder, running count of the project-level agents),

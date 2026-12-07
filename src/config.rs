@@ -624,6 +624,76 @@ pub fn write_defaults(config: &Path) -> Result<Vec<&'static str>> {
     Ok(created)
 }
 
+/// A TOML string literal (quoted, escaped).
+fn toml_str(s: &str) -> String {
+    toml::Value::String(s.into()).to_string()
+}
+
+/// An existing directory typed by the user (`~` allowed), as an absolute path.
+fn existing_dir(dir: &str) -> Result<PathBuf> {
+    let p = expand(dir.trim());
+    match std::fs::canonicalize(&p) {
+        Ok(p) if p.is_dir() => Ok(p),
+        _ => bail!("not a directory: {}", p.display()),
+    }
+}
+
+/// Appends `text` to `path` (a newline first if the file does not end with one).
+fn append(path: &Path, text: &str) -> Result<()> {
+    let old = std::fs::read_to_string(path).unwrap_or_default();
+    let sep = if old.is_empty() || old.ends_with('\n') { "" } else { "\n" };
+    std::fs::write(path, format!("{old}{sep}{text}"))
+        .with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// Adds a project to `projects.toml` (`config`): its project file is `projects/<name>.toml` next to it,
+/// with `path = <dir>` (the project agents' working directory). Returns the project file.
+pub fn add_project(config: &Path, name: &str, dir: &str) -> Result<PathBuf> {
+    let raw: ProjectsFile = read_toml(config)?;
+    let mut seen: HashSet<String> = raw.projects.into_iter().map(|p| p.name).collect();
+    if let Some(e) = name_error("project", name, &mut seen) {
+        bail!("{e}");
+    }
+    let dir = existing_dir(dir)?;
+    let rel = format!("projects/{name}.toml");
+    let file = parent(config).join(&rel);
+    if file.exists() {
+        bail!("{} already exists", file.display());
+    }
+    std::fs::create_dir_all(parent(&file))?;
+    std::fs::write(
+        &file,
+        format!(
+            "# Project '{name}'. `path`: working directory of the project agents.\npath = {}\n",
+            toml_str(&dir.to_string_lossy())
+        ),
+    )
+    .with_context(|| format!("cannot write {}", file.display()))?;
+    append(
+        config,
+        &format!("\n[[project]]\nname = {}\nfile = {}\n", toml_str(name), toml_str(&rel)),
+    )?;
+    Ok(file)
+}
+
+/// Adds a repo (`[[repo]]` with an absolute path) to a project file.
+pub fn add_repo(project_file: &Path, name: &str, dir: &str) -> Result<()> {
+    let raw: ProjectFile = read_toml(project_file)?;
+    let mut seen: HashSet<String> = raw.repos.into_iter().map(|r| r.name).collect();
+    if let Some(e) = name_error("repo", name, &mut seen) {
+        bail!("{e}");
+    }
+    let dir = existing_dir(dir)?;
+    append(
+        project_file,
+        &format!(
+            "\n[[repo]]\nname = {}\npath = {}\n",
+            toml_str(name),
+            toml_str(&dir.to_string_lossy())
+        ),
+    )
+}
+
 /// The types file: next to `projects.toml`.
 pub fn types_path(config: &Path) -> PathBuf {
     parent(config).join("agents.toml")

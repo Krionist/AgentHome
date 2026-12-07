@@ -133,6 +133,18 @@ pub struct FilterForm {
     pub input: String,
 }
 
+/// State of the add project / add repo popup (opened from the project picker).
+pub struct ProjectForm {
+    /// None: new project; Some(i): new repo of project `i`.
+    pub project: Option<usize>,
+    /// false: typing the directory, true: typing the name.
+    pub naming: bool,
+    pub dir: String,
+    pub name: String,
+    /// Opened from the project picker: Esc goes back to it.
+    pub from_menu: bool,
+}
+
 /// State of the dependencies popup of a top-level task.
 pub struct DepsForm {
     pub task: u32,
@@ -205,6 +217,8 @@ pub struct App {
     pub tab: usize,
     /// The project picker popup (selected index), if open.
     pub project_menu: Option<usize>,
+    /// The add project / add repo popup, if open.
+    pub project_form: Option<ProjectForm>,
     pub selected: usize,
     pub running: HashSet<String>,
     pub message: Option<(String, bool)>, // (text, is_error)
@@ -337,6 +351,7 @@ impl App {
             load_error: None,
             tab: 0,
             project_menu: None,
+            project_form: None,
             selected: 0,
             running: HashSet::new(),
             message: None,
@@ -1729,6 +1744,7 @@ impl App {
         let popup = self.settings.is_some()
             || self.config_menu.is_some()
             || self.project_menu.is_some()
+            || self.project_form.is_some()
             || self.prompt_menu.is_some()
             || self.help
             || self.creating.is_some()
@@ -1769,16 +1785,25 @@ impl App {
         }
     }
 
-    /// `P`: pick the project; Enter switches to it.
+    /// `P`: pick the project; Enter switches to it, `a` adds a project, `r` a repo to the selected one.
     fn on_project_menu_key(&mut self, sel: usize, k: KeyEvent) {
         let n = self.config.as_ref().map_or(0, |c| c.projects.len());
-        if n == 0 {
-            return;
-        }
+        let cwd = std::env::current_dir()
+            .map(|d| config::pretty(&d))
+            .unwrap_or_default();
+        let form = |project| ProjectForm {
+            project,
+            naming: false,
+            dir: cwd.clone(),
+            name: String::new(),
+            from_menu: true,
+        };
         match k.code {
-            KeyCode::Char('j') | KeyCode::Down => self.project_menu = Some((sel + 1) % n),
-            KeyCode::Char('k') | KeyCode::Up => self.project_menu = Some((sel + n - 1) % n),
-            KeyCode::Enter => {
+            KeyCode::Char('a') => self.project_form = Some(form(None)),
+            KeyCode::Char('r') if n > 0 => self.project_form = Some(form(Some(sel))),
+            KeyCode::Char('j') | KeyCode::Down if n > 0 => self.project_menu = Some((sel + 1) % n),
+            KeyCode::Char('k') | KeyCode::Up if n > 0 => self.project_menu = Some((sel + n - 1) % n),
+            KeyCode::Enter if n > 0 => {
                 if sel != self.tab {
                     self.tab = sel;
                     self.selected = 0;
@@ -1789,6 +1814,72 @@ impl App {
             KeyCode::Esc => {}
             _ => self.project_menu = Some(sel),
         }
+    }
+
+    /// The add project / add repo popup: directory, then name (default: the folder name).
+    fn on_project_form_key(&mut self, mut f: ProjectForm, k: KeyEvent) {
+        let field = if f.naming { &mut f.name } else { &mut f.dir };
+        match k.code {
+            KeyCode::Esc if f.naming => f.naming = false,
+            KeyCode::Esc => {
+                if f.from_menu {
+                    self.project_menu = Some(f.project.unwrap_or(self.tab));
+                }
+                return;
+            }
+            KeyCode::Char(ch) => field.push(ch),
+            KeyCode::Backspace => {
+                field.pop();
+            }
+            KeyCode::Enter if !f.naming => {
+                if f.dir.trim().is_empty() {
+                    self.message = Some(("Type a directory".into(), true));
+                } else {
+                    let p = config::expand(f.dir.trim());
+                    f.name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    f.naming = true;
+                }
+            }
+            KeyCode::Enter => {
+                let name = f.name.trim().to_string();
+                let res = match f.project {
+                    None => config::add_project(&self.config_path, &name, &f.dir).map(|_| ()),
+                    Some(i) => match self.config.as_ref().and_then(|c| c.projects.get(i)) {
+                        Some(p) => config::add_repo(&p.file, &name, &f.dir),
+                        None => Err(anyhow::anyhow!("no such project")),
+                    },
+                };
+                if let Err(e) = res {
+                    self.message = Some((format!("{e:#}"), true));
+                    self.project_form = Some(f);
+                    return;
+                }
+                self.reload();
+                let projects = self.config.as_ref().map(|c| &c.projects);
+                match f.project {
+                    None => {
+                        if let Some(i) = projects.and_then(|ps| ps.iter().position(|p| p.name == name)) {
+                            self.tab = i;
+                            self.selected = 0;
+                            self.clamp_selected();
+                            self.follow();
+                        }
+                        self.info(format!("Project '{name}' added"));
+                    }
+                    Some(i) => {
+                        self.tab = i;
+                        self.clamp_selected();
+                        self.info(format!("Repo '{name}' added"));
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        self.project_form = Some(f);
     }
 
     fn on_config_menu_key(&mut self, sel: usize, k: KeyEvent) {
@@ -2021,6 +2112,10 @@ impl App {
             self.on_project_menu_key(sel, k);
             return;
         }
+        if let Some(f) = self.project_form.take() {
+            self.on_project_form_key(f, k);
+            return;
+        }
         if let Some(sel) = self.config_menu.take() {
             self.on_config_menu_key(sel, k);
             return;
@@ -2238,6 +2333,19 @@ impl App {
                 self.open_editor()
             }
             KeyCode::Char('G') if matches!(node, Some(Node::Repo(..))) => self.open_lazygit(),
+            // New repo in the current project; the directory defaults to the project's.
+            KeyCode::Char('N') => match self.config.as_ref().and_then(|c| c.projects.get(self.tab)) {
+                Some(p) => {
+                    self.project_form = Some(ProjectForm {
+                        project: Some(self.tab),
+                        naming: false,
+                        dir: format!("{}/", config::pretty(&p.dir)),
+                        name: String::new(),
+                        from_menu: false,
+                    })
+                }
+                None => self.message = Some(("No project yet: P, then a".into(), true)),
+            },
             KeyCode::Char('R') => {
                 self.reload();
                 self.refresh();
@@ -2640,6 +2748,57 @@ mod task_tests {
         assert_eq!(app.project_menu, Some(0));
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.project_menu, None);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn picker_adds_project_and_repo() {
+        let (mut app, base) = app("addproj");
+        config::STATE_DIR_OVERRIDE.with(|o| *o.borrow_mut() = Some(base.join("state")));
+        std::fs::create_dir_all(base.join("code/api")).unwrap();
+        let dir = base.join("code").display().to_string();
+        // New project: a, directory, Enter, name (default: folder name), Enter.
+        press(&mut app, KeyCode::Char('P'));
+        press(&mut app, KeyCode::Char('a'));
+        app.project_form.as_mut().unwrap().dir = dir.clone();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.project_form.as_ref().unwrap().name, "code");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.project_form.is_none(), "{:?}", app.message);
+        let names: Vec<_> = app.config.as_ref().unwrap().projects.iter().map(|p| p.name.clone()).collect();
+        assert_eq!(names, ["shop", "code"]);
+        assert_eq!(app.tab, 1);
+        assert_eq!(app.config.as_ref().unwrap().projects[1].dir, base.join("code"));
+        // Duplicate name: error, the form stays open.
+        press(&mut app, KeyCode::Char('P'));
+        press(&mut app, KeyCode::Char('a'));
+        app.project_form.as_mut().unwrap().dir = dir.clone();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.project_form.is_some());
+        assert!(app.message.as_ref().unwrap().1);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.project_form.is_none() && app.project_menu.is_none());
+        // New repo in the selected project (code).
+        press(&mut app, KeyCode::Char('P'));
+        press(&mut app, KeyCode::Char('r'));
+        app.project_form.as_mut().unwrap().dir = format!("{dir}/api");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.project_form.is_none(), "{:?}", app.message);
+        // N in the main view: the directory starts at the project's, Esc closes without the picker.
+        press(&mut app, KeyCode::Char('N'));
+        assert!(app.project_form.as_ref().unwrap().dir.ends_with("code/"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.project_form.is_none() && app.project_menu.is_none());
+        let p = &app.config.as_ref().unwrap().projects[1];
+        assert_eq!(p.repos.len(), 1);
+        assert_eq!((p.repos[0].name.as_str(), &p.repos[0].path), ("api", &base.join("code/api")));
+        // Missing directory: error.
+        assert!(config::add_repo(&p.file, "x", &format!("{dir}/nope")).is_err());
+        config::STATE_DIR_OVERRIDE.with(|o| *o.borrow_mut() = None);
         std::fs::remove_dir_all(&base).unwrap();
     }
 
