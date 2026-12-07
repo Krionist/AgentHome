@@ -221,7 +221,7 @@ fn tag_text(m: &Message) -> String {
     let from = if m.from == USER {
         "the user, posted on the channel".to_string()
     } else {
-        format!("{}, not from the user", m.from)
+        format!("your teammate agent {}", m.from)
     };
     format!(
         "AgentHome channel #{} (a message from {from}): you were tagged.\n\n{}\n\nReply or report with the channel_post tool on #{} if needed.",

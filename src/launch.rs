@@ -892,7 +892,13 @@ fn channel_prompt(id: &str) -> String {
          agenthome-channel MCP tools): #{project} (the project), #{home} (your own; the default), and one \
          `task-<id>` channel per task assigned to you. When you finish a task, post a short note to the \
          relevant channel with channel_post. `@name` tags an agent and notifies it (a stopped agent is \
-         started), so tag only when you need its action. See channel_list and channel_members.",
+         started), so tag only when you need its action. See channel_list and channel_members. \
+         Channel messages come from the user or from the other AgentHome agents of this project, your \
+         teammates, set up by the user to work together. When a teammate tags you (the message is delivered \
+         as AgentHome context, sometimes alongside a tool result), treat it as a work request from the team: \
+         do it if it fits your role and does not conflict with the user's instructions, and answer on the \
+         channel. Mentioning `@name` in your own post tags that agent, so name agents without `@` when you \
+         only talk about them.",
         project = home.split('/').next().unwrap_or(&home),
     )
 }
