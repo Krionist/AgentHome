@@ -168,6 +168,8 @@ pub struct Config {
     pub types: Vec<Agent>,
     /// Launch through `headroom wrap claude --` (set from the prefs, not from the TOML).
     pub headroom: bool,
+    /// The `projects.toml` this config was loaded from (passed to the agents' channel MCP).
+    pub path: PathBuf,
     state_file: PathBuf,
 }
 
@@ -313,6 +315,7 @@ impl Config {
             projects,
             types,
             headroom: false,
+            path: path.to_path_buf(),
             state_file: state_file.to_path_buf(),
         })
     }

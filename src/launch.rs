@@ -434,19 +434,19 @@ pub fn prepare_in(
     cmd.push("--settings".into());
     cmd.push(write_settings(dir)?.display().to_string());
 
-    if let Some(role) = agent.role_text()?
-        && !role.is_empty()
-    {
-        cmd.push("--append-system-prompt".into());
-        cmd.push(role);
-    }
+    let role = agent.role_text()?.unwrap_or_default();
+    let chans = channel_prompt(&agent.instance_id(n));
+    cmd.push("--append-system-prompt".into());
+    cmd.push(if role.is_empty() {
+        chans
+    } else {
+        format!("{role}\n\n{chans}")
+    });
 
-    // MCP: always generate mcp.json, so in strict mode an empty list = no MCP.
-    let mcp_path = write_mcp_json(agent, dir)?;
-    if !agent.mcp.is_empty() || agent.strict_mcp {
-        // `=` form, because --mcp-config would swallow multiple values.
-        cmd.push(format!("--mcp-config={}", mcp_path.display()));
-    }
+    // MCP: always generate mcp.json (it always has the channel server).
+    let mcp_path = write_mcp_json(cfg, agent, n, dir)?;
+    // `=` form, because --mcp-config would swallow multiple values.
+    cmd.push(format!("--mcp-config={}", mcp_path.display()));
     if agent.strict_mcp {
         cmd.push("--strict-mcp-config".into());
     }
@@ -510,7 +510,7 @@ fn write_settings(dir: &Path) -> Result<PathBuf> {
     fs::write(
         &path,
         serde_json::to_string_pretty(
-            &json!({ "hooks": hooks, "permissions": { "allow": ["Bash(agenthome task:*)"] } }),
+            &json!({ "hooks": hooks, "permissions": { "allow": ["Bash(agenthome task:*)", "mcp__agenthome-channel"] } }),
         )?,
     )
     .with_context(|| format!("not writable: {}", path.display()))?;
@@ -830,11 +830,31 @@ pub fn hook(file: &Path) {
         .and_then(|e| e.as_str())
         .unwrap_or("");
     if let Some(id) = agent_id_of(file)
-        && matches!(event, "UserPromptSubmit" | "PostToolUse")
-        && let Some(out) = crate::tasks::deliver(&crate::tasks::default_path(), &id, event)
+        && let Some(out) = hook_context(&id, event)
     {
         println!("{out}");
     }
+}
+
+/// The hook's one JSON output: undelivered tasks (`UserPromptSubmit`/`PostToolUse`, 1st instance) and
+/// channel news (also at `SessionStart`), joined into one `additionalContext`.
+fn hook_context(id: &str, event: &str) -> Option<String> {
+    if !matches!(event, "UserPromptSubmit" | "PostToolUse" | "SessionStart") {
+        return None;
+    }
+    let path = crate::tasks::default_path();
+    let mut parts = Vec::new();
+    if event != "SessionStart"
+        && let Some(t) = crate::tasks::deliver(&path, id)
+    {
+        parts.push(t);
+    }
+    let all = crate::tasks::load(&path).unwrap_or_default();
+    parts.extend(crate::channel::hook_text(id, &all));
+    (!parts.is_empty()).then(|| {
+        json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": parts.join("\n\n---\n\n")}})
+            .to_string()
+    })
 }
 
 /// New transcript entries since the offset kept in `usage.json` (`{"path", "offset"}`); the offset
@@ -864,19 +884,42 @@ fn agent_id_of(file: &Path) -> Option<String> {
     Some(rel.to_str()?.to_string())
 }
 
-fn write_mcp_json(agent: &Agent, dir: &Path) -> Result<PathBuf> {
+/// Appended to the role: who the agent is and how the channels work.
+fn channel_prompt(id: &str) -> String {
+    let home = crate::channel::home(id);
+    format!(
+        "AgentHome: you are the agent `{id}`. You can talk to the other agents through channels (the \
+         agenthome-channel MCP tools): #{project} (the project), #{home} (your own; the default), and one \
+         `task-<id>` channel per task assigned to you. When you finish a task, post a short note to the \
+         relevant channel with channel_post. `@name` tags an agent and notifies it (a stopped agent is \
+         started), so tag only when you need its action. See channel_list and channel_members.",
+        project = home.split('/').next().unwrap_or(&home),
+    )
+}
+
+fn write_mcp_json(cfg: &Config, agent: &Agent, n: u32, dir: &Path) -> Result<PathBuf> {
     let path = dir.join("mcp.json");
     let mut servers = agent.mcp_servers.clone();
     // `agenthome` is often not on PATH (e.g. a cargo build): point it at the running binary.
-    if let Ok(exe) = std::env::current_exe() {
-        let exe = exe.display().to_string();
-        let exe = exe.strip_suffix(" (deleted)").unwrap_or(&exe);
-        for s in servers.values_mut() {
-            if s["command"] == "agenthome" {
-                s["command"] = exe.into();
-            }
+    let exe = std::env::current_exe()
+        .map(|e| e.display().to_string())
+        .unwrap_or_else(|_| "agenthome".into());
+    let exe = exe.strip_suffix(" (deleted)").unwrap_or(&exe);
+    for s in servers.values_mut() {
+        if s["command"] == "agenthome" {
+            s["command"] = exe.into();
         }
     }
+    // Every agent can use the channels; the env var tells the server who is talking.
+    servers.insert(
+        "agenthome-channel".into(),
+        json!({
+            "command": exe,
+            // Absolute: the server runs in the agent's working directory.
+            "args": ["mcp", "--channel", "--config", std::path::absolute(&cfg.path).unwrap_or(cfg.path.clone()).display().to_string()],
+            "env": {"AGENTHOME_AGENT": agent.instance_id(n)},
+        }),
+    );
     fs::write(
         &path,
         serde_json::to_string_pretty(&json!({ "mcpServers": servers }))?,
@@ -990,6 +1033,10 @@ rev = "skills/rev"
         let mcp: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(state.join("mcp.json")).unwrap()).unwrap();
         assert_eq!(mcp["mcpServers"]["pg"]["url"], "https://example.com/mcp");
+        let chan = &mcp["mcpServers"]["agenthome-channel"];
+        assert_eq!(chan["env"]["AGENTHOME_AGENT"], "p/r/be");
+        assert_eq!(chan["args"][1], "--channel");
+        assert!(cmd[4].ends_with(&channel_prompt("p/r/be")) && cmd[4].contains("#p/r"));
         assert!(state.join("plugin/skills/rev/SKILL.md").is_file());
         assert!(state.join("plugin/.claude-plugin/plugin.json").is_file());
         let settings: serde_json::Value =
@@ -1001,6 +1048,10 @@ rev = "skills/rev"
         assert_eq!(
             settings["permissions"]["allow"][0],
             "Bash(agenthome task:*)"
+        );
+        assert_eq!(
+            settings["permissions"]["allow"][1],
+            "mcp__agenthome-channel"
         );
         assert!(hook_cmd.contains(" hook '") && hook_cmd.ends_with("/status'"));
 
@@ -1019,6 +1070,34 @@ rev = "skills/rev"
             extra_instances_in(&cfg, a, &running, &base.join("nostate")),
             vec![2, 3]
         );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn hook_context_merges_tasks_and_channel_tags() {
+        let base = std::env::temp_dir().join(format!("agenthome-hctx-{}", std::process::id()));
+        crate::config::STATE_DIR_OVERRIDE.with(|o| *o.borrow_mut() = Some(base.clone()));
+        write(
+            &base.join("tasks.json"),
+            r#"[{"id":1,"project":"shop","title":"Fix it","status":"doing","assignee":"shop/dev","notified":false}]"#,
+        );
+        write(
+            &base.join("shop/dev/inbox.jsonl"),
+            "{\"channel\":\"shop\",\"ts\":0,\"from\":\"shop/pm\",\"text\":\"@dev ping\"}\n",
+        );
+        assert!(hook_context("shop/dev", "Stop").is_none());
+        let out = hook_context("shop/dev", "PostToolUse").unwrap();
+        let j: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(j["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+        let ctx = j["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            ctx.contains("Task #1: Fix it") && ctx.contains("@dev ping"),
+            "{ctx}"
+        );
+        // Both delivered: nothing more.
+        assert!(hook_context("shop/dev", "UserPromptSubmit").is_none());
         fs::remove_dir_all(&base).unwrap();
     }
 

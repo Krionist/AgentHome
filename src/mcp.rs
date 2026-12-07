@@ -2,7 +2,7 @@
 //! stdout carries the protocol only; diagnostics go to stderr.
 
 use crate::config::{self, Config};
-use crate::{launch, prefs, tasks, tmux};
+use crate::{channel, launch, prefs, tasks, tmux};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -11,7 +11,9 @@ use std::path::Path;
 type Loader<'a> = &'a dyn Fn() -> Result<Config>;
 
 /// Runs the server until stdin closes. The config is reloaded on every tool call.
-pub fn run(path: &Path) -> Result<()> {
+/// `channel`: only the channel tools, as the agent named by `AGENTHOME_AGENT` (set in its mcp.json).
+pub fn run(path: &Path, channel: bool) -> Result<()> {
+    let me = std::env::var("AGENTHOME_AGENT").unwrap_or_default();
     let loader = || -> Result<Config> {
         let mut cfg = Config::load(path)?;
         // A broken prefs.json falls back to defaults, like in the CLI.
@@ -29,6 +31,7 @@ pub fn run(path: &Path) -> Result<()> {
             continue;
         }
         let resp = match serde_json::from_str::<Value>(&line) {
+            Ok(req) if channel => handle_channel(&req, &loader, &me),
             Ok(req) => handle(&req, &loader),
             Err(e) => Some(error(Value::Null, -32700, &format!("parse error: {e}"))),
         };
@@ -46,6 +49,17 @@ fn error(id: Value, code: i32, msg: &str) -> Value {
 
 /// Handles one request; `None` for notifications (no `id`).
 fn handle(req: &Value, load: Loader) -> Option<Value> {
+    serve(req, tools(), &|name, args| call(name, args, load))
+}
+
+/// Like `handle`, with the channel tools only, as agent `me`.
+fn handle_channel(req: &Value, load: Loader, me: &str) -> Option<Value> {
+    serve(req, channel_tools(), &|name, args| {
+        channel_call(name, args, load, me)
+    })
+}
+
+fn serve(req: &Value, list: Value, call: &dyn Fn(&str, &Value) -> Result<String>) -> Option<Value> {
     let id = req.get("id").cloned()?;
     let params = req.get("params").cloned().unwrap_or(Value::Null);
     let result = match req.get("method").and_then(Value::as_str) {
@@ -55,11 +69,11 @@ fn handle(req: &Value, load: Loader) -> Option<Value> {
             "serverInfo": {"name": "agenthome", "version": env!("CARGO_PKG_VERSION")},
         }),
         Some("ping") => json!({}),
-        Some("tools/list") => json!({"tools": tools()}),
+        Some("tools/list") => json!({"tools": list}),
         Some("tools/call") => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            let (text, is_error) = match call(name, &args, load) {
+            let (text, is_error) = match call(name, &args) {
                 Ok(t) => (t, false),
                 Err(e) => (format!("{e:#}"), true),
             };
@@ -162,6 +176,86 @@ fn tools() -> Value {
             &["project", "title"]
         ),
     ])
+}
+
+fn channel_tools() -> Value {
+    let ch = json!({"type": "string", "description": "Channel: `project`, `project/repo` or `task-<id>` (default: your repo's channel, or your project's for a project-level agent). See channel_list."});
+    json!([
+        tool(
+            "channel_list",
+            "Your channels (your project, your repo, and one per open task assigned to you) with their unread message counts.",
+            json!({}),
+            &[]
+        ),
+        tool(
+            "channel_members",
+            "The agents on a channel with their state (stopped/idle/done/working/blocked), task and activity.",
+            json!({"channel": ch}),
+            &[]
+        ),
+        tool(
+            "channel_read",
+            "Read the messages of a channel you have not read yet (marks them read).",
+            json!({"channel": ch, "all": {"type": "boolean", "description": "The last 50 messages instead of only the unread ones."}}),
+            &[]
+        ),
+        tool(
+            "channel_post",
+            "Post a message to a channel, e.g. when you finished a task or need something from another agent. \
+             `@name` (an agent's name on that channel, or its full id `project/repo/name`) or `@all` tags agents: a tagged agent is \
+             notified right away and started if it is stopped, so tag only when you need its action. Untagged posts wake nobody.",
+            json!({"channel": ch, "text": {"type": "string", "description": "The message (Markdown)."}}),
+            &["text"]
+        ),
+    ])
+}
+
+fn channel_call(name: &str, args: &Value, load: Loader, me: &str) -> Result<String> {
+    if ![
+        "channel_list",
+        "channel_members",
+        "channel_read",
+        "channel_post",
+    ]
+    .contains(&name)
+    {
+        bail!("unknown tool: {name}");
+    }
+    if me.is_empty() {
+        bail!("AGENTHOME_AGENT is not set: channels work only in agents started by AgentHome");
+    }
+    let ch = match opt_str(args, "channel")?.filter(|s| !s.trim().is_empty()) {
+        Some(c) => channel::normalize(c),
+        None => channel::home(me),
+    };
+    let all_tasks = tasks::load(&tasks::default_path())?;
+    match name {
+        "channel_list" => Ok(channel::channels_of(me, &all_tasks)
+            .iter()
+            .map(|c| format!("#{c}  {} unread", channel::unread_count(me, c)))
+            .collect::<Vec<_>>()
+            .join("\n")),
+        "channel_read" => {
+            let all = matches!(args.get("all"), Some(Value::Bool(true)));
+            let cfg = load()?;
+            channel::members(&cfg, &all_tasks, &ch)?; // unknown channel: error
+            Ok(channel::read(me, &ch, all))
+        }
+        "channel_members" => {
+            let cfg = load()?;
+            let running = tmux::sessions();
+            let v: Vec<String> = channel::members(&cfg, &all_tasks, &ch)?
+                .into_iter()
+                .map(|a| instance_line(&cfg, a, 1, &running))
+                .collect();
+            Ok(if v.is_empty() {
+                format!("#{ch} has no members")
+            } else {
+                v.join("\n")
+            })
+        }
+        _ => channel::post(&load()?, &ch, me, str_arg(args, "text")?),
+    }
 }
 
 fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
@@ -656,6 +750,80 @@ mod tests {
         assert!(!e, "{t}");
         let (t, _) = fx.call("list_agents", json!({}));
         assert!(!t.contains("shop/pm") && t.contains("shop/be/pm"), "{t}");
+    }
+
+    #[test]
+    fn channel_mode_tools_post_and_read() {
+        let fx = Fx::new("chan");
+        for n in ["a", "b"] {
+            fx.call(
+                "create_agent",
+                json!({"repo":"shop/be","type":"dev","name":n,"start":false}),
+            );
+        }
+        let ch = |me: &str, method: &str, params: Value| {
+            let req = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+            handle_channel(&req, &|| fx.load(), me).unwrap()["result"].clone()
+        };
+        let names: Vec<String> = ch("shop/be/a", "tools/list", json!({}))["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "channel_list",
+                "channel_members",
+                "channel_read",
+                "channel_post"
+            ]
+        );
+        let call = |me: &str, tool: &str, args: Value| {
+            let r = ch(me, "tools/call", json!({"name": tool, "arguments": args}));
+            (
+                r["content"][0]["text"].as_str().unwrap().to_string(),
+                r["isError"].as_bool().unwrap(),
+            )
+        };
+        // No identity, unknown tool, unknown channel, unknown tag: errors.
+        assert!(call("", "channel_list", json!({})).1);
+        assert!(call("shop/be/a", "create_agent", json!({})).1);
+        assert!(
+            call(
+                "shop/be/a",
+                "channel_post",
+                json!({"channel":"zz","text":"x"})
+            )
+            .1
+        );
+        assert!(call("shop/be/a", "channel_post", json!({"text":"@ghost x"})).1);
+        // Posting defaults to the repo channel; the stopped tagged agent can't start in tests.
+        let (t, err) = call(
+            "shop/be/a",
+            "channel_post",
+            json!({"text":"done with X, @b review"}),
+        );
+        assert!(
+            !err && t.starts_with("posted to #shop/be (@shop/be/b not notified"),
+            "{t}"
+        );
+        let (t, _) = call(
+            "shop/be/a",
+            "channel_post",
+            json!({"channel":"#shop","text":"hi all"}),
+        );
+        assert_eq!(t, "posted to #shop");
+        let (t, _) = call("shop/be/b", "channel_list", json!({}));
+        assert_eq!(t, "#shop  1 unread\n#shop/be  1 unread");
+        let (t, _) = call("shop/be/b", "channel_read", json!({}));
+        assert!(t.ends_with("shop/be/a: done with X, @b review"), "{t}");
+        let (t, _) = call("shop/be/b", "channel_members", json!({}));
+        assert!(
+            t.contains("shop/be/a  stopped") && t.contains("shop/be/b  stopped"),
+            "{t}"
+        );
     }
 
     #[test]

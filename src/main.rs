@@ -1,4 +1,5 @@
 mod app;
+mod channel;
 mod config;
 mod editor;
 mod launch;
@@ -93,15 +94,32 @@ enum Cmd {
         name: String,
     },
     /// MCP server on stdio (lets a Claude Code agent manage AgentHome agents)
-    Mcp,
+    Mcp {
+        /// Only the channel tools, as the agent in $AGENTHOME_AGENT (every agent gets this one)
+        #[arg(long)]
+        channel: bool,
+    },
     /// Tasks (for agents too): list, mark done/doing/todo, add
     Task {
         #[command(subcommand)]
         action: TaskCmd,
     },
+    /// Agent channels: `project`, `project/repo` or `task-<id>`
+    Channel {
+        #[command(subcommand)]
+        action: ChannelCmd,
+    },
     /// Claude Code hook (internal): updates the status file from the event received on stdin
     #[command(hide = true)]
     Hook { file: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum ChannelCmd {
+    /// Members with their state, then the last 50 messages
+    Show { channel: String },
+    /// Post as `user`; `@name` tags (and wakes or starts) an agent
+    Post { channel: String, text: String },
 }
 
 #[derive(Subcommand)]
@@ -290,9 +308,9 @@ fn main() {
     };
     let res = match cli.cmd {
         Some(Cmd::Hook { .. } | Cmd::Task { .. }) => unreachable!("handled above"),
-        Some(Cmd::Mcp) => {
+        Some(Cmd::Mcp { channel }) => {
             defaults();
-            mcp::run(&path)
+            mcp::run(&path, channel)
         }
         None => {
             if !tmux::inside_tmux() {
@@ -333,8 +351,10 @@ fn list_state(
 
 fn run_cmd(path: &Path, prefs: &prefs::Prefs, cmd: Cmd) -> Result<()> {
     let mut cfg = config::Config::load(path)?;
-    if matches!(cmd, Cmd::Start { .. } | Cmd::Spawn { .. })
-        && let Some(w) = prefs.apply(&mut cfg)
+    if matches!(
+        cmd,
+        Cmd::Start { .. } | Cmd::Spawn { .. } | Cmd::Channel { .. }
+    ) && let Some(w) = prefs.apply(&mut cfg)
     {
         eprintln!("{w}");
     }
@@ -419,7 +439,7 @@ fn run_cmd(path: &Path, prefs: &prefs::Prefs, cmd: Cmd) -> Result<()> {
             let (a, n) = cfg.instance(&name)?;
             attach(&cfg.instance_session(a, n))?
         }
-        Cmd::Hook { .. } | Cmd::Mcp | Cmd::Task { .. } => unreachable!("handled in main"),
+        Cmd::Hook { .. } | Cmd::Mcp { .. } | Cmd::Task { .. } => unreachable!("handled in main"),
         Cmd::Edit { name } => {
             if let Some(s) = editor::open(&cfg, cfg.agent(&name)?)? {
                 attach(&s)?;
@@ -440,6 +460,24 @@ fn run_cmd(path: &Path, prefs: &prefs::Prefs, cmd: Cmd) -> Result<()> {
             cfg.remove_agent(&name)?;
             launch::clean_agent(a);
             println!("'{name}' deleted");
+        }
+        Cmd::Channel {
+            action: ChannelCmd::Post { channel: ch, text },
+        } => println!("{}", channel::post(&cfg, &ch, channel::USER, &text)?),
+        Cmd::Channel {
+            action: ChannelCmd::Show { channel: ch },
+        } => {
+            let ch = channel::normalize(&ch);
+            let all = tasks::load(&tasks::default_path())?;
+            let running = tmux::sessions();
+            println!("#{ch}");
+            for a in channel::members(&cfg, &all, &ch)? {
+                println!("  {}  {}", a.id, list_state(&cfg, a, 1, &running));
+            }
+            let m = channel::messages(&ch);
+            for msg in &m[m.len().saturating_sub(50)..] {
+                println!("{}", channel::format(msg));
+            }
         }
     }
     Ok(())

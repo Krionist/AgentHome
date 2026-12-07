@@ -1342,8 +1342,8 @@ pub fn pending_for<'a>(tasks: &'a [Task], agent_id: &str) -> Vec<&'a Task> {
         .collect()
 }
 
-/// Hook output (JSON for stdout) carrying the pending tasks; `None` if there are none.
-pub fn hook_output(tasks: &[Task], agent_id: &str, event: &str) -> Option<String> {
+/// Hook context text carrying the pending tasks; `None` if there are none.
+pub fn hook_output(tasks: &[Task], agent_id: &str) -> Option<String> {
     let pending = pending_for(tasks, agent_id);
     if pending.is_empty() {
         return None;
@@ -1358,17 +1358,14 @@ pub fn hook_output(tasks: &[Task], agent_id: &str, event: &str) -> Option<String
             text.push_str(&format!("\n\n{}", sent_back_line(t.id)));
         }
     }
-    Some(
-        serde_json::json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}})
-            .to_string(),
-    )
+    Some(text)
 }
 
-/// Hook side: if the agent has undelivered tasks, returns the JSON to print and marks them
+/// Hook side: if the agent has undelivered tasks, returns the context text and marks them
 /// delivered. Any error: `None` (the hook stays silent).
-pub fn deliver(path: &Path, agent_id: &str, event: &str) -> Option<String> {
+pub fn deliver(path: &Path, agent_id: &str) -> Option<String> {
     let mut all = load(path).ok()?;
-    let out = hook_output(&all, agent_id, event)?;
+    let out = hook_output(&all, agent_id)?;
     let ids: Vec<u32> = pending_for(&all, agent_id).iter().map(|t| t.id).collect();
     for t in all.iter_mut().filter(|t| ids.contains(&t.id)) {
         t.notified = true;
@@ -1777,17 +1774,13 @@ mod tests {
         assert_eq!(ids(&v, "shop/dev"), [2]);
         assert!(ids(&v, "shop/dev~2").is_empty());
         assert!(ids(&v, "nobody").is_empty());
-        let out = hook_output(&v, "shop/dev", "PostToolUse").unwrap();
-        let j: serde_json::Value = serde_json::from_str(&out).unwrap();
-        let h = &j["hookSpecificOutput"];
-        assert_eq!(h["hookEventName"], "PostToolUse");
-        let ctx = h["additionalContext"].as_str().unwrap();
+        let ctx = hook_output(&v, "shop/dev").unwrap();
         assert!(ctx.starts_with(
             "AgentHome task manager (not a message from the user): a task was assigned to you."
         ));
         assert!(ctx.contains(&prompt_for(&v, get(&v, 2).unwrap())));
         assert!(!ctx.contains("Task #4"));
-        assert!(hook_output(&v, "nobody", "PostToolUse").is_none());
+        assert!(hook_output(&v, "nobody").is_none());
         set_status(&mut v, 2, Status::Done, 1000).unwrap();
         assert!(
             pending_for(&v, "shop/dev").is_empty(),
@@ -1802,8 +1795,8 @@ mod tests {
         assign(&mut v, 2, "shop/dev", false, 1000).unwrap();
         save(&f, &v).unwrap();
         assert!(!get(&load(&f).unwrap(), 2).unwrap().notified);
-        assert!(deliver(&f, "shop/dev", "UserPromptSubmit").is_some());
-        assert!(deliver(&f, "shop/dev", "UserPromptSubmit").is_none());
+        assert!(deliver(&f, "shop/dev").is_some());
+        assert!(deliver(&f, "shop/dev").is_none());
         assert!(get(&load(&f).unwrap(), 2).unwrap().notified);
         let s = cli_show(&f, &res(&f), 2, 1000).unwrap();
         assert!(s.starts_with("Task #2: Sub A") && s.contains("agenthome task result 2 <<'EOF'"));
@@ -2522,25 +2515,21 @@ mod tests {
         assign(&mut v, 4, "shop/dev", true, 1000).unwrap();
         v[3].status = Status::Review;
         send_back(&mut v, 4).unwrap();
-        let out = hook_output(&v, "shop/dev", "UserPromptSubmit").unwrap();
-        let j: serde_json::Value = serde_json::from_str(&out).unwrap();
-        let ctx = j["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .unwrap();
+        let ctx = hook_output(&v, "shop/dev").unwrap();
         assert!(ctx.contains(&prompt_for(&v, get(&v, 4).unwrap())));
         assert!(ctx.ends_with(
             "This task was sent back for rework. Read your previous result with `agenthome task show 4` and continue; submit again with `agenthome task result 4` when done."
         ));
         // A fresh assignment has no such text, and delivery clears the flag.
         assign(&mut v, 2, "shop/other", false, 1000).unwrap();
-        let out = hook_output(&v, "shop/other", "x").unwrap();
+        let out = hook_output(&v, "shop/other").unwrap();
         assert!(!out.contains("sent back"));
         let f = temp_store("sentback");
         save(&f, &v).unwrap();
-        assert!(deliver(&f, "shop/dev", "x").is_some());
+        assert!(deliver(&f, "shop/dev").is_some());
         let t = &load(&f).unwrap()[3];
         assert!(t.notified && !t.sent_back);
-        assert!(deliver(&f, "shop/dev", "x").is_none());
+        assert!(deliver(&f, "shop/dev").is_none());
         std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
     }
 
@@ -3152,7 +3141,7 @@ mod tests {
         );
         assert!(p.contains("agenthome task done 2") && !p.contains("do NOT merge yet"));
         get_mut(&mut v, 2).unwrap().assignee = Some("p/r/a".into());
-        let h = hook_output(&v, "p/r/a", "Stop").unwrap();
+        let h = hook_output(&v, "p/r/a").unwrap();
         assert!(h.contains("git merge task-2") && !h.contains("sent back for rework"));
         // A merge status can be sent back; done clears the flag.
         let mut w = load(&f).unwrap();
