@@ -1201,12 +1201,12 @@ fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
         Status::Done => theme::DONE,
     };
     Row::new::<Vec<Cell>>(vec![
-        Cell::default(),
+        Cell::from(""),
         Span::styled(format!("{indent}{m}"), Style::new().fg(color)).into(),
         Line::from(spans).into(),
-        Cell::default(),
-        Cell::default(),
-        Cell::default(),
+        Cell::from(""),
+        Cell::from(""),
+        Cell::from(""),
         if t.archived {
             Span::styled("archived", Style::new().fg(theme::DONE)).into()
         } else {
@@ -1306,9 +1306,9 @@ fn agent_row<'a>(app: &App, a: &Agent, n: u32, indent: &str) -> Row<'a> {
     } else {
         (
             Span::raw(format!("{indent}  {}~{n}", a.name)).into(),
-            Cell::default(),
-            Cell::default(),
-            Cell::default(),
+            Cell::from(""),
+            Cell::from(""),
+            Cell::from(""),
         )
     };
     Row::new::<Vec<Cell>>(vec![
@@ -1579,6 +1579,34 @@ fn mark(s: State, frame: u64) -> Span<'static> {
 
 #[cfg(test)]
 mod tests {
+    /// `Cell::default()` has `column_span: 0` in ratatui 0.30 and is skipped, shifting the cells
+    /// left (the mark and indent fell into the 1-wide first column). Task rows must keep their columns.
+    #[test]
+    fn task_row_keeps_its_columns() {
+        let mut app = crate::app::App::blank(
+            "/nonexistent".into(),
+            Default::default(),
+            "/nonexistent/t.json".into(),
+        );
+        tasks::add(&mut app.tasks, "p", "Parent", "", None).unwrap();
+        tasks::add(&mut app.tasks, "p", "Sub", "", Some(1)).unwrap();
+        let widths = [1, 28, 0, 8, 6, 9, 12].map(|w| match w {
+            0 => Constraint::Fill(1),
+            w => Constraint::Length(w),
+        });
+        let rows: Vec<Row> = app.tasks.iter().map(|t| task_row(&app, t)).collect();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 2)).unwrap();
+        term.draw(|f| f.render_widget(Table::new(rows, widths), f.area()))
+            .unwrap();
+        let b = term.backend().buffer();
+        let line = |y| (0..100).map(|x| b[(x, y)].symbol()).collect::<String>();
+        // col 2 starts at x=2 (1 + spacing), col 3 at x=31.
+        assert!(line(0).starts_with("      [ ]"), "{:?}", line(0));
+        assert!(line(1).starts_with("        [ ]"), "{:?}", line(1));
+        let title: String = line(0).chars().skip(31).take(8).collect();
+        assert_eq!(title, "▾ Parent", "{:?}", line(0));
+    }
+
     #[test]
     fn stats_count_task_statuses() {
         let mut ts = Vec::new();

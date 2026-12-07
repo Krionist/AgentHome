@@ -348,7 +348,7 @@ impl App {
     }
 
     /// An App with nothing loaded yet (tasks live in `tasks_path`).
-    fn blank(config_path: PathBuf, prefs: Prefs, tasks_path: PathBuf) -> App {
+    pub(crate) fn blank(config_path: PathBuf, prefs: Prefs, tasks_path: PathBuf) -> App {
         App {
             hits: RefCell::default(),
             prefs,
