@@ -790,9 +790,20 @@ fn agent_id_of(file: &Path) -> Option<String> {
 
 fn write_mcp_json(agent: &Agent, dir: &Path) -> Result<PathBuf> {
     let path = dir.join("mcp.json");
+    let mut servers = agent.mcp_servers.clone();
+    // `agenthome` is often not on PATH (e.g. a cargo build): point it at the running binary.
+    if let Ok(exe) = std::env::current_exe() {
+        let exe = exe.display().to_string();
+        let exe = exe.strip_suffix(" (deleted)").unwrap_or(&exe);
+        for s in servers.values_mut() {
+            if s["command"] == "agenthome" {
+                s["command"] = exe.into();
+            }
+        }
+    }
     fs::write(
         &path,
-        serde_json::to_string_pretty(&json!({ "mcpServers": agent.mcp_servers }))?,
+        serde_json::to_string_pretty(&json!({ "mcpServers": servers }))?,
     )
     .with_context(|| format!("not writable: {}", path.display()))?;
     Ok(path)
