@@ -1,8 +1,8 @@
-//! MCP server (stdio, newline-delimited JSON-RPC 2.0) so an agent can manage AgentHome agents.
+//! MCP server (stdio, newline-delimited JSON-RPC 2.0) so an agent can manage AgentHome agents and tasks.
 //! stdout carries the protocol only; diagnostics go to stderr.
 
 use crate::config::{self, Config};
-use crate::{launch, prefs, tmux};
+use crate::{launch, prefs, tasks, tmux};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -133,6 +133,34 @@ fn tools() -> Value {
             id("Agent id `project/repo/agent` or `project/agent` (not an instance id)."),
             &["id"]
         ),
+        tool(
+            "list_tasks",
+            "List the tasks grouped by day (subtasks indented under their parent) with status mark, priority, assignee and dependencies.",
+            json!({
+                "project": {"type": "string", "description": "Only this project (default: all)."},
+                "all": {"type": "boolean", "description": "Include archived tasks (default false)."}
+            }),
+            &[]
+        ),
+        tool(
+            "show_task",
+            "Show a task's full text (title, description, parent, dependencies, time, result file): what an assigned agent should do.",
+            json!({"id": {"type": "integer", "description": "Task id."}}),
+            &["id"]
+        ),
+        tool(
+            "add_task",
+            "Add a task (unassigned, todo) to a project, or a subtask under a top-level task of the same project. The user assigns it in the TUI.",
+            json!({
+                "project": {"type": "string", "description": "Project name (see list_repos)."},
+                "title": {"type": "string", "description": "Task title."},
+                "description": {"type": "string", "description": "Details for the agent doing it (optional)."},
+                "parent": {"type": "integer", "description": "Parent task id: makes it a subtask (it follows the parent's day and priority)."},
+                "day": {"type": "string", "description": "today (default), tomorrow, YYYY-MM-DD, MM-DD, +N, -N, mon..sun or none."},
+                "priority": {"type": "string", "description": "none (default), low, med or high."}
+            }),
+            &["project", "title"]
+        ),
     ])
 }
 
@@ -154,6 +182,69 @@ fn opt_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>> {
     }
 }
 
+fn opt_u32(args: &Value, key: &str) -> Result<Option<u32>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(n) => Ok(Some(n)),
+            None => bail!("argument '{key}' must be a task id (positive integer)"),
+        },
+    }
+}
+
+fn list_tasks(args: &Value) -> Result<String> {
+    let all = match args.get("all") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => bail!("argument 'all' must be a boolean"),
+    };
+    let lines = tasks::cli_list(
+        &tasks::default_path(),
+        opt_str(args, "project")?,
+        all,
+        tasks::today(),
+        tasks::now(),
+    )?;
+    Ok(if lines.is_empty() {
+        "no tasks".into()
+    } else {
+        lines.join("\n")
+    })
+}
+
+fn show_task(args: &Value) -> Result<String> {
+    let id =
+        opt_u32(args, "id")?.ok_or_else(|| anyhow::anyhow!("missing required argument: id"))?;
+    tasks::cli_show(
+        &tasks::default_path(),
+        &tasks::results_dir(),
+        id,
+        tasks::now(),
+    )
+}
+
+fn add_task(cfg: &Config, args: &Value) -> Result<String> {
+    let project = str_arg(args, "project")?;
+    if !cfg.projects.iter().any(|p| p.name == project) {
+        bail!("unknown project: {project} (see list_repos)");
+    }
+    let today = tasks::today();
+    let day = match opt_str(args, "day")? {
+        Some(d) => tasks::parse_day(d, today)?,
+        None => Some(today),
+    };
+    let priority = tasks::Priority::parse(opt_str(args, "priority")?.unwrap_or("none"))?;
+    tasks::cli_add(
+        &tasks::default_path(),
+        project,
+        str_arg(args, "title")?,
+        opt_str(args, "description")?.unwrap_or(""),
+        opt_u32(args, "parent")?,
+        day,
+        priority,
+    )
+}
+
 fn call(name: &str, args: &Value, load: Loader) -> Result<String> {
     let known = [
         "list_repos",
@@ -163,6 +254,9 @@ fn call(name: &str, args: &Value, load: Loader) -> Result<String> {
         "create_agent",
         "stop_agent",
         "delete_agent",
+        "list_tasks",
+        "show_task",
+        "add_task",
     ];
     if !known.contains(&name) {
         bail!("unknown tool: {name}");
@@ -175,6 +269,9 @@ fn call(name: &str, args: &Value, load: Loader) -> Result<String> {
         "agent_status" => agent_status(&cfg, str_arg(args, "id")?),
         "create_agent" => create_agent(&cfg, args, load),
         "stop_agent" => stop_agent(&cfg, str_arg(args, "id")?),
+        "list_tasks" => list_tasks(args),
+        "show_task" => show_task(args),
+        "add_task" => add_task(&cfg, args),
         _ => delete_agent(&cfg, str_arg(args, "id")?),
     }
 }
@@ -428,9 +525,43 @@ mod tests {
                 "agent_status",
                 "create_agent",
                 "stop_agent",
-                "delete_agent"
+                "delete_agent",
+                "list_tasks",
+                "show_task",
+                "add_task"
             ]
         );
+    }
+
+    #[test]
+    fn task_tools_add_list_show() {
+        let fx = Fx::new("tasks");
+        let (m, err) = fx.call("add_task", json!({"project":"nope","title":"x"}));
+        assert!(err && m.contains("unknown project"), "{m}");
+        let (m, err) = fx.call(
+            "add_task",
+            json!({"project":"shop","title":"Parent","priority":"high"}),
+        );
+        assert!(!err && m == "task #1 added", "{m}");
+        let (m, err) = fx.call(
+            "add_task",
+            json!({"project":"shop","title":"Sub","description":"do it","parent":1}),
+        );
+        assert!(!err && m == "task #2 added", "{m}");
+        let (m, err) = fx.call(
+            "add_task",
+            json!({"project":"shop","title":"x","parent":"1"}),
+        );
+        assert!(err && m.contains("positive integer"), "{m}");
+        let (m, err) = fx.call("list_tasks", json!({"project":"shop"}));
+        assert!(!err && m.contains("Parent") && m.contains("Sub"), "{m}");
+        let (m, err) = fx.call("show_task", json!({"id":2}));
+        assert!(
+            !err && m.contains("Task #2: Sub") && m.contains("do it") && m.contains("Part of #1"),
+            "{m}"
+        );
+        let (m, err) = fx.call("show_task", json!({"id":9}));
+        assert!(err && m.contains("no such task"), "{m}");
     }
 
     #[test]

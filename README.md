@@ -131,7 +131,7 @@ Headroom applies to agents started afterwards; running agents are not touched.
 ## MCP server
 
 `agenthome mcp` is an MCP server (stdio, JSON-RPC 2.0) that lets a Claude Code agent manage AgentHome
-agents. The config (and `--config`, prefs) is reloaded on every tool call; the TUI picks up the changes
+agents and tasks. The config (and `--config`, prefs) is reloaded on every tool call; the TUI picks up the changes
 automatically.
 
 | Tool | What it does |
@@ -143,6 +143,9 @@ automatically.
 | `create_agent` | New agent: `repo` (`project/repo`, or just `project` for a project-level agent), `type`, optional `name`, `prompt`, `start` (default true) |
 | `stop_agent` | Stops an instance (`~N`) or all running instances of an agent |
 | `delete_agent` | Stops all instances and deletes the agent |
+| `list_tasks` | Tasks by day like `agenthome task list`; optional `project`, `all` (with archived) |
+| `show_task` | A task's full text like `agenthome task show <id>` |
+| `add_task` | New unassigned task: `project`, `title`, optional `description`, `parent` (subtask), `day`, `priority`; the user assigns it in the TUI |
 
 Opt-in: define `[mcp.agenthome]` (`command = "agenthome"`, `args = ["mcp"]`; add `"--config", "<path>"` if
 the TUI uses a custom config) in `agents.toml` and list `"agenthome"` in the `mcp` of the types that may
