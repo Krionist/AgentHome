@@ -486,6 +486,7 @@ fn run_tui(
     }
     let res = (|| -> Result<()> {
         while !app.quit {
+            theme::reload_if_changed();
             terminal.draw(|f| ui::draw(f, &app))?;
             app.tick()?;
             if std::mem::take(&mut app.pending_edit) {

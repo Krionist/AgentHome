@@ -588,6 +588,63 @@ pub fn pretty(p: &Path) -> String {
     }
 }
 
+/// Tab completion of a typed path: the input extended by the matches' common prefix (a lone
+/// directory match gets a trailing `/`), plus the matching names (dirs with `/`) when several.
+/// Hidden entries only match a prefix starting with `.`.
+pub fn complete_path(input: &str, dirs_only: bool) -> (String, Vec<String>) {
+    if input == "~" {
+        return ("~/".into(), Vec::new());
+    }
+    let (head, prefix) = match input.rfind('/') {
+        Some(i) => input.split_at(i + 1),
+        None => ("", input),
+    };
+    let dir = if head.is_empty() {
+        PathBuf::from(".")
+    } else {
+        expand(head)
+    };
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return (input.into(), Vec::new());
+    };
+    let mut m: Vec<(String, bool)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let is_dir = e.path().is_dir();
+            let hidden_ok = prefix.starts_with('.') || !name.starts_with('.');
+            (name.starts_with(prefix) && hidden_ok && (is_dir || !dirs_only))
+                .then_some((name, is_dir))
+        })
+        .collect();
+    m.sort();
+    match m.as_slice() {
+        [] => (input.into(), Vec::new()),
+        [(n, d)] => (
+            format!("{head}{n}{}", if *d { "/" } else { "" }),
+            Vec::new(),
+        ),
+        [(first, _), rest @ ..] => {
+            let mut len = rest.iter().fold(first.len(), |l, (n, _)| {
+                first
+                    .bytes()
+                    .zip(n.bytes())
+                    .take(l)
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            });
+            while !first.is_char_boundary(len) {
+                len -= 1;
+            }
+            let names = m
+                .iter()
+                .map(|(n, d)| format!("{n}{}", if *d { "/" } else { "" }))
+                .collect();
+            (format!("{head}{}", &first[..len]), names)
+        }
+    }
+}
+
 fn home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
@@ -641,7 +698,11 @@ fn existing_dir(dir: &str) -> Result<PathBuf> {
 /// Appends `text` to `path` (a newline first if the file does not end with one).
 fn append(path: &Path, text: &str) -> Result<()> {
     let old = std::fs::read_to_string(path).unwrap_or_default();
-    let sep = if old.is_empty() || old.ends_with('\n') { "" } else { "\n" };
+    let sep = if old.is_empty() || old.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
     std::fs::write(path, format!("{old}{sep}{text}"))
         .with_context(|| format!("cannot write {}", path.display()))
 }
@@ -671,7 +732,11 @@ pub fn add_project(config: &Path, name: &str, dir: &str) -> Result<PathBuf> {
     .with_context(|| format!("cannot write {}", file.display()))?;
     append(
         config,
-        &format!("\n[[project]]\nname = {}\nfile = {}\n", toml_str(name), toml_str(&rel)),
+        &format!(
+            "\n[[project]]\nname = {}\nfile = {}\n",
+            toml_str(name),
+            toml_str(&rel)
+        ),
     )?;
     Ok(file)
 }
@@ -773,12 +838,19 @@ mod tests {
         super::write(&base.join("cfg/prompts.toml"), "# mine\n");
         let created = super::write_defaults(&cfg_path).unwrap();
         assert_eq!(created, ["projects.toml", "agents.toml"]);
-        assert_eq!(std::fs::read_to_string(base.join("cfg/prompts.toml")).unwrap(), "# mine\n");
+        assert_eq!(
+            std::fs::read_to_string(base.join("cfg/prompts.toml")).unwrap(),
+            "# mine\n"
+        );
         assert!(super::write_defaults(&cfg_path).unwrap().is_empty());
 
         let cfg = super::Config::load_with(&cfg_path, &base.join("state/agents.json")).unwrap();
         assert!(cfg.projects.is_empty());
-        assert!(cfg.types.iter().any(|t| t.name == "orchestrator" && t.mcp == ["agenthome"]));
+        assert!(
+            cfg.types
+                .iter()
+                .any(|t| t.name == "orchestrator" && t.mcp == ["agenthome"])
+        );
         let p = base.join("p.toml");
         super::write(&p, super::DEFAULTS[2].1);
         assert!(super::load_prompts(&p).unwrap().len() > 3);
@@ -789,6 +861,32 @@ mod tests {
 
     fn tmp(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("agenthome-{tag}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn completes_paths() {
+        let base = tmp("complete");
+        for d in ["code/api", "code/app", "code/web", "code/.git"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        write(&base.join("code/apx.txt"), "");
+        let b = base.display().to_string();
+        let c = |s: &str, dirs| complete_path(&format!("{b}/{s}"), dirs);
+        assert_eq!(c("co", true), (format!("{b}/code/"), vec![]));
+        assert_eq!(c("code/w", true), (format!("{b}/code/web/"), vec![]));
+        // Several: the common prefix and the names; files only when not dirs-only.
+        assert_eq!(
+            c("code/a", true),
+            (format!("{b}/code/ap"), vec!["api/".into(), "app/".into()])
+        );
+        assert_eq!(c("code/apx", false), (format!("{b}/code/apx.txt"), vec![]));
+        assert_eq!(c("code/apx", true).1.len(), 0);
+        // Hidden entries only with a dot prefix; no match leaves the input.
+        assert_eq!(c("code/", true).1, vec!["api/", "app/", "web/"]);
+        assert_eq!(c("code/.g", true).0, format!("{b}/code/.git/"));
+        assert_eq!(c("nope/x", true), (format!("{b}/nope/x"), vec![]));
+        assert_eq!(complete_path("~", true).0, "~/");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

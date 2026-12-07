@@ -219,6 +219,8 @@ pub struct App {
     pub project_menu: Option<usize>,
     /// The add project / add repo popup, if open.
     pub project_form: Option<ProjectForm>,
+    /// Candidates of the last ambiguous path completion (Tab), shown under the path field.
+    pub path_hints: Vec<String>,
     pub selected: usize,
     pub running: HashSet<String>,
     pub message: Option<(String, bool)>, // (text, is_error)
@@ -362,6 +364,7 @@ impl App {
             tab: 0,
             project_menu: None,
             project_form: None,
+            path_hints: Vec::new(),
             selected: 0,
             running: HashSet::new(),
             message: None,
@@ -842,6 +845,17 @@ impl App {
         let len = c.types.len();
         match (c.step, k.code) {
             (_, KeyCode::Esc) => return,
+            (_, KeyCode::Tab | KeyCode::BackTab) => {
+                let fwd = k.code == KeyCode::Tab;
+                c.step = match (c.step, fwd) {
+                    (Step::Type, true) | (Step::Prompt, false) => Step::Name,
+                    (Step::Name, true) | (Step::Type, false) => Step::Prompt,
+                    (Step::Prompt, true) | (Step::Name, false) => Step::Type,
+                };
+                if c.step == Step::Name && c.name.is_empty() {
+                    c.name = c.types[c.sel].clone();
+                }
+            }
             (Step::Type, KeyCode::Char('j') | KeyCode::Down) => c.sel = (c.sel + 1) % len,
             (Step::Type, KeyCode::Char('k') | KeyCode::Up) => c.sel = (c.sel + len - 1) % len,
             (Step::Type, KeyCode::Enter) => {
@@ -1007,6 +1021,13 @@ impl App {
                     TaskField::Title => TaskField::Description,
                     TaskField::Description => TaskField::Worktree,
                     TaskField::Worktree => TaskField::Title,
+                }
+            }
+            (_, KeyCode::BackTab) => {
+                f.field = match f.field {
+                    TaskField::Title => TaskField::Worktree,
+                    TaskField::Description => TaskField::Title,
+                    TaskField::Worktree => TaskField::Description,
                 }
             }
             (TaskField::Worktree, KeyCode::Char(' ')) => f.worktree = !f.worktree,
@@ -1391,6 +1412,17 @@ impl App {
                     self.info(format!("Task #{} created (unassigned)", a.task));
                 }
                 return;
+            }
+            (step, KeyCode::Tab | KeyCode::BackTab) if step != AssignStep::Agent => {
+                let fwd = k.code == KeyCode::Tab;
+                a.step = match (step, fwd) {
+                    (AssignStep::Scope, true) | (AssignStep::Name, false) => AssignStep::Type,
+                    (AssignStep::Type, true) | (AssignStep::Scope, false) => AssignStep::Name,
+                    _ => AssignStep::Scope,
+                };
+                if a.step == AssignStep::Name && a.name.is_empty() {
+                    a.name = a.types[a.type_sel].clone();
+                }
             }
             (AssignStep::Name, KeyCode::Char(ch)) => a.name.push(ch),
             (AssignStep::Name, KeyCode::Backspace) => {
@@ -1801,7 +1833,8 @@ impl App {
                 let row = hits.lists.iter().find_map(|&(r, lo, n, off)| {
                     // Inside the border only.
                     let inner = r.inner(ratatui::layout::Margin::new(1, 1));
-                    (inner.contains(pos)).then(|| lo + off + (m.row - inner.y) as usize)
+                    (inner.contains(pos))
+                        .then(|| lo + off + (m.row - inner.y) as usize)
                         .filter(|&i| i < lo + n)
                 });
                 drop(hits);
@@ -1833,7 +1866,9 @@ impl App {
             KeyCode::Char('a') => self.project_form = Some(form(None)),
             KeyCode::Char('r') if n > 0 => self.project_form = Some(form(Some(sel))),
             KeyCode::Char('j') | KeyCode::Down if n > 0 => self.project_menu = Some((sel + 1) % n),
-            KeyCode::Char('k') | KeyCode::Up if n > 0 => self.project_menu = Some((sel + n - 1) % n),
+            KeyCode::Char('k') | KeyCode::Up if n > 0 => {
+                self.project_menu = Some((sel + n - 1) % n)
+            }
             KeyCode::Enter if n > 0 => {
                 if sel != self.tab {
                     self.tab = sel;
@@ -1847,10 +1882,36 @@ impl App {
         }
     }
 
+    /// Tab completion of a path field; false when there was nothing (more) to complete.
+    fn complete(&mut self, text: &mut String, dirs_only: bool) -> bool {
+        let (new, hints) = config::complete_path(text, dirs_only);
+        // Several matches: stay on the field (type more); Shift+Tab / Enter move on.
+        let changed = new != *text || !hints.is_empty();
+        *text = new;
+        self.path_hints = hints;
+        changed
+    }
+
     /// The add project / add repo popup: directory, then name (default: the folder name).
     fn on_project_form_key(&mut self, mut f: ProjectForm, k: KeyEvent) {
-        let field = if f.naming { &mut f.name } else { &mut f.dir };
+        let folder = |dir: &str| {
+            config::expand(dir.trim())
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        fn field(f: &mut ProjectForm) -> &mut String {
+            if f.naming { &mut f.name } else { &mut f.dir }
+        }
         match k.code {
+            KeyCode::Tab if !f.naming && self.complete(&mut f.dir, true) => {}
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.path_hints.clear();
+                f.naming = !f.naming;
+                if f.naming && f.name.is_empty() {
+                    f.name = folder(&f.dir);
+                }
+            }
             KeyCode::Esc if f.naming => f.naming = false,
             KeyCode::Esc => {
                 if f.from_menu {
@@ -1858,19 +1919,15 @@ impl App {
                 }
                 return;
             }
-            KeyCode::Char(ch) => field.push(ch),
+            KeyCode::Char(ch) => field(&mut f).push(ch),
             KeyCode::Backspace => {
-                field.pop();
+                field(&mut f).pop();
             }
             KeyCode::Enter if !f.naming => {
                 if f.dir.trim().is_empty() {
                     self.message = Some(("Type a directory".into(), true));
                 } else {
-                    let p = config::expand(f.dir.trim());
-                    f.name = p
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
+                    f.name = folder(&f.dir);
                     f.naming = true;
                 }
             }
@@ -1892,7 +1949,9 @@ impl App {
                 let projects = self.config.as_ref().map(|c| &c.projects);
                 match f.project {
                     None => {
-                        if let Some(i) = projects.and_then(|ps| ps.iter().position(|p| p.name == name)) {
+                        if let Some(i) =
+                            projects.and_then(|ps| ps.iter().position(|p| p.name == name))
+                        {
                             self.tab = i;
                             self.selected = 0;
                             self.clamp_selected();
@@ -1977,6 +2036,10 @@ impl App {
                 }
                 KeyCode::Backspace => {
                     text.pop();
+                    s.editing = Some(text);
+                }
+                KeyCode::Tab if s.sel == 0 => {
+                    self.complete(&mut text, false);
                     s.editing = Some(text);
                 }
                 KeyCode::Enter => {
@@ -2135,6 +2198,9 @@ impl App {
     }
 
     fn on_key(&mut self, k: KeyEvent) {
+        if k.code != KeyCode::Tab {
+            self.path_hints.clear();
+        }
         if let Some(s) = self.settings.take() {
             self.on_settings_key(s, k);
             return;
@@ -2284,9 +2350,16 @@ impl App {
                     starts.push(i);
                 }
                 starts.dedup();
-                let cur = starts.iter().rposition(|&i| i <= self.selected).unwrap_or(0);
+                let cur = starts
+                    .iter()
+                    .rposition(|&i| i <= self.selected)
+                    .unwrap_or(0);
                 let n = starts.len();
-                let next = if k.code == KeyCode::Tab { (cur + 1) % n } else { (cur + n - 1) % n };
+                let next = if k.code == KeyCode::Tab {
+                    (cur + 1) % n
+                } else {
+                    (cur + n - 1) % n
+                };
                 self.selected = starts[next];
                 self.follow();
             }
@@ -2365,7 +2438,8 @@ impl App {
             }
             KeyCode::Char('G') if matches!(node, Some(Node::Repo(..))) => self.open_lazygit(),
             // New repo in the current project; the directory defaults to the project's.
-            KeyCode::Char('N') => match self.config.as_ref().and_then(|c| c.projects.get(self.tab)) {
+            KeyCode::Char('N') => match self.config.as_ref().and_then(|c| c.projects.get(self.tab))
+            {
                 Some(p) => {
                     self.project_form = Some(ProjectForm {
                         project: Some(self.tab),
@@ -2796,10 +2870,20 @@ mod task_tests {
         assert_eq!(app.project_form.as_ref().unwrap().name, "code");
         press(&mut app, KeyCode::Enter);
         assert!(app.project_form.is_none(), "{:?}", app.message);
-        let names: Vec<_> = app.config.as_ref().unwrap().projects.iter().map(|p| p.name.clone()).collect();
+        let names: Vec<_> = app
+            .config
+            .as_ref()
+            .unwrap()
+            .projects
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
         assert_eq!(names, ["shop", "code"]);
         assert_eq!(app.tab, 1);
-        assert_eq!(app.config.as_ref().unwrap().projects[1].dir, base.join("code"));
+        assert_eq!(
+            app.config.as_ref().unwrap().projects[1].dir,
+            base.join("code")
+        );
         // Duplicate name: error, the form stays open.
         press(&mut app, KeyCode::Char('P'));
         press(&mut app, KeyCode::Char('a'));
@@ -2822,11 +2906,24 @@ mod task_tests {
         // N in the main view: the directory starts at the project's, Esc closes without the picker.
         press(&mut app, KeyCode::Char('N'));
         assert!(app.project_form.as_ref().unwrap().dir.ends_with("code/"));
+        type_str(&mut app, "web");
+        press(&mut app, KeyCode::Tab); // to the name, defaulting to the folder
+        assert_eq!(app.project_form.as_ref().unwrap().name, "web");
+        press(&mut app, KeyCode::BackTab); // back to the directory
+        assert!(!app.project_form.as_ref().unwrap().naming);
+        // Tab completes the directory first: `code/a` -> `code/api/`.
+        app.project_form.as_mut().unwrap().dir = format!("{dir}/a");
+        press(&mut app, KeyCode::Tab);
+        let pf = app.project_form.as_ref().unwrap();
+        assert!(!pf.naming && pf.dir == format!("{dir}/api/"));
         press(&mut app, KeyCode::Esc);
         assert!(app.project_form.is_none() && app.project_menu.is_none());
         let p = &app.config.as_ref().unwrap().projects[1];
         assert_eq!(p.repos.len(), 1);
-        assert_eq!((p.repos[0].name.as_str(), &p.repos[0].path), ("api", &base.join("code/api")));
+        assert_eq!(
+            (p.repos[0].name.as_str(), &p.repos[0].path),
+            ("api", &base.join("code/api"))
+        );
         // Missing directory: error.
         assert!(config::add_repo(&p.file, "x", &format!("{dir}/nope")).is_err());
         config::STATE_DIR_OVERRIDE.with(|o| *o.borrow_mut() = None);
@@ -2992,6 +3089,32 @@ mod task_tests {
     }
 
     #[test]
+    fn create_agent_popup_tab_cycles_fields() {
+        let (mut app, base) = app("create-tab");
+        app.creating = Some(Create {
+            scope: "shop".into(),
+            types: vec!["dev".into()],
+            sel: 0,
+            step: Step::Type,
+            name: String::new(),
+            prompt: String::new(),
+        });
+        let step = |app: &App| app.creating.as_ref().unwrap().step;
+        press(&mut app, KeyCode::Tab);
+        assert!(step(&app) == Step::Name);
+        assert_eq!(app.creating.as_ref().unwrap().name, "dev");
+        press(&mut app, KeyCode::Tab);
+        assert!(step(&app) == Step::Prompt);
+        press(&mut app, KeyCode::Tab);
+        assert!(step(&app) == Step::Type);
+        press(&mut app, KeyCode::BackTab);
+        assert!(step(&app) == Step::Prompt);
+        press(&mut app, KeyCode::BackTab);
+        assert!(step(&app) == Step::Name);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn assign_popup_lists_agents_and_new_agent_scopes() {
         let (mut app, base) = app("assign");
         let mut t = Vec::new();
@@ -3004,8 +3127,33 @@ mod task_tests {
         assert_eq!(a.scopes, vec!["shop", "shop/be"]);
         press(&mut app, KeyCode::Enter); // "+ New agent…" is the only row
         assert!(app.assigning.as_ref().unwrap().step == AssignStep::Scope);
+        // Tab / Shift+Tab cycle scope, type, name; the name defaults to the type.
+        press(&mut app, KeyCode::Tab);
+        assert!(app.assigning.as_ref().unwrap().step == AssignStep::Type);
+        press(&mut app, KeyCode::Tab);
+        let a = app.assigning.as_ref().unwrap();
+        assert!(a.step == AssignStep::Name && a.name == a.types[a.type_sel]);
+        press(&mut app, KeyCode::Tab);
+        assert!(app.assigning.as_ref().unwrap().step == AssignStep::Scope);
+        press(&mut app, KeyCode::BackTab);
+        assert!(app.assigning.as_ref().unwrap().step == AssignStep::Name);
         press(&mut app, KeyCode::Esc);
         assert!(app.assigning.is_none());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn assign_popup_opens_on_parent_with_open_subtasks() {
+        let (mut app, base) = app("assign-parent");
+        let mut t = Vec::new();
+        tasks::add(&mut t, "shop", "P", "", None).unwrap();
+        tasks::add(&mut t, "shop", "S", "", Some(1)).unwrap();
+        app.tasks = t;
+        app.select(Node::Task(0, 1));
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.assigning.as_ref().unwrap().task, 1);
+        assert_eq!(targets_label(1, &[2, 3]), "Tasks #2, #3 (subtasks of #1)");
+        assert_eq!(targets_label(4, &[4]), "Task #4");
         std::fs::remove_dir_all(&base).unwrap();
     }
 

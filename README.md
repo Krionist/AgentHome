@@ -72,6 +72,7 @@ TUI keys: `j`/`k` or arrows move, `P` picks the project (in the picker `a` adds 
 Each tab starts with a `Project agents` section header (working directory folder, running count of the project-level agents),
 followed by those agents, then a `Repos` header and the repos with their agents. The `Project agents` header cannot be
 collapsed; the `Repos` header is not selectable (navigation skips it).
+In popups with several fields (new agent, new/edit task, assign → new agent, new project/repo) `Tab` / `Shift+Tab` move between the fields. Path fields (project/repo directory, config file in `S`) complete on `Tab` like a shell: the common prefix is filled in, several matches are listed under the field, and `Tab` moves on only when there is nothing left to complete.
 Agents keep running on quit; the TUI finds them again when restarted.
 
 Attaching (inside tmux, by the **Open mode** setting, `S`; default `popup`). The same mode applies to agents
@@ -87,6 +88,12 @@ Attaching (inside tmux, by the **Open mode** setting, `S`; default `popup`). The
   Switch focus: `prefix ↑/↓`. While the pane is open, the TUI hides the details panel and key help to save space.
   Stopping the agent closes the pane.
 - **outside tmux:** the TUI suspends itself and returns after `prefix d` (detach); the mode does not matter.
+
+## Theme
+
+On Omarchy the TUI takes its colors from the current theme
+(`$XDG_STATE_HOME/omarchy/current/theme/colors.toml`, default `~/.local/state/...`) and follows theme
+switches live. Missing keys, or no Omarchy, fall back to the built-in dark palette.
 
 ## Settings
 
@@ -362,8 +369,6 @@ right away. A `working` or `blocked` agent gets no keystrokes (they could answer
 task at its next step. `agenthome task show <id>` prints the task text and is the fallback if the hook does not
 deliver. Only the first instance of an agent (not `~N`) receives tasks. Hooks are generated at launch, so restart
 an agent that was started before this feature.
-
-Not done yet (later phases): MCP tools for tasks.
 
 ## Instances
 

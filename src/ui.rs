@@ -11,8 +11,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState,
-    Wrap,
+    Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap,
 };
 
 pub fn draw(f: &mut Frame, app: &App) {
@@ -21,7 +20,11 @@ pub fn draw(f: &mut Frame, app: &App) {
     // Compact mode: with the bottom agent pane open, hide the details panel and the key help.
     let compact = app.viewer_open();
     let (detail_h, help_h) = if compact { (0, 0) } else { (9, 1) };
-    let cards_h = if compact || app.config.is_none() { 0 } else { 3 };
+    let cards_h = if compact || app.config.is_none() {
+        0
+    } else {
+        3
+    };
     let [cards_area, list_area, detail_area, msg_area, help_area] = Layout::vertical([
         Constraint::Length(cards_h),
         Constraint::Min(5),
@@ -37,10 +40,26 @@ pub fn draw(f: &mut Frame, app: &App) {
         let agents: Vec<&Agent> = c.agents().collect();
         let s = stats(&app.tasks, running(app, &agents), agents.len());
         let cols = Layout::horizontal([Constraint::Ratio(1, 3); 3]).split(cards_area);
-        let fg = if s.running == 0 { theme::DIM } else { theme::RUNNING };
+        let fg = if s.running == 0 {
+            theme::pal().dim
+        } else {
+            theme::pal().running
+        };
         let wave = Span::styled(theme::wave(app.frame(), s.running), Style::new().fg(fg));
-        theme::card(f, cols[0], "Agents running", &format!("{}/{}", s.running, s.agents), Some(wave));
-        theme::card(f, cols[1], "Tasks", &format!("{} todo · {} doing", s.todo, s.doing), None);
+        theme::card(
+            f,
+            cols[0],
+            "Agents running",
+            &format!("{}/{}", s.running, s.agents),
+            Some(wave),
+        );
+        theme::card(
+            f,
+            cols[1],
+            "Tasks",
+            &format!("{} todo · {} doing", s.todo, s.doing),
+            None,
+        );
         theme::card(f, cols[2], "Review/Merge", &s.review.to_string(), None);
     }
 
@@ -184,7 +203,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                         Span::styled(
                             format!("  {arrow} {}", g.label(app.today())),
                             if g == DayGroup::Overdue {
-                                Style::new().fg(Color::Red).bold()
+                                Style::new().fg(theme::pal().error).bold()
                             } else {
                                 Style::new().bold()
                             },
@@ -216,7 +235,15 @@ pub fn draw(f: &mut Frame, app: &App) {
             Constraint::Min(3),
         ])
         .areas(list_area);
-        let titles = [c.projects.get(app.tab).map_or(" Project agents ".into(), |p| format!(" {} · Project agents ", p.name)), " Repos ".into(), " Tasks ".into()];
+        let titles = [
+            c.projects
+                .get(app.tab)
+                .map_or(" Project agents ".into(), |p| {
+                    format!(" {} · Project agents ", p.name)
+                }),
+            " Repos ".into(),
+            " Tasks ".into(),
+        ];
         for (i, ((lo, hi), area)) in bounds.into_iter().zip([a1, a2, a3]).enumerate() {
             let mut b = theme::block()
                 .borders(Borders::ALL)
@@ -246,7 +273,10 @@ pub fn draw(f: &mut Frame, app: &App) {
             let sel = (lo..hi).contains(&app.selected).then(|| app.selected - lo);
             let mut st = TableState::default().with_selected(sel);
             f.render_stateful_widget(table, area, &mut st);
-            app.hits.borrow_mut().lists.push((area, lo, hi - lo, st.offset()));
+            app.hits
+                .borrow_mut()
+                .lists
+                .push((area, lo, hi - lo, st.offset()));
         }
     }
 
@@ -406,9 +436,9 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     if let Some((m, is_err)) = &app.message {
         let style = if *is_err {
-            Style::new().fg(Color::Yellow)
+            Style::new().fg(theme::pal().doing)
         } else {
-            Style::new().fg(Color::Cyan)
+            Style::new().fg(theme::pal().accent)
         };
         f.render_widget(
             Paragraph::new(Span::styled(format!(" {m}"), style)),
@@ -445,7 +475,10 @@ pub fn draw(f: &mut Frame, app: &App) {
     let mut spans = vec![Span::raw(" ")];
     for (k, d) in keys {
         spans.push(theme::keycap(k));
-        spans.push(Span::styled(format!(" {d}  "), Style::new().fg(theme::DIM)));
+        spans.push(Span::styled(
+            format!(" {d}  "),
+            Style::new().fg(theme::pal().dim),
+        ));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), help_area);
 
@@ -491,7 +524,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                         )),
                         Line::from(""),
                         Line::from(
-                            "Enter: next / create (prompt may be empty), Esc: cancel".dark_gray(),
+                            "Enter: next / create (prompt may be empty), Tab/Shift+Tab: field, Esc: cancel".dark_gray(),
                         ),
                     ])
                     .wrap(Wrap { trim: false })
@@ -541,7 +574,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 let st = tasks::effective_status(&app.tasks, t);
                 ListItem::new(Line::from(vec![
                     Span::raw(format!("{mark} #{} {}  ", t.id, t.title)),
-                    Span::styled(st.label(), Style::new().fg(Color::DarkGray)),
+                    Span::styled(st.label(), Style::new().fg(theme::pal().done)),
                 ]))
             })
             .collect();
@@ -639,7 +672,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         );
         f.render_widget(
             Paragraph::new(
-                "Enter: next / save, Tab: next field, Ctrl+E: edit description in $EDITOR, Esc: cancel"
+                "Enter: next / save, Tab/Shift+Tab: field, Ctrl+E: edit description in $EDITOR, Esc: cancel"
                     .dark_gray(),
             ),
             help_a,
@@ -689,7 +722,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 let items = a.scopes.iter().map(|s| ListItem::new(s.clone())).collect();
                 let (l, mut st) = list(items, a.scope_sel);
                 f.render_stateful_widget(
-                    l.block(block.title_bottom(" New agent: scope ")),
+                    l.block(block.title_bottom(" New agent: scope (Tab: next field) ")),
                     r,
                     &mut st,
                 );
@@ -698,7 +731,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 let items = a.types.iter().map(|s| ListItem::new(s.clone())).collect();
                 let (l, mut st) = list(items, a.type_sel);
                 f.render_stateful_widget(
-                    l.block(block.title_bottom(" New agent: type ")),
+                    l.block(block.title_bottom(" New agent: type (Tab: next field) ")),
                     r,
                     &mut st,
                 );
@@ -708,7 +741,10 @@ pub fn draw(f: &mut Frame, app: &App) {
                     Line::from(format!("Scope: {}", a.scopes[a.scope_sel])),
                     Line::from(format!("Type:  {}", a.types[a.type_sel])),
                     Line::from(format!("Name:  {}▏", a.name)),
-                    Line::from("Enter: create + start + assign, Esc: cancel".dark_gray()),
+                    Line::from(
+                        "Enter: create + start + assign, Tab/Shift+Tab: field, Esc: cancel"
+                            .dark_gray(),
+                    ),
                 ])
                 .block(block),
                 r,
@@ -733,7 +769,10 @@ pub fn draw(f: &mut Frame, app: &App) {
                 "G",
                 "repo: open lazygit in its directory (off by default: enable in S)",
             ),
-            ("N", "add a repo to the current project (directory, then name)"),
+            (
+                "N",
+                "add a repo to the current project (directory, then name)",
+            ),
             ("s", "start the agent"),
             ("x", "stop (y/n)"),
             (
@@ -864,7 +903,10 @@ pub fn draw(f: &mut Frame, app: &App) {
                     Line::from(Span::styled(*k, Style::new().bold().underlined()))
                 } else {
                     Line::from(vec![
-                        Span::styled(format!("  {k:<18}"), Style::new().bold().fg(theme::ACCENT)),
+                        Span::styled(
+                            format!("  {k:<18}"),
+                            Style::new().bold().fg(theme::pal().accent),
+                        ),
                         Span::raw(*d),
                     ])
                 }
@@ -921,31 +963,39 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
 
     if let Some(pf) = &app.project_form {
-        let r = centered(f.area(), 80, 7);
+        let r = centered(f.area(), 80, if app.path_hints.is_empty() { 7 } else { 10 });
         f.render_widget(Clear, r);
-        let title = match pf.project.and_then(|i| app.config.as_ref()?.projects.get(i)) {
+        let title = match pf
+            .project
+            .and_then(|i| app.config.as_ref()?.projects.get(i))
+        {
             Some(p) => format!(" New repo in {} ", p.name),
             None => " New project ".to_string(),
         };
-        let what = if pf.project.is_some() { "Repo" } else { "Project" };
+        let what = if pf.project.is_some() {
+            "Repo"
+        } else {
+            "Project"
+        };
         let field = |label: String, v: &str, on: bool| {
             let l = Line::from(format!("{label}{v}{}", if on { "▏" } else { "" }));
             if on { l } else { l.dark_gray() }
         };
         let help = if pf.naming {
-            "Enter: add, Esc: back to the directory"
+            "Enter: add, Tab/Shift+Tab: field, Esc: back to the directory"
         } else if pf.project.is_some() {
-            "The repo's directory (~ allowed). Enter: next, Esc: cancel"
+            "The repo's directory (~ allowed). Tab: complete (then name), Enter: next, Esc: cancel"
         } else {
-            "Working directory of the project agents (~ allowed). Enter: next, Esc: cancel"
+            "Working directory of the project agents (~ allowed). Tab: complete (then name), Enter: next, Esc: cancel"
         };
         f.render_widget(
             Paragraph::new(vec![
                 field("Directory: ".into(), &pf.dir, !pf.naming),
                 field(format!("{what} name: "), &pf.name, pf.naming),
-                Line::from(""),
+                path_hints(app),
                 Line::from(help.dark_gray()),
             ])
+            .wrap(Wrap { trim: false })
             .block(theme::block().borders(Borders::ALL).title(title)),
             r,
         );
@@ -977,11 +1027,8 @@ pub fn draw(f: &mut Frame, app: &App) {
             "j/k: move, Enter: edit (reloads when saved), Esc: cancel".dark_gray(),
         ));
         f.render_widget(
-            Paragraph::new(lines).block(
-                theme::block()
-                    .borders(Borders::ALL)
-                    .title(" Config files "),
-            ),
+            Paragraph::new(lines)
+                .block(theme::block().borders(Borders::ALL).title(" Config files ")),
             r,
         );
     }
@@ -1019,7 +1066,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Some(m) = &app.settings {
         let area = f.area();
         let w = 100.min(area.width);
-        let h = 16.min(area.height);
+        let h = if app.path_hints.is_empty() { 16 } else { 18 }.min(area.height);
         let r = Rect::new(
             area.x + (area.width - w) / 2,
             area.y + (area.height - h) / 2,
@@ -1094,6 +1141,9 @@ pub fn draw(f: &mut Frame, app: &App) {
             )),
         ];
         lines[m.sel] = std::mem::take(&mut lines[m.sel]).patch_style(hl);
+        if m.sel == 0 && !app.path_hints.is_empty() {
+            lines.insert(1, path_hints(app));
+        }
         lines.push(Line::from(""));
         lines.push(Line::from(
             "Editor, viewer, diff and open mode apply at once; Headroom for agents started afterwards."
@@ -1105,7 +1155,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         ));
         lines.push(Line::from(
             if m.editing.is_some() {
-                "Enter: save (empty = default), Esc: cancel"
+                "Enter: save (empty = default), Tab: complete a config file path, Esc: cancel"
             } else {
                 "j/k: move, Enter/Space: change, Esc: close"
             }
@@ -1130,6 +1180,17 @@ pub fn tmux_help(mode: prefs::OpenMode) -> &'static str {
 }
 
 /// A `w`x`h` rectangle in the middle of `area` (clamped to it).
+/// Candidates of an ambiguous path completion on one (wrapped) line; empty line when none.
+fn path_hints(app: &App) -> Line<'static> {
+    const MAX: usize = 30;
+    let h = &app.path_hints;
+    let mut s = h.iter().take(MAX).cloned().collect::<Vec<_>>().join("  ");
+    if h.len() > MAX {
+        s.push_str(&format!("  … +{}", h.len() - MAX));
+    }
+    Line::from(s.cyan())
+}
+
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
     let (w, h) = (w.min(area.width), h.min(area.height));
     Rect::new(
@@ -1144,11 +1205,14 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
     let st = tasks::effective_status(&app.tasks, t);
     let (m, color) = match st {
-        Status::Todo => ("[ ]".to_string(), theme::TEXT),
-        Status::Doing => (format!("[{}]", theme::spinner(app.frame())), theme::DOING),
-        Status::Review => ("[?]".to_string(), theme::REVIEW),
-        Status::Merge => ("[M]".to_string(), theme::MERGE),
-        Status::Done => ("[x]".to_string(), theme::DONE),
+        Status::Todo => ("[ ]".to_string(), theme::pal().text),
+        Status::Doing => (
+            format!("[{}]", theme::spinner(app.frame())),
+            theme::pal().doing,
+        ),
+        Status::Review => ("[?]".to_string(), theme::pal().review),
+        Status::Merge => ("[M]".to_string(), theme::pal().merge),
+        Status::Done => ("[x]".to_string(), theme::pal().done),
     };
     let indent = if t.parent.is_some() { "      " } else { "    " };
     let fold = match tasks::children(&app.tasks, t.id).is_empty() {
@@ -1157,9 +1221,11 @@ fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
         false => "▾ ",
     };
     let title_style = if t.archived {
-        Style::new().fg(theme::DONE).add_modifier(Modifier::DIM)
+        Style::new()
+            .fg(theme::pal().done)
+            .add_modifier(Modifier::DIM)
     } else if st == Status::Done {
-        Style::new().fg(theme::DONE)
+        Style::new().fg(theme::pal().done)
     } else {
         Style::new()
     };
@@ -1183,7 +1249,9 @@ fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
     if !blocked.is_empty() {
         spans.push(Span::styled(
             blocked,
-            Style::new().fg(Color::Red).add_modifier(Modifier::DIM),
+            Style::new()
+                .fg(theme::pal().error)
+                .add_modifier(Modifier::DIM),
         ));
     }
     if let Some((d, n)) = tasks::progress(&app.tasks, t.id) {
@@ -1194,11 +1262,11 @@ fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
     }
 
     let st_color = match st {
-        Status::Todo => theme::TEXT,
-        Status::Doing => theme::DOING,
-        Status::Review => theme::REVIEW,
-        Status::Merge => theme::MERGE,
-        Status::Done => theme::DONE,
+        Status::Todo => theme::pal().text,
+        Status::Doing => theme::pal().doing,
+        Status::Review => theme::pal().review,
+        Status::Merge => theme::pal().merge,
+        Status::Done => theme::pal().done,
     };
     Row::new::<Vec<Cell>>(vec![
         Cell::from(""),
@@ -1208,7 +1276,7 @@ fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
         Cell::from(""),
         Cell::from(""),
         if t.archived {
-            Span::styled("archived", Style::new().fg(theme::DONE)).into()
+            Span::styled("archived", Style::new().fg(theme::pal().done)).into()
         } else {
             Span::styled(st.label(), Style::new().fg(st_color)).into()
         },
@@ -1217,9 +1285,9 @@ fn task_row<'a>(app: &App, t: &Task) -> Row<'a> {
 
 fn priority_color(p: Priority) -> Color {
     match p {
-        Priority::High => Color::Red,
-        Priority::Med => Color::Yellow,
-        Priority::Low | Priority::None => Color::Cyan,
+        Priority::High => theme::pal().error,
+        Priority::Med => theme::pal().doing,
+        Priority::Low | Priority::None => theme::pal().accent,
     }
 }
 
@@ -1338,7 +1406,7 @@ fn state_text(st: State, resumable: bool) -> &'static str {
 
 fn state_style(st: State, resumable: bool) -> Style {
     if st == State::Stopped && resumable {
-        Style::new().fg(theme::ACCENT).dim()
+        Style::new().fg(theme::pal().accent).dim()
     } else {
         style(st)
     }
@@ -1346,13 +1414,13 @@ fn state_style(st: State, resumable: bool) -> Style {
 
 fn state_color(st: State, resumable: bool) -> Color {
     match st {
-        State::Stopped if resumable => theme::ACCENT,
-        State::Stopped => theme::DONE,
-        State::Invalid => theme::ERROR,
-        State::Idle => theme::OK,
-        State::Done => theme::ACCENT,
-        State::Working => theme::RUNNING,
-        State::Blocked => theme::DOING,
+        State::Stopped if resumable => theme::pal().accent,
+        State::Stopped => theme::pal().done,
+        State::Invalid => theme::pal().error,
+        State::Idle => theme::pal().ok,
+        State::Done => theme::pal().accent,
+        State::Working => theme::pal().running,
+        State::Blocked => theme::pal().doing,
     }
 }
 
@@ -1360,11 +1428,19 @@ fn state_cell(st: State, resumable: bool, frame: u64) -> Cell<'static> {
     let text = state_text(st, resumable).to_uppercase();
     match st {
         // Stopped agents stay quiet: dim text, no pill.
-        State::Stopped if !resumable => Span::styled(text, Style::new().fg(theme::DONE)).into(),
-        State::Working => theme::badge(&text, theme::pulse(state_color(st, resumable), frame)).into(),
+        State::Stopped if !resumable => {
+            Span::styled(text, Style::new().fg(theme::pal().done)).into()
+        }
+        State::Working => {
+            theme::badge(&text, theme::pulse(state_color(st, resumable), frame)).into()
+        }
         State::Blocked => {
             let c = state_color(st, resumable);
-            let c = if (frame / 5) % 2 == 1 { theme::dim(c) } else { c };
+            let c = if (frame / 5) % 2 == 1 {
+                theme::dim(c)
+            } else {
+                c
+            };
             theme::badge(&text, c).into()
         }
         _ => theme::badge(&text, state_color(st, resumable)).into(),
@@ -1383,7 +1459,7 @@ fn info_line(app: &App, a: &Agent, n: u32, st: State) -> Cell<'static> {
     {
         spans.push(Span::styled(
             format!("#{} ", t.id),
-            Style::new().fg(Color::Cyan),
+            Style::new().fg(theme::pal().accent),
         ));
     }
     if !matches!(st, State::Stopped | State::Invalid) {
@@ -1533,7 +1609,13 @@ struct Stats {
 }
 
 fn stats(ts: &[Task], running: usize, agents: usize) -> Stats {
-    let mut s = Stats { running, agents, todo: 0, doing: 0, review: 0 };
+    let mut s = Stats {
+        running,
+        agents,
+        todo: 0,
+        doing: 0,
+        review: 0,
+    };
     for t in ts.iter().filter(|t| !t.archived) {
         match tasks::effective_status(ts, t) {
             Status::Todo => s.todo += 1,
@@ -1816,7 +1898,7 @@ mod tests {
         }
         assert_eq!(
             state_style(State::Stopped, true),
-            Style::new().fg(theme::ACCENT).dim()
+            Style::new().fg(theme::pal().accent).dim()
         );
         assert_eq!(state_style(State::Stopped, false), style(State::Stopped));
         assert_eq!(state_style(State::Working, true), style(State::Working));
