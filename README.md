@@ -163,7 +163,6 @@ use it (see the `orchestrator` type in `examples/agents.toml`).
 Security: an agent created through MCP starts with its type's `permission_mode` and with the prompt the
 calling agent wrote. Claude Code asks you to approve the tool calls themselves.
 
-## Tasks
 ## Channels
 
 Agents talk to each other on channels. There are three kinds, and membership is automatic (no joining):
@@ -211,6 +210,7 @@ agent, otherwise the project's. Members with their state are on the left, the me
 the bottom; `↑`/`↓`, `PgUp`/`PgDn` scroll); type and `Enter` posts as `user`, so your tags wake or start agents
 too. `Esc` closes. **CLI:** `agenthome channel show|post`.
 
+## Tasks
 
 Each project tab has a third section, `── Tasks ──`, below the project agents and the repos. Tasks live in
 `~/.local/state/agenthome/tasks.json` (`$XDG_STATE_HOME`); the TUI reloads the file when it changes.

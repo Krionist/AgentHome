@@ -218,10 +218,14 @@ pub fn format(m: &Message) -> String {
 
 /// The text a tagged agent gets (hook context or first prompt of a stopped agent).
 fn tag_text(m: &Message) -> String {
+    let from = if m.from == USER {
+        "the user, posted on the channel".to_string()
+    } else {
+        format!("{}, not from the user", m.from)
+    };
     format!(
-        "AgentHome channel #{} (a message from {}, not from the user): you were tagged.\n\n{}\n\nReply or report with the channel_post tool on #{} if needed.",
+        "AgentHome channel #{} (a message from {from}): you were tagged.\n\n{}\n\nReply or report with the channel_post tool on #{} if needed.",
         m.channel,
-        m.from,
         m.text.trim(),
         m.channel
     )
