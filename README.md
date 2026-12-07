@@ -40,9 +40,13 @@ Examples: `examples/projects.toml`, `examples/project.toml`, `examples/agents.to
 
 ```sh
 cargo install --path .
-mkdir -p ~/.config/agenthome
-cp examples/projects.toml examples/agents.toml ~/.config/agenthome/   # then edit
+agenthome        # first run creates the default config, then edit it (`C` in the TUI)
 ```
+
+On first run (any command, default config location only) AgentHome writes the missing files of
+`defaults/` to `~/.config/agenthome/`: `projects.toml` (settings, commented project example), `agents.toml`
+(types `dev`, `reviewer`, `planner`, `tester`, `docs`, `quick`, `ask`, `orchestrator`, every type key documented, a few
+MCP servers) and `prompts.toml`. Existing files are never overwritten; with `--config` nothing is generated.
 
 ## Usage
 

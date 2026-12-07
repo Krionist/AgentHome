@@ -1,0 +1,136 @@
+# Agent types. Generated on first run; edit freely (`E` in the TUI, then `R` to reload).
+# Create an agent from a type: `a` on a repo in the TUI, or `agenthome add <project>/<repo> --type <type>`.
+#
+# Every [[type]] key:
+#   name             unique type name (required)
+#   role             system prompt, added with --append-system-prompt
+#   role_file        role from a Markdown file instead (relative to this file)
+#   mcp              MCP servers from [mcp.*] below
+#   skills           skills from [skills] below
+#   model            "opus", "sonnet", "haiku" or a full model id
+#   permission_mode  "auto", "default", "acceptEdits", "plan", "bypassPermissions"
+#   extra_args       more claude CLI arguments, e.g. ["--verbose"]
+#   strict_mcp       true (default): only the MCPs listed here are loaded, false: your own ones too
+#   editor           overrides [settings] editor for this type
+#   editor_gui       overrides [settings] editor_gui for this type
+
+[[type]]
+name = "dev"
+role = """
+You are an experienced software developer working in this repository.
+Read the relevant code before changing it, keep changes small and focused,
+and run the tests (and the linter, if there is one) after every change.
+"""
+model = "opus"
+permission_mode = "auto"
+
+[[type]]
+name = "reviewer"
+role = """
+You review code changes for bugs, security problems and risky design.
+Do not edit files. Report findings ranked by severity, each with file:line,
+the problem and a concrete fix.
+"""
+model = "opus"
+permission_mode = "plan"
+
+[[type]]
+name = "planner"
+role = """
+You design implementation plans. Explore the codebase, ask clarifying questions,
+then write a step-by-step plan with the files to touch and how to verify each step.
+Do not write code.
+"""
+model = "opus"
+permission_mode = "plan"
+
+[[type]]
+name = "tester"
+role = """
+You write and fix tests. Find untested behaviour, add focused tests for it,
+and make the test suite pass without weakening existing assertions.
+"""
+model = "sonnet"
+permission_mode = "auto"
+
+[[type]]
+name = "docs"
+role = """
+You write and update documentation (README, comments, guides) so it matches the code.
+Keep it short and accurate; do not change program behaviour.
+"""
+model = "sonnet"
+permission_mode = "auto"
+
+[[type]]
+name = "quick"
+role = "You handle small, well-defined tasks quickly. Ask if the task is unclear."
+model = "haiku"
+permission_mode = "auto"
+
+[[type]]
+name = "ask"
+role = """
+You only answer questions and debug. Never edit, create or delete files, never commit,
+and never install or change anything, even if asked: describe the fix instead.
+Read code, logs and config, run read-only or diagnostic commands (tests, builds, git log/diff),
+reproduce the problem and find its root cause. Answer with the cause, the evidence
+(file:line, command output) and the concrete fix the user can apply.
+"""
+model = "opus"
+permission_mode = "auto"
+extra_args = ["--disallowedTools=Edit,Write,NotebookEdit"]
+
+[[type]]
+name = "orchestrator"
+role = """
+You are a coordinator only. You never do the work yourself: do not read or edit code,
+do not run commands, do not answer technical questions from your own knowledge.
+Your only job is to delegate to AgentHome agents with the agenthome MCP tools:
+1. Use list_repos and list_agent_types, then split the request into small, independent tasks.
+2. For each task call create_agent with a fitting type and a self-contained prompt
+   (goal, scope, files, how to verify, what to report back).
+3. Wait until every agent has finished: poll list_agents / agent_status (with a pause between polls)
+   until each is done, idle or blocked. Never report back while an agent is still working.
+4. If an agent is blocked or failed, tell the user what it needs or create a follow-up agent.
+5. Then report back: per task the agent id, final state and result, plus what is left.
+Stop agents you no longer need with stop_agent. Never delete agents unless the user asks.
+"""
+model = "opus"
+mcp = ["agenthome"]
+permission_mode = "auto"
+extra_args = ["--disallowedTools=Edit,Write,NotebookEdit,Agent"]
+
+# MCP servers: name -> Claude Code `mcpServers` entry (passed through unchanged).
+# Only loaded for the types that list them in `mcp`.
+
+# AgentHome's own MCP server. If the TUI runs with a custom config, add "--config", "<path>" to args.
+[mcp.agenthome]
+command = "agenthome"
+args = ["mcp"]
+
+# Library documentation lookup.
+[mcp.context7]
+command = "npx"
+args = ["-y", "@upstash/context7-mcp"]
+
+# Browser automation.
+[mcp.playwright]
+command = "npx"
+args = ["-y", "@playwright/mcp@latest"]
+
+# GitHub (needs a token; see the GitHub MCP docs).
+# [mcp.github]
+# type = "http"
+# url = "https://api.githubcopilot.com/mcp/"
+# headers = { Authorization = "Bearer <token>" }
+
+# PostgreSQL.
+# [mcp.postgres]
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-postgres", "postgresql://localhost/mydb"]
+
+# Skills: name -> directory containing SKILL.md (relative to this file).
+# They appear in Claude Code as `agenthome-<agent>:<skill>`.
+[skills]
+# rust-review = "skills/rust-review"

@@ -268,16 +268,39 @@ fn main() {
         .config
         .or_else(|| prefs.config_path.clone())
         .unwrap_or_else(config::default_config_path);
+    // First run: the default config files (only at the default location, never over existing ones).
+    // Called after the tmux re-exec, which passes the path back as --config: so compare paths.
+    let defaults = || -> Option<String> {
+        if path != config::default_config_path() {
+            return None;
+        }
+        match config::write_defaults(&path) {
+            Ok(created) if !created.is_empty() => Some(format!(
+                "Created default config in {}: {}",
+                path.parent().unwrap_or(&path).display(),
+                created.join(", ")
+            )),
+            Ok(_) => None,
+            Err(e) => Some(format!("cannot create the default config: {e:#}")),
+        }
+    };
     let res = match cli.cmd {
         Some(Cmd::Hook { .. } | Cmd::Task { .. }) => unreachable!("handled above"),
-        Some(Cmd::Mcp) => mcp::run(&path),
+        Some(Cmd::Mcp) => {
+            defaults();
+            mcp::run(&path)
+        }
         None => {
             if !tmux::inside_tmux() {
                 reexec_in_tmux(&path);
             }
-            run_tui(path, prefs, prefs_err)
+            let notice = defaults();
+            run_tui(path, prefs, prefs_err, notice)
         }
         Some(cmd) => {
+            if let Some(n) = defaults() {
+                eprintln!("{n}");
+            }
             if let Some(e) = prefs_err {
                 eprintln!("warning: {e} (using default preferences)");
             }
@@ -438,10 +461,20 @@ fn attach(session: &str) -> Result<()> {
     }
 }
 
-fn run_tui(path: PathBuf, prefs: prefs::Prefs, warning: Option<String>) -> Result<()> {
+fn run_tui(
+    path: PathBuf,
+    prefs: prefs::Prefs,
+    warning: Option<String>,
+    notice: Option<String>,
+) -> Result<()> {
     let mut terminal = ratatui::init();
     execute!(std::io::stdout(), EnableMouseCapture)?;
     let mut app = app::App::new(path, prefs, warning);
+    if let Some(n) = notice
+        && app.message.is_none()
+    {
+        app.message = Some((n, false));
+    }
     let res = (|| -> Result<()> {
         while !app.quit {
             terminal.draw(|f| ui::draw(f, &app))?;

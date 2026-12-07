@@ -600,6 +600,30 @@ pub fn default_config_path() -> PathBuf {
         .join("agenthome/projects.toml")
 }
 
+/// Default config files (`defaults/`), written on first run.
+const DEFAULTS: [(&str, &str); 3] = [
+    ("projects.toml", include_str!("../defaults/projects.toml")),
+    ("agents.toml", include_str!("../defaults/agents.toml")),
+    ("prompts.toml", include_str!("../defaults/prompts.toml")),
+];
+
+/// Writes the default config files next to `config` (a `projects.toml` path) that do not exist
+/// yet; existing files are never touched. Returns the names of the files it created.
+pub fn write_defaults(config: &Path) -> Result<Vec<&'static str>> {
+    let dir = parent(config);
+    let mut created = Vec::new();
+    for (name, text) in DEFAULTS {
+        let p = dir.join(name);
+        if p.exists() {
+            continue;
+        }
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        std::fs::write(&p, text).with_context(|| format!("cannot write {}", p.display()))?;
+        created.push(name);
+    }
+    Ok(created)
+}
+
 /// The types file: next to `projects.toml`.
 pub fn types_path(config: &Path) -> PathBuf {
     parent(config).join("agents.toml")
@@ -669,6 +693,26 @@ mod tests {
         super::write(&f, "[[prompt]]\nname = \"a\"\n");
         assert!(super::load_prompts(&f).is_err());
         std::fs::remove_file(&f).unwrap();
+    }
+
+    #[test]
+    fn defaults_load_and_never_overwrite() {
+        let base = std::env::temp_dir().join(format!("agenthome-defaults-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cfg_path = base.join("cfg/projects.toml");
+        super::write(&base.join("cfg/prompts.toml"), "# mine\n");
+        let created = super::write_defaults(&cfg_path).unwrap();
+        assert_eq!(created, ["projects.toml", "agents.toml"]);
+        assert_eq!(std::fs::read_to_string(base.join("cfg/prompts.toml")).unwrap(), "# mine\n");
+        assert!(super::write_defaults(&cfg_path).unwrap().is_empty());
+
+        let cfg = super::Config::load_with(&cfg_path, &base.join("state/agents.json")).unwrap();
+        assert!(cfg.projects.is_empty());
+        assert!(cfg.types.iter().any(|t| t.name == "orchestrator" && t.mcp == ["agenthome"]));
+        let p = base.join("p.toml");
+        super::write(&p, super::DEFAULTS[2].1);
+        assert!(super::load_prompts(&p).unwrap().len() > 3);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     use super::*;

@@ -1,0 +1,38 @@
+# Predefined prompts: `B` in the TUI types one into the selected running agent.
+# Generated on first run; edit freely (`C` in the TUI).
+
+[[prompt]]
+name = "continue"
+text = "Continue where you left off."
+
+[[prompt]]
+name = "status"
+text = "Summarize briefly: what is done, what is left, and anything blocking you."
+
+[[prompt]]
+name = "test"
+text = "Run the full test suite and fix any failures."
+
+[[prompt]]
+name = "review"
+text = "Review your changes and fix any problems."
+
+[[prompt]]
+name = "simplify"
+text = "Look at your changes again: remove anything unneeded and simplify what is left, without changing behaviour."
+
+[[prompt]]
+name = "commit"
+text = 'Commit your changes. Use the Conventional Commits format: `<type>(<optional scope>): <summary>`, type is one of feat, fix, refactor, perf, test, docs, style, build, ci, chore; summary in English, imperative mood, lower case, no trailing period, max 72 characters; add a short body (after a blank line) explaining what changed and why if it is not obvious. Run git status and git diff first, stage only the files that belong to this change (never secrets, .env files or build output), and split unrelated changes into separate commits. Do not push.'
+
+[[prompt]]
+name = "commit-push"
+text = 'Commit your changes. Use the Conventional Commits format: `<type>(<optional scope>): <summary>`, type is one of feat, fix, refactor, perf, test, docs, style, build, ci, chore; summary in English, imperative mood, lower case, no trailing period, max 72 characters; add a short body (after a blank line) explaining what changed and why if it is not obvious. Run git status and git diff first, stage only the files that belong to this change (never secrets, .env files or build output), and split unrelated changes into separate commits. Then push the current branch to its remote (set the upstream with `git push -u origin <branch>` if it has none). Never force-push. If the push is rejected, stop and report why instead of rebasing or merging.'
+
+[[prompt]]
+name = "plan"
+text = "Before changing anything, write a short step-by-step plan and wait for my approval."
+
+[[prompt]]
+name = "explain"
+text = "Explain what you changed and why, file by file, in a few lines each."
