@@ -245,6 +245,8 @@ pub struct App {
     pub path_hints: Vec<String>,
     pub selected: usize,
     pub running: HashSet<String>,
+    /// RSS (KiB) per tmux session, from the last refresh.
+    pub mem: HashMap<String, u64>,
     pub message: Option<(String, bool)>, // (text, is_error)
     /// Id of the instance to stop (`p/r/dev` or `p/r/dev~2`), awaiting confirmation.
     pub confirm_stop: Option<String>,
@@ -395,6 +397,7 @@ impl App {
             path_hints: Vec::new(),
             selected: 0,
             running: HashSet::new(),
+            mem: HashMap::new(),
             message: None,
             confirm_stop: None,
             confirm_fresh: None,
@@ -634,6 +637,12 @@ impl App {
         }
     }
 
+    /// Memory (RSS, KiB) of the instance's tmux session; `None` if not running.
+    pub fn mem(&self, agent: &Agent, n: u32) -> Option<u64> {
+        let s = self.config.as_ref()?.instance_session(agent, n);
+        self.mem.get(&s).copied()
+    }
+
     /// State of all instances of the agent (1st + additional).
     pub fn states(&self, agent: &Agent) -> Vec<launch::State> {
         let extra = match &self.config {
@@ -815,6 +824,7 @@ impl App {
             }
         }
         self.running = tmux::sessions();
+        self.mem = tmux::session_mem();
         launch::clear_interrupts();
         self.refresh_git();
         self.last_refresh = Instant::now();

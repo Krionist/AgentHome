@@ -2,7 +2,7 @@
 
 use crate::prefs::OpenMode;
 use anyhow::{Context, Result, bail};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -286,9 +286,71 @@ pub fn attach_blocking(session: &str) -> Result<()> {
     Ok(())
 }
 
+/// Memory (RSS, KiB) of each session: all its panes' process trees (agent, MCP servers, builds).
+pub fn session_mem() -> HashMap<String, u64> {
+    let Ok(out) = run(&["list-panes", "-a", "-F", "#{session_name} #{pane_pid}"]) else {
+        return HashMap::new();
+    };
+    let procs = read_procs();
+    let mut m = HashMap::new();
+    for (s, pid) in out
+        .lines()
+        .filter_map(|l| l.rsplit_once(' '))
+        .filter_map(|(s, p)| Some((s, p.parse().ok()?)))
+    {
+        *m.entry(s.to_string()).or_default() += tree_rss(&procs, pid);
+    }
+    m
+}
+
+/// pid -> (ppid, RSS KiB) of every process, from `/proc/<pid>/stat`.
+fn read_procs() -> HashMap<u32, (u32, u64)> {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return HashMap::new();
+    };
+    dir.flatten()
+        .filter_map(|e| {
+            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(e.path().join("stat")).ok()?;
+            // After the `(comm)`: state ppid ... rss is the 22nd field (in pages).
+            let f: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+            // ponytail: assumes 4 KiB pages (x86_64, most arm64); read sysconf if others matter.
+            Some((
+                pid,
+                (f.get(1)?.parse().ok()?, f.get(21)?.parse::<u64>().ok()? * 4),
+            ))
+        })
+        .collect()
+}
+
+/// RSS sum of `root` and all its descendants.
+fn tree_rss(procs: &HashMap<u32, (u32, u64)>, root: u32) -> u64 {
+    let mut sum = 0;
+    let mut todo = vec![root];
+    while let Some(p) = todo.pop() {
+        sum += procs.get(&p).map_or(0, |v| v.1);
+        todo.extend(procs.iter().filter(|(_, v)| v.0 == p).map(|(k, _)| *k));
+    }
+    sum
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_rss_sums_descendants_only() {
+        let procs = HashMap::from([
+            (1, (0, 5)),
+            (10, (1, 100)),
+            (11, (10, 20)),
+            (12, (10, 3)),
+            (20, (1, 999)),
+        ]);
+        assert_eq!(tree_rss(&procs, 10), 123);
+        assert_eq!(tree_rss(&procs, 42), 0);
+        assert!(read_procs().contains_key(&std::process::id()));
+    }
 
     #[test]
     fn send_line_builds_literal_then_enter() {

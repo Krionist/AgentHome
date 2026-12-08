@@ -267,6 +267,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                     Constraint::Length(6),
                     Constraint::Length(9),
                     Constraint::Length(12),
+                    Constraint::Length(8),
                 ],
             )
             .block(b)
@@ -1506,7 +1507,19 @@ fn agent_row<'a>(app: &App, a: &Agent, n: u32, indent: &str) -> Row<'a> {
         mcp,
         skills,
         state_cell(st, is_resumable(a, n, st), app.frame()),
+        Span::raw(app.mem(a, n).map_or(String::new(), mem_label))
+            .dark_gray()
+            .into_right_aligned_line()
+            .into(),
     ])
+}
+
+/// `512M`, `1.3G` (from KiB).
+fn mem_label(kib: u64) -> String {
+    match kib / 1024 {
+        m if m >= 1024 => format!("{:.1}G", m as f64 / 1024.0),
+        m => format!("{m}M"),
+    }
 }
 
 /// `label` followed by the git badges: `●N` uncommitted, `↑N` to push, `↓N` to pull (zeros hidden).
@@ -1800,6 +1813,12 @@ fn mark(s: State, frame: u64) -> Span<'static> {
 mod tests {
     /// `Cell::default()` has `column_span: 0` in ratatui 0.30 and is skipped, shifting the cells
     /// left (the mark and indent fell into the 1-wide first column). Task rows must keep their columns.
+    #[test]
+    fn mem_label_megs_and_gigs() {
+        assert_eq!(mem_label(300 * 1024), "300M");
+        assert_eq!(mem_label(1536 * 1024), "1.5G");
+    }
+
     #[test]
     fn task_row_keeps_its_columns() {
         let mut app = crate::app::App::blank(
