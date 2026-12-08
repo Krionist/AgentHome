@@ -9,13 +9,13 @@ role, MCP servers, skills and working directory, and runs in its own tmux sessio
 ~/.config/agenthome/projects.toml     [settings], [[project]]
   └─ <project>.toml                   optional `path`, [[repo]] list (name + path)
 ~/.config/agenthome/agents.toml       [[type]] agent types, [mcp.*], [skills]
-~/.config/agenthome/prompts.toml      optional `[[prompt]]` name + text, predefined prompts (`B` in the TUI)
+~/.config/agenthome/prompts.toml      optional `[[prompt]]` name + text, predefined prompts (`p` on an agent in the TUI)
 ~/.local/state/agenthome/agents.json  created agents (type + project [+ repo] + name), managed by the program
 ```
 
 Create an agent in the TUI (`a` on a repo: type, name, first prompt like `claude "prompt"`; the prompt may be empty), or from the CLI:
 `agenthome add shop/backend --type dev [--name x]`; delete: `d` / `agenthome rm shop/backend/dev`.
-`E` opens `agents.toml` in the editor (press `R` after saving).
+`E` opens `agents.toml` in the editor (press `Ctrl+R` after saving).
 
 **Project-level agents** belong to a project, not to a repo (e.g. a coordinator or reviewer across repos).
 Create one with `a` on the `Project agents` header (or on a project-level agent) in the TUI, or `agenthome add shop --type dev`;
@@ -68,9 +68,9 @@ agenthome channel post shop/be "hi @dev"   # post as `user` (@dev is woken or st
 agenthome --config <projects.toml> ...  # another config
 ```
 
-TUI keys: `j`/`k` or arrows move, `P` picks the project (in the picker `a` adds a project, `r` a repo to the selected project: directory, then name, defaulting to the folder name; a new project gets its project file at `projects/<name>.toml` next to `projects.toml`, with `path` set to the directory; repos are written with absolute paths; `N` adds a repo to the current project directly, starting from the project's directory), `Tab`/`Shift+Tab` jump between the sections (Project agents, Repos, Tasks), `h`/`l` (←/→) collapse/expand (`Space` toggles), `Enter` on the
+TUI keys: `j`/`k` or arrows move, `P` picks the project (in the picker `a` adds a project, `r` a repo to the selected project: directory, then name, defaulting to the folder name; a new project gets its project file at `projects/<name>.toml` next to `projects.toml`, with `path` set to the directory; repos are written with absolute paths; `R` adds a repo to the current project directly, starting from the project's directory), `Tab`/`Shift+Tab` jump between the sections (Project agents, Repos, Tasks), `h`/`l` (←/→) collapse/expand (`Space` toggles), `Enter` on the
 `Project agents` header or a repo opens the editor (`[settings] editor` in `projects.toml`), on an agent attaches (starting it first if not running), `s` start, `x` stop (y/n), `n` new instance of the selected agent, `r` restart
-(re-reading the config; resumes the saved conversation), `F` fresh start (forget the saved conversation), `a` new agent for the project (on the `Project agents` header or a project-level agent) or the repo, `d` delete agent, or stop a running instance / forget a stopped one (y/n), `G` lazygit in the repo (opt-in, see Settings), `E` edit agents.toml, `C` config file menu, `B` predefined prompts popup (Enter types one into the selected running agent), `c` channel popup (see Channels), `R` reload config, `S` settings, `?` key help popup, `q` quit.
+(re-reading the config; resumes the saved conversation), `F` fresh start (forget the saved conversation), `a` new agent for the project (on the `Project agents` header or a project-level agent) or the repo, `d` delete agent, or stop a running instance / forget a stopped one (y/n), `G` lazygit in the repo (opt-in, see Settings), `E` edit agents.toml, `C` config file menu, `p` (on an agent) predefined prompts popup (Enter types one into the selected running agent), `c` channel popup (see Channels), `Ctrl+R` reload config, `S` settings, `?` key help popup, `q` quit.
 Each tab starts with a `Project agents` section header (working directory folder, running count of the project-level agents),
 followed by those agents, then a `Repos` header and the repos with their agents. The `Project agents` header cannot be
 collapsed; the `Repos` header is not selectable (navigation skips it).
@@ -225,7 +225,7 @@ Each project tab has a third section, `── Tasks ──`, below the project a
 A task has a title, an optional description and a status (todo / doing / review / merge / done). A top-level task can
 have subtasks (two levels at most). A task with subtasks shows `done/total` (only done subtasks count) and its
 status follows its subtasks (any doing: doing; else any in review: review; else all done: done; some done:
-doing); only leaf tasks are toggled. `g` on a parent assigns all its open, unassigned subtasks to the chosen agent (it starts with the first, the rest arrive via the hook).
+doing); only leaf tasks are toggled. `@` on a parent assigns all its open, unassigned subtasks to the chosen agent (it starts with the first, the rest arrive via the hook).
 Marks: `[ ]` todo, `[~]` doing, `[?]` review (magenta), `[M]` merge (blue), `[x]` done; the assignee is shown dimmed after the title, and an agent's row
 shows `#<id>` for its unfinished assigned task.
 
@@ -238,7 +238,7 @@ shows `#<id>` for its unfinished assigned task.
 | `b` | Send a task in review, merge or done back to its agent (doing again, see Review below) |
 | `o` | Open the task's Markdown result in the viewer (`Task #<id> has no result yet` if there is none) |
 | `h` / `l` | Collapse / expand the subtasks |
-| `g` | Assign to an agent |
+| `@` | Assign to an agent |
 | `d` | Delete with its subtasks (y/n) |
 | `A` | Archive a done top-level task (archived: restore it); on the Tasks header: archive all done tasks of the project |
 | `v` | Show / hide archived tasks |
@@ -387,7 +387,7 @@ restored with it (subtasks alone cannot: archive the parent). Archived tasks are
 `(N archived, v: show)`; with `v` they are listed dimmed, marked `▣` and with status `archived`. Archived tasks
 cannot be assigned and are never delivered to agents. Reopening a task of an archived group with `Space` (undone) unarchives the whole group (the other subtasks stay done). The flag is stored as `"archived": true` in `tasks.json`.
 
-**Assigning (`g`)** lists the project's agents (project-level and every repo's) and `+ New agent…`
+**Assigning (`@`)** lists the project's agents (project-level and every repo's) and `+ New agent…`
 (scope, type, name). The task becomes `doing` and its text (`Task #<id>: <title>`, description, parent, and a
 request to report the result) is the agent's first prompt:
 

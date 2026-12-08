@@ -421,7 +421,7 @@ pub fn assign(tasks: &mut [Task], id: u32, agent: &str, notified: bool, now: i64
     Ok(())
 }
 
-/// The leaf tasks `g` on `id` assigns: the task itself, or for a parent its open (not done, not
+/// The leaf tasks `@` on `id` assigns: the task itself, or for a parent its open (not done, not
 /// archived) unassigned subtasks. Errors if blocked or nothing is left to assign.
 pub fn assign_targets(tasks: &[Task], id: u32) -> Result<Vec<u32>> {
     let c = children(tasks, id);

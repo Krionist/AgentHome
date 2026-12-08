@@ -79,7 +79,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             Line::from(""),
             Line::from(err.as_str()),
             Line::from(""),
-            Line::from("Fix it, then press R to reload.".dark_gray()),
+            Line::from("Fix it, then press Ctrl+R to reload.".dark_gray()),
         ])
         .wrap(Wrap { trim: false })
         .block(block);
@@ -777,7 +777,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 "repo: open lazygit in its directory (off by default: enable in S)",
             ),
             (
-                "N",
+                "R",
                 "add a repo to the current project (directory, then name)",
             ),
             ("s", "start the agent"),
@@ -840,7 +840,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 "open the task's Markdown result in the viewer (S: set the viewer)",
             ),
             ("h / l", "task: collapse / expand its subtasks"),
-            ("g", "assign the task to an agent (starts it if stopped)"),
+            ("@", "assign the task to an agent (starts it if stopped)"),
             ("d", "delete the task with its subtasks (y/n)"),
             (
                 "A",
@@ -857,20 +857,20 @@ pub fn draw(f: &mut Frame, app: &App) {
             ),
             ("Esc", "clear the active filter (quits when there is none)"),
             ("Other", ""),
-            ("E", "edit agents.toml (then R)"),
+            ("E", "edit agents.toml (then Ctrl+R)"),
             (
                 "c",
                 "channel of the selected task, repo (or its agent) or project: members, messages; post as user, @name wakes or starts an agent",
             ),
             (
-                "B",
-                "predefined prompts (prompts.toml): Enter sends one to the selected running agent",
+                "p",
+                "agent: predefined prompts (prompts.toml): Enter sends one to the selected running agent",
             ),
             (
                 "C",
                 "config file menu: pick a toml to edit (j/k, Enter; reloads when saved)",
             ),
-            ("R", "reload the config"),
+            ("Ctrl+R", "reload the config"),
             (
                 "S",
                 "settings (config path, editor, viewer, diff, headroom, lazygit)",

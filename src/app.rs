@@ -790,6 +790,17 @@ impl App {
         }
     }
 
+    /// `p` on an agent row: the predefined prompts popup (prompts.toml).
+    fn open_prompts(&mut self) {
+        match config::load_prompts(&prompts_path(&self.config_path)) {
+            Ok(p) if p.is_empty() => {
+                self.info("No prompts: add [[prompt]] name/text in prompts.toml (C)")
+            }
+            Ok(p) => self.prompt_menu = Some((p, 0)),
+            Err(e) => self.message = Some((format!("{e:#}"), true)),
+        }
+    }
+
     /// True while the bottom agent pane is open; the UI shrinks to give it room.
     pub fn viewer_open(&self) -> bool {
         self.viewer.is_some()
@@ -1468,7 +1479,7 @@ impl App {
         self.deps_form = Some(f);
     }
 
-    /// `g`: opens the assign popup for a leaf task, or a parent (its open unassigned subtasks).
+    /// `@`: opens the assign popup for a leaf task, or a parent (its open unassigned subtasks).
     fn open_assign(&mut self, id: u32, fresh: bool) {
         let Some(c) = &self.config else { return };
         let Some(p) = c.projects.get(self.tab) else {
@@ -2597,7 +2608,7 @@ impl App {
             }
             KeyCode::Char('G') if matches!(node, Some(Node::Repo(..))) => self.open_lazygit(),
             // New repo in the current project; the directory defaults to the project's.
-            KeyCode::Char('N') => match self.config.as_ref().and_then(|c| c.projects.get(self.tab))
+            KeyCode::Char('R') => match self.config.as_ref().and_then(|c| c.projects.get(self.tab))
             {
                 Some(p) => {
                     self.project_form = Some(ProjectForm {
@@ -2610,7 +2621,7 @@ impl App {
                 }
                 None => self.message = Some(("No project yet: P, then a".into(), true)),
             },
-            KeyCode::Char('R') => {
+            KeyCode::Char('r') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.reload();
                 self.refresh();
             }
@@ -2728,6 +2739,14 @@ impl App {
             {
                 self.new_task(node);
             }
+            KeyCode::Char('p')
+                if !matches!(
+                    node,
+                    Some(Node::TasksHeader(_) | Node::DayGroup(..) | Node::Task(..))
+                ) =>
+            {
+                self.open_prompts()
+            }
             KeyCode::Char(c @ ('t' | 'm' | '>' | '<' | 'p')) => self.plan_key(node, c),
             KeyCode::Char('v')
                 if matches!(
@@ -2764,7 +2783,7 @@ impl App {
             }
             KeyCode::Char('/') => self.open_filter(),
             KeyCode::Char('D') => self.open_deps(node),
-            KeyCode::Char('g') => match node {
+            KeyCode::Char('@') => match node {
                 Some(Node::Task(_, id)) => self.open_assign(id, false),
                 _ => self.message = Some(("Select a task".into(), true)),
             },
@@ -2853,13 +2872,6 @@ impl App {
             }
             KeyCode::Char('C') => self.config_menu = Some(0),
             KeyCode::Char('c') => self.open_channel(),
-            KeyCode::Char('B') => match config::load_prompts(&prompts_path(&self.config_path)) {
-                Ok(p) if p.is_empty() => {
-                    self.info("No prompts: add [[prompt]] name/text in prompts.toml (C)")
-                }
-                Ok(p) => self.prompt_menu = Some((p, 0)),
-                Err(e) => self.message = Some((format!("{e:#}"), true)),
-            },
             KeyCode::Char('E') => {
                 let settings = self
                     .config
@@ -2871,7 +2883,7 @@ impl App {
                         self.pending_attach = Some(s);
                         self.refresh();
                     }
-                    Ok(None) => self.info("Editor started (after saving: R)"),
+                    Ok(None) => self.info("Editor started (after saving: Ctrl+R)"),
                     Err(e) => self.message = Some((format!("{e:#}"), true)),
                 }
             }
@@ -3063,8 +3075,8 @@ mod task_tests {
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Enter);
         assert!(app.project_form.is_none(), "{:?}", app.message);
-        // N in the main view: the directory starts at the project's, Esc closes without the picker.
-        press(&mut app, KeyCode::Char('N'));
+        // R in the main view: the directory starts at the project's, Esc closes without the picker.
+        press(&mut app, KeyCode::Char('R'));
         assert!(app.project_form.as_ref().unwrap().dir.ends_with("code/"));
         type_str(&mut app, "web");
         press(&mut app, KeyCode::Tab); // to the name, defaulting to the folder
@@ -3232,9 +3244,9 @@ mod task_tests {
         press(&mut app, KeyCode::Char(' '));
         assert_eq!(app.tasks[1].status, tasks::Status::Done);
         assert_eq!(tasks::load(&app.tasks_path).unwrap(), app.tasks);
-        // `g` on a parent with an open unassigned subtask: the popup opens.
+        // `@` on a parent with an open unassigned subtask: the popup opens.
         app.select(Node::Task(0, 1));
-        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('@'));
         assert_eq!(app.assigning.as_ref().unwrap().task, 1);
         press(&mut app, KeyCode::Esc);
         // `d` + y deletes the parent with its subtasks; n cancels.
@@ -3281,7 +3293,7 @@ mod task_tests {
         tasks::add(&mut t, "shop", "T", "", None).unwrap();
         app.tasks = t;
         app.select(Node::Task(0, 1));
-        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('@'));
         let a = app.assigning.as_ref().unwrap();
         assert!(a.agents.is_empty());
         assert_eq!(a.scopes, vec!["shop", "shop/be"]);
@@ -3310,7 +3322,7 @@ mod task_tests {
         tasks::add(&mut t, "shop", "S", "", Some(1)).unwrap();
         app.tasks = t;
         app.select(Node::Task(0, 1));
-        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('@'));
         assert_eq!(app.assigning.as_ref().unwrap().task, 1);
         assert_eq!(targets_label(1, &[2, 3]), "Tasks #2, #3 (subtasks of #1)");
         assert_eq!(targets_label(4, &[4]), "Task #4");
@@ -3345,8 +3357,8 @@ mod task_tests {
         assert_eq!(app.assigning.as_ref().unwrap().task, 2);
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.tasks[1].assignee, None);
-        // `g` still opens a non-fresh popup.
-        press(&mut app, KeyCode::Char('g'));
+        // `@` still opens a non-fresh popup.
+        press(&mut app, KeyCode::Char('@'));
         assert!(!app.assigning.as_ref().unwrap().fresh);
         std::fs::remove_dir_all(&base).unwrap();
     }
@@ -3721,13 +3733,13 @@ mod task_tests {
     #[test]
     fn prompt_menu_opens_from_prompts_toml_and_needs_a_running_agent() {
         let (mut app, base) = app("prompts");
-        press(&mut app, KeyCode::Char('B'));
+        press(&mut app, KeyCode::Char('p'));
         assert!(app.prompt_menu.is_none()); // no file: just a hint
         config::write(
             &base.join("prompts.toml"),
             "[[prompt]]\nname = \"a\"\ntext = \"x\"\n[[prompt]]\nname = \"b\"\ntext = \"y\"\n",
         );
-        press(&mut app, KeyCode::Char('B'));
+        press(&mut app, KeyCode::Char('p'));
         press(&mut app, KeyCode::Char('j'));
         assert_eq!(app.prompt_menu.as_ref().unwrap().1, 1);
         press(&mut app, KeyCode::Enter); // nothing running selected
@@ -3965,7 +3977,7 @@ mod task_tests {
         tasks::set_blocked_by(&mut app.tasks, b, vec![a]).unwrap();
         save(&app);
         app.select(Node::Task(0, b));
-        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('@'));
         assert!(app.assigning.is_none());
         assert_eq!(
             app.message.as_ref().unwrap(),
