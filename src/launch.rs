@@ -381,6 +381,19 @@ pub fn stop(cfg: &Config, agent: &Agent, n: u32) -> Result<()> {
     tmux::kill_session(&session)
 }
 
+/// Whether the instance waits for input and its status file (rewritten on every hook event) is at
+/// least `limit` old.
+pub fn idle_expired(
+    state: State,
+    last: Option<std::time::SystemTime>,
+    limit: std::time::Duration,
+) -> bool {
+    state.should_wake()
+        && last
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= limit)
+}
+
 /// Stops all running instances of the agent (the 1st and the ~N ones); not an error if none is running.
 pub fn stop_all(cfg: &Config, agent: &Agent) -> Result<()> {
     let extra = extra_instances(cfg, agent, &tmux::sessions());
@@ -1621,6 +1634,20 @@ rev = "skills/rev"
         );
         assert!(root.join("p/r/other/session.json").is_file());
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn idle_expired_only_when_waiting_long_enough() {
+        use std::time::{Duration, SystemTime};
+        let old = Some(SystemTime::now() - Duration::from_secs(3600));
+        let new = Some(SystemTime::now());
+        let lim = Duration::from_secs(1800);
+        assert!(idle_expired(State::Idle, old, lim));
+        assert!(idle_expired(State::Done, old, lim));
+        assert!(!idle_expired(State::Idle, new, lim));
+        assert!(!idle_expired(State::Working, old, lim));
+        assert!(!idle_expired(State::Blocked, old, lim));
+        assert!(!idle_expired(State::Idle, None, lim));
     }
 
     #[test]

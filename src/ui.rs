@@ -873,7 +873,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             ("Ctrl+R", "reload the config"),
             (
                 "S",
-                "settings (config path, editor, viewer, diff, headroom, lazygit)",
+                "settings (config path, editor, viewer, diff, headroom, lazygit, idle auto-stop)",
             ),
             ("?", "this help"),
             (
@@ -1152,6 +1152,14 @@ pub fn draw(f: &mut Frame, app: &App) {
                 "{} Lazygit (G on a repo)",
                 if app.prefs.lazygit { "[x]" } else { "[ ]" }
             )),
+            Line::from(format!(
+                "{} Stop idle agents (resumed on the next tag or task)",
+                if app.prefs.idle_stop { "[x]" } else { "[ ]" }
+            )),
+            Line::from(match (&m.editing, m.sel) {
+                (Some(t), 8) => format!("Idle minutes: {t}▏"),
+                _ => format!("Idle minutes: {}", app.prefs.idle_minutes()),
+            }),
         ];
         lines[m.sel] = std::mem::take(&mut lines[m.sel]).patch_style(hl);
         if m.sel == 0 {

@@ -78,6 +78,20 @@ pub struct Prefs {
     /// `G` on a repo opens lazygit there; off by default.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub lazygit: bool,
+    /// Stop agents idle for `idle_minutes` (resumed on the next tag or task); off by default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub idle_stop: bool,
+    /// Minutes before an idle agent is stopped; unset = `DEFAULT_IDLE_MINUTES`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_minutes: Option<u32>,
+}
+
+pub const DEFAULT_IDLE_MINUTES: u32 = 30;
+
+impl Prefs {
+    pub fn idle_minutes(&self) -> u32 {
+        self.idle_minutes.unwrap_or(DEFAULT_IDLE_MINUTES)
+    }
 }
 
 pub const HEADROOM_MISSING: &str = "headroom not found, starting plain claude";
@@ -224,6 +238,8 @@ mod tests {
             diff: Some("delta".into()),
             open_mode: Some(OpenMode::Window),
             lazygit: true,
+            idle_stop: true,
+            idle_minutes: Some(45),
         };
         p.save_to(&f).unwrap();
         assert_eq!(load_from(&f).unwrap(), p);

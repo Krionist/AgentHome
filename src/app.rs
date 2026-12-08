@@ -208,7 +208,7 @@ pub struct Assign {
 /// State of the settings popup.
 pub struct SettingsMenu {
     /// 0 = config file, 1 = Headroom, 2 = editor command, 3 = Markdown viewer, 4 = open mode,
-    /// 5 = diff command, 6 = lazygit.
+    /// 5 = diff command, 6 = lazygit, 7 = idle auto-stop, 8 = idle minutes.
     pub sel: usize,
     /// Text being typed for the config file, editor, viewer or diff row.
     pub editing: Option<String>,
@@ -831,6 +831,38 @@ impl App {
         self.viewer.is_some()
     }
 
+    /// Auto-stop (settings): stops running instances idle for longer than the limit, unless
+    /// someone is attached. The next tag or task starts them again with the saved session.
+    // ponytail: runs only while the TUI is open; move to a daemon if the TUI isn't always up.
+    fn stop_idle(&mut self) {
+        if !self.prefs.idle_stop {
+            return;
+        }
+        let Some(cfg) = &self.config else { return };
+        let limit = Duration::from_secs(u64::from(self.prefs.idle_minutes()) * 60);
+        let mut stopped = Vec::new();
+        for a in cfg.agents() {
+            let extra = launch::extra_instances(cfg, a, &self.running);
+            for n in std::iter::once(1).chain(extra) {
+                let session = cfg.instance_session(a, n);
+                if !self.running.contains(&session) {
+                    continue;
+                }
+                let st = launch::State::of(cfg, a, n, &self.running);
+                if launch::idle_expired(st, mtime(&launch::status_file(a, n)), limit)
+                    && !tmux::is_attached(&session)
+                    && launch::stop(cfg, a, n).is_ok()
+                {
+                    self.running.remove(&session);
+                    stopped.push(a.instance_id(n));
+                }
+            }
+        }
+        if !stopped.is_empty() {
+            self.info(format!("Stopped idle: {}", stopped.join(", ")));
+        }
+    }
+
     pub fn refresh(&mut self) {
         // agents.json changed outside (CLI, MCP): reload quietly, keeping tab and selection valid.
         if state_mtime() != self.state_mtime {
@@ -862,6 +894,7 @@ impl App {
         self.running = tmux::sessions();
         self.mem = tmux::session_mem();
         launch::clear_interrupts();
+        self.stop_idle();
         self.refresh_git();
         self.last_refresh = Instant::now();
         // The bottom pane may have been closed (e.g. the agent stopped); forget it.
@@ -2198,6 +2231,7 @@ impl App {
                         2 => self.set_editor(text.trim()),
                         3 => self.set_viewer(text.trim()),
                         5 => self.set_diff(text.trim()),
+                        8 => self.set_idle_minutes(text.trim()),
                         _ => self.set_config_path(text.trim()),
                     };
                     if let Err(e) = r {
@@ -2214,9 +2248,9 @@ impl App {
             KeyCode::Esc => return,
             KeyCode::Char('j' | 'k') | KeyCode::Down | KeyCode::Up => {
                 s.sel = if matches!(k.code, KeyCode::Char('j') | KeyCode::Down) {
-                    (s.sel + 1) % 7
+                    (s.sel + 1) % 9
                 } else {
-                    (s.sel + 6) % 7
+                    (s.sel + 8) % 9
                 }
             }
             KeyCode::Enter | KeyCode::Char(' ') if s.sel == 4 => self.cycle_open_mode(),
@@ -2233,12 +2267,26 @@ impl App {
                     }
                 }
             }
+            KeyCode::Enter | KeyCode::Char(' ') if s.sel == 7 => {
+                self.prefs.idle_stop = !self.prefs.idle_stop;
+                match self.prefs.save() {
+                    Ok(()) => self.info(format!(
+                        "Idle auto-stop {}",
+                        if self.prefs.idle_stop { "on" } else { "off" }
+                    )),
+                    Err(e) => {
+                        self.prefs.idle_stop = !self.prefs.idle_stop;
+                        self.message = Some((format!("{e:#}"), true));
+                    }
+                }
+            }
             KeyCode::Enter | KeyCode::Char(' ') if s.sel != 1 => {
                 if k.code == KeyCode::Enter {
                     s.editing = Some(match s.sel {
                         2 => self.prefs.editor.clone().unwrap_or_default(),
                         3 => self.prefs.viewer.clone().unwrap_or_default(),
                         5 => self.prefs.diff.clone().unwrap_or_default(),
+                        8 => self.prefs.idle_minutes().to_string(),
                         _ => self
                             .prefs
                             .config_path
@@ -2268,6 +2316,24 @@ impl App {
             _ => {}
         }
         self.settings = Some(s);
+    }
+
+    /// Saves the idle auto-stop limit in minutes (empty = default). Nothing changes on error.
+    fn set_idle_minutes(&mut self, input: &str) -> Result<()> {
+        let new = match input {
+            "" => None,
+            t => match t.parse::<u32>() {
+                Ok(m) if m > 0 => Some(m),
+                _ => anyhow::bail!("Idle minutes: a whole number above 0"),
+            },
+        };
+        let old = std::mem::replace(&mut self.prefs.idle_minutes, new);
+        if let Err(e) = self.prefs.save() {
+            self.prefs.idle_minutes = old;
+            return Err(e);
+        }
+        self.info(format!("Idle limit: {} min", self.prefs.idle_minutes()));
+        Ok(())
     }
 
     /// Validates and saves the editor command (empty = back to `projects.toml` / `nvim`). Nothing changes on error.
@@ -3842,7 +3908,9 @@ mod task_tests {
         assert!(!err && m.contains("off"), "{m}");
         assert!(app.pending_attach.is_none());
         press(&mut app, KeyCode::Char('S'));
-        press(&mut app, KeyCode::Char('k')); // wraps to the last row: lazygit
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Char('k')); // wraps to the last row, then up to lazygit
+        }
         assert_eq!(app.settings.as_ref().unwrap().sel, 6);
         press(&mut app, KeyCode::Enter);
         assert!(app.prefs.lazygit);
@@ -3859,7 +3927,7 @@ mod task_tests {
         config::STATE_DIR_OVERRIDE.with(|o| *o.borrow_mut() = Some(base.join("state")));
         assert_eq!(app.open_mode(), OpenMode::Popup, "default");
         press(&mut app, KeyCode::Char('S'));
-        for _ in 0..3 {
+        for _ in 0..5 {
             press(&mut app, KeyCode::Char('k')); // wraps to the last row, then up to open mode
         }
         assert_eq!(app.settings.as_ref().unwrap().sel, 4);
@@ -3927,11 +3995,11 @@ mod task_tests {
             press(&mut app, KeyCode::Char('j'));
         }
         assert_eq!(app.settings.as_ref().unwrap().sel, 3);
-        for _ in 0..4 {
-            press(&mut app, KeyCode::Char('j')); // 4, 5, 6, wraps to the first row
+        for _ in 0..6 {
+            press(&mut app, KeyCode::Char('j')); // 4..8, wraps to the first row
         }
         assert_eq!(app.settings.as_ref().unwrap().sel, 0);
-        for _ in 0..4 {
+        for _ in 0..6 {
             press(&mut app, KeyCode::Char('k')); // and back to the viewer
         }
         press(&mut app, KeyCode::Enter);
@@ -4316,8 +4384,9 @@ mod task_tests {
     fn settings_diff_row_validates() {
         let (mut app, base) = app("diff-setting");
         press(&mut app, KeyCode::Char('S'));
-        press(&mut app, KeyCode::Char('k')); // wraps to the last row: lazygit
-        press(&mut app, KeyCode::Char('k')); // the diff command
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Char('k')); // wraps to the last row, then up to the diff command
+        }
         assert_eq!(app.settings.as_ref().unwrap().sel, 5);
         press(&mut app, KeyCode::Enter);
         type_str(&mut app, "no-such-differ-xyz");
@@ -4325,6 +4394,36 @@ mod task_tests {
         let (m, err) = app.message.clone().unwrap();
         assert!(err && m.contains("diff command not found"), "{m}");
         assert_eq!(app.prefs.diff, None);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn settings_idle_stop_toggles_and_minutes_validate() {
+        let (mut app, base) = app("idle-setting");
+        config::STATE_DIR_OVERRIDE.with(|o| *o.borrow_mut() = Some(base.join("state")));
+        press(&mut app, KeyCode::Char('S'));
+        press(&mut app, KeyCode::Char('k')); // wraps to the last row: idle minutes
+        assert_eq!(app.settings.as_ref().unwrap().sel, 8);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.settings.as_ref().unwrap().editing.as_deref(),
+            Some("30")
+        );
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Backspace);
+        type_str(&mut app, "0");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.message.clone().unwrap().1, "0 is rejected");
+        assert_eq!(app.prefs.idle_minutes, None);
+        press(&mut app, KeyCode::Backspace);
+        type_str(&mut app, "45");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(prefs::load().unwrap().idle_minutes, Some(45), "saved");
+        press(&mut app, KeyCode::Char('k')); // the on/off row
+        press(&mut app, KeyCode::Char(' '));
+        assert!(app.prefs.idle_stop && prefs::load().unwrap().idle_stop);
+        press(&mut app, KeyCode::Char(' '));
+        assert!(!app.prefs.idle_stop);
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

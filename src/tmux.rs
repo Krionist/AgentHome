@@ -62,6 +62,19 @@ pub fn sessions() -> HashSet<String> {
         .unwrap_or_default()
 }
 
+/// Whether a client is attached to the session (someone is looking at it).
+pub fn is_attached(session: &str) -> bool {
+    let target = format!("{}:", exact(session));
+    run(&[
+        "display-message",
+        "-p",
+        "-t",
+        &target,
+        "#{session_attached}",
+    ])
+    .is_ok_and(|s| s.trim() != "0")
+}
+
 pub fn has_session(session: &str) -> bool {
     run(&["has-session", "-t", &exact(session)]).is_ok()
 }

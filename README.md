@@ -130,6 +130,9 @@ commits to pull. Zeros are hidden. AgentHome never fetches, so `↓` is only as 
 - **Lazygit**: off by default. When on, `G` on a repo opens `lazygit` in the repo's directory, in the open mode
   (own tmux session `<prefix>-<project>-<repo>-git`, ends with lazygit). Off or `lazygit` not on `PATH`: a message
   explains it. Enter/Space toggles; stored as `lazygit` in `prefs.json` (left out when off).
+- **Stop idle agents**: off by default. When on, the TUI stops a running agent instance (its tmux session) that has
+  been idle or done for longer than **Idle minutes** (default 30) and has no attached client; the next tag or task
+  starts it again with `--resume`. Works only while the TUI runs. Stored as `idle_stop` / `idle_minutes` in `prefs.json`.
 
 Headroom applies to agents started afterwards; running agents are not touched.
 
