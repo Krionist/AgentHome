@@ -834,6 +834,20 @@ pub fn hook(file: &Path) {
     {
         println!("{out}");
     }
+    // Stopped with a task still open: block the stop once (`stop_hook_active` is set on the retry).
+    if event == "Stop"
+        && v["stop_hook_active"] != true
+        && let Some(id) = agent_id_of(file)
+        && let Some(r) = stop_block(&id)
+    {
+        println!("{r}");
+    }
+}
+
+fn stop_block(id: &str) -> Option<String> {
+    let all = crate::tasks::load(&crate::tasks::default_path()).ok()?;
+    let reason = crate::tasks::stop_reminder(&all, id)?;
+    Some(json!({"decision": "block", "reason": reason}).to_string())
 }
 
 /// The hook's one JSON output: undelivered tasks (`UserPromptSubmit`/`PostToolUse`, 1st instance) and
@@ -1104,6 +1118,16 @@ rev = "skills/rev"
         );
         // Both delivered: nothing more.
         assert!(hook_context("shop/dev", "UserPromptSubmit").is_none());
+        // Delivered task still doing: Stop is blocked with a reminder; not for other agents.
+        let j: serde_json::Value = serde_json::from_str(&stop_block("shop/dev").unwrap()).unwrap();
+        assert_eq!(j["decision"], "block");
+        assert!(
+            j["reason"]
+                .as_str()
+                .unwrap()
+                .contains("agenthome task result 1")
+        );
+        assert!(stop_block("shop/pm").is_none());
         fs::remove_dir_all(&base).unwrap();
     }
 

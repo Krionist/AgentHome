@@ -1375,6 +1375,34 @@ pub fn deliver(path: &Path, agent_id: &str) -> Option<String> {
     Some(out)
 }
 
+/// Stop-hook reminder: the agent's delivered tasks still `doing` (no result submitted, or an
+/// approved merge not finished). `None`: nothing open.
+pub fn stop_reminder(tasks: &[Task], agent_id: &str) -> Option<String> {
+    if agent_id.contains('~') {
+        return None;
+    }
+    let lines: Vec<String> = tasks
+        .iter()
+        .filter(|t| {
+            t.assignee.as_deref() == Some(agent_id)
+                && t.notified
+                && t.status == Status::Doing
+                && !t.archived
+        })
+        .map(|t| if t.merging {
+            format!("Task #{id} is approved for merge but not done: finish the merge, then run `agenthome task done {id}`.", id = t.id)
+        } else {
+            format!("Task #{id} ({}) is still doing: if you have finished it, submit your result with `agenthome task result {id} <<'EOF' ... EOF`.", t.title, id = t.id)
+        })
+        .collect();
+    (!lines.is_empty()).then(|| {
+        format!(
+            "AgentHome: {}\nIf you are not finished (e.g. waiting for the user's answer), just stop again.",
+            lines.join("\n")
+        )
+    })
+}
+
 /// `agenthome task show <id>`: the task text an agent gets, the time line and the result file.
 pub fn cli_show(path: &Path, results: &Path, id: u32, now: i64) -> Result<String> {
     let v = load(path)?;
