@@ -99,14 +99,14 @@ pub fn inside_tmux() -> bool {
     std::env::var_os("TMUX").is_some_and(|v| !v.is_empty())
 }
 
-/// Bottom view: a pane opened below `pane`, running a nested client attached to the session.
-/// Focus stays on the calling pane. Returns the new pane's id.
-// ponytail: fixed 60% height; can move to settings if needed.
-pub fn open_viewer(pane: &str, session: &str) -> Result<String> {
+/// Split view: a pane opened below `pane` (or right of it with `side`), running a nested client
+/// attached to the session. Focus stays on the calling pane. Returns the new pane's id.
+// ponytail: fixed 60% size; can move to settings if needed.
+pub fn open_viewer(pane: &str, session: &str, side: bool) -> Result<String> {
     let target = exact(session);
     let out = run(&[
         "split-window",
-        "-v",
+        if side { "-h" } else { "-v" },
         "-d",
         "-l",
         "60%",
@@ -241,7 +241,7 @@ pub fn open_session(
                 prefix_key()
             )))
         }
-        OpenMode::Pane => bail!("the pane mode is handled by the app"),
+        OpenMode::Pane | OpenMode::Side => bail!("split modes are handled by the app"),
     }
 }
 

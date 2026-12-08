@@ -12,8 +12,9 @@ use crossterm::event::{
 };
 use ratatui::layout::Rect;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 const REFRESH: Duration = Duration::from_secs(2);
@@ -294,6 +295,10 @@ pub struct App {
     /// The bottom view pane (inside tmux), if open.
     viewer: Option<String>,
     last_refresh: Instant,
+    /// Git status per project dir / repo path, filled in the background by `refresh`.
+    pub git: Arc<Mutex<HashMap<PathBuf, worktree::GitStat>>>,
+    git_at: Option<Instant>,
+    git_busy: Arc<std::sync::atomic::AtomicBool>,
     started: Instant,
     /// Modification time of `agents.json` at the last load (None: missing file).
     state_mtime: Option<SystemTime>,
@@ -417,6 +422,9 @@ impl App {
             pending_edit: false,
             viewer: None,
             last_refresh: Instant::now(),
+            git: Arc::default(),
+            git_at: None,
+            git_busy: Arc::default(),
             started: Instant::now(),
             state_mtime: None,
             files_stamp: None,
@@ -732,7 +740,7 @@ impl App {
     /// A popup blocks until it is closed.
     pub fn show(&mut self, session: &str, focus: bool) -> Result<()> {
         let mode = self.open_mode();
-        if mode != OpenMode::Pane {
+        if !mode.is_split() {
             let own = tmux::own_pane().ok_or_else(|| anyhow!("TMUX_PANE not set"))?;
             if let Some(m) = tmux::open_session(mode, &own, session, session)? {
                 self.info(m);
@@ -746,7 +754,7 @@ impl App {
             }
             None => {
                 let own = tmux::own_pane().ok_or_else(|| anyhow!("TMUX_PANE not set"))?;
-                tmux::open_viewer(&own, session)?
+                tmux::open_viewer(&own, session, mode == OpenMode::Side)?
             }
         };
         if focus {
@@ -758,7 +766,7 @@ impl App {
 
     /// If the bottom view is open, switches to the selected running agent (without focus).
     fn follow(&mut self) {
-        if self.viewer.is_none() || self.open_mode() != OpenMode::Pane {
+        if self.viewer.is_none() || !self.open_mode().is_split() {
             return;
         }
         let Some(s) = self
@@ -808,6 +816,7 @@ impl App {
         }
         self.running = tmux::sessions();
         launch::clear_interrupts();
+        self.refresh_git();
         self.last_refresh = Instant::now();
         // The bottom pane may have been closed (e.g. the agent stopped); forget it.
         if self.viewer.as_ref().is_some_and(|p| !tmux::pane_alive(p)) {
@@ -2230,7 +2239,47 @@ impl App {
         Ok(())
     }
 
-    /// Switches to the next open mode (saved, applies at once). Leaving pane mode closes the bottom pane.
+    /// Re-reads the git status of every project dir and repo (at most every 10 s) on a background
+    /// thread, so a slow repo never blocks the UI.
+    fn refresh_git(&mut self) {
+        use std::sync::atomic::Ordering;
+        if self
+            .git_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+            || self.git_busy.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        self.git_at = Some(Instant::now());
+        let dirs: Vec<PathBuf> = self
+            .config
+            .iter()
+            .flat_map(|c| &c.projects)
+            .flat_map(|p| {
+                std::iter::once(p.dir.clone()).chain(p.repos.iter().map(|r| r.path.clone()))
+            })
+            .collect();
+        let (map, busy) = (self.git.clone(), self.git_busy.clone());
+        std::thread::spawn(move || {
+            let new: HashMap<_, _> = dirs
+                .into_iter()
+                .filter_map(|d| worktree::git_stat(&d).map(|s| (d, s)))
+                .collect();
+            *map.lock().unwrap_or_else(|e| e.into_inner()) = new;
+            busy.store(false, Ordering::Release);
+        });
+    }
+
+    /// Git status of `dir` from the last background refresh.
+    pub fn git_stat(&self, dir: &std::path::Path) -> Option<worktree::GitStat> {
+        self.git
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(dir)
+            .copied()
+    }
+
+    /// Switches to the next open mode (saved, applies at once). Closes an open split pane.
     fn cycle_open_mode(&mut self) {
         let old = self.prefs.open_mode;
         let new = self.open_mode().next();
@@ -2240,9 +2289,8 @@ impl App {
             self.message = Some((format!("{e:#}"), true));
             return;
         }
-        if new != OpenMode::Pane
-            && let Some(p) = self.viewer.take()
-        {
+        // The split's direction changes with the mode, so any other mode closes it.
+        if let Some(p) = self.viewer.take() {
             let _ = tmux::kill_pane(&p);
         }
         self.info(format!("Open mode: {}", new.name()));
@@ -2793,8 +2841,8 @@ impl App {
                     editing: None,
                 });
             }
-            KeyCode::Char('c') => self.open_channel(),
             KeyCode::Char('C') => self.config_menu = Some(0),
+            KeyCode::Char('c') => self.open_channel(),
             KeyCode::Char('B') => match config::load_prompts(&prompts_path(&self.config_path)) {
                 Ok(p) if p.is_empty() => {
                     self.info("No prompts: add [[prompt]] name/text in prompts.toml (C)")
@@ -3677,6 +3725,7 @@ mod task_tests {
         assert!(app.prompt_menu.is_none());
         std::fs::remove_dir_all(&base).unwrap();
     }
+
     #[test]
     fn channel_popup_follows_the_selection_and_posts_as_user() {
         let (mut app, base) = app("chanview");
@@ -3747,11 +3796,13 @@ mod task_tests {
         assert!(app.settings.as_ref().unwrap().editing.is_none());
         let saved = prefs::load_from(&base.join("state/prefs.json")).unwrap();
         assert_eq!(saved.open_mode, Some(OpenMode::Pane));
-        // Leaving pane mode forgets the bottom pane.
+        // Changing the mode forgets the split pane.
         app.viewer = Some("%9".into());
         press(&mut app, KeyCode::Enter);
-        assert_eq!(app.open_mode(), OpenMode::Popup);
+        assert_eq!(app.open_mode(), OpenMode::Side);
         assert!(!app.viewer_open());
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.open_mode(), OpenMode::Popup);
         config::STATE_DIR_OVERRIDE.with(|o| *o.borrow_mut() = None);
         std::fs::remove_dir_all(&base).unwrap();
     }

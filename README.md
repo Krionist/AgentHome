@@ -89,6 +89,7 @@ Attaching (inside tmux, by the **Open mode** setting, `S`; default `popup`). The
   within the same pane; with the pane open, `j`/`k` follows the selected running agent (focus stays in the TUI).
   Switch focus: `prefix ↑/↓`. While the pane is open, the TUI hides the details panel and key help to save space.
   Stopping the agent closes the pane.
+- **side:** like pane, but the pane opens right of the TUI (60% width). Switch focus: `prefix ←/→`.
 - **outside tmux:** the TUI suspends itself and returns after `prefix d` (detach); the mode does not matter.
 
 ## Theme
@@ -96,6 +97,12 @@ Attaching (inside tmux, by the **Open mode** setting, `S`; default `popup`). The
 On Omarchy the TUI takes its colors from the current theme
 (`$XDG_STATE_HOME/omarchy/current/theme/colors.toml`, default `~/.local/state/...`) and follows theme
 switches live. Missing keys, or no Omarchy, fall back to the built-in dark palette.
+
+## Git status
+
+Project and repo rows show the git state of their directory next to the folder name, refreshed every
+10 s in the background: `●N` uncommitted paths (changed, staged or untracked), `↑N` commits to push, `↓N`
+commits to pull. Zeros are hidden. AgentHome never fetches, so `↓` is only as fresh as your last fetch.
 
 ## Settings
 
@@ -117,9 +124,9 @@ switches live. Missing keys, or no Omarchy, fall back to the built-in dark palet
 - **Diff command**: shows a worktree task's diff (`w` on a task). Empty = `git diff` in a pager. `{base}` / `{branch}`
   placeholders, else `base...branch` is appended; same validation as the editor command; applies immediately; stored as
   `diff` in `prefs.json` (left out when unset). See Worktrees below.
-- **Open mode**: `popup` (default), `window` or `pane`, see Attaching above. Enter/Space cycles
-  popup, window, pane; applies immediately; stored as `open_mode` in `prefs.json` (left out when unset).
-  Leaving `pane` closes the bottom pane.
+- **Open mode**: `popup` (default), `window`, `pane` or `side`, see Attaching above. Enter/Space cycles
+  popup, window, pane, side; applies immediately; stored as `open_mode` in `prefs.json` (left out when unset).
+  Changing the mode closes an open split pane.
 - **Lazygit**: off by default. When on, `G` on a repo opens `lazygit` in the repo's directory, in the open mode
   (own tmux session `<prefix>-<project>-<repo>-git`, ends with lazygit). Off or `lazygit` not on `PATH`: a message
   explains it. Enter/Space toggles; stored as `lazygit` in `prefs.json` (left out when off).

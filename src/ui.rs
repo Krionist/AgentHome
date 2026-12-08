@@ -6,6 +6,7 @@ use crate::launch::{self, State};
 use crate::prefs;
 use crate::tasks::{self, DayGroup, Priority, Status, Task};
 use crate::theme;
+use crate::worktree;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -126,14 +127,14 @@ pub fn draw(f: &mut Frame, app: &App) {
                     } else {
                         dir
                     };
-                    Row::new(vec![
-                        group_mark(p.error.is_some(), &agents),
-                        Span::raw("  Project agents").dark_gray().bold(),
-                        Span::raw(info).dark_gray(),
-                        Span::raw(""),
-                        Span::raw(""),
-                        Span::raw(""),
-                        Span::raw(format!("{run} running")),
+                    Row::new::<Vec<Cell>>(vec![
+                        group_mark(p.error.is_some(), &agents).into(),
+                        Span::raw("  Project agents").dark_gray().bold().into(),
+                        with_git(Span::raw(info).dark_gray(), app.git_stat(&p.dir)).into(),
+                        "".into(),
+                        "".into(),
+                        "".into(),
+                        format!("{run} running").into(),
                     ])
                 }
                 Node::ReposHeader(_) => {
@@ -147,19 +148,20 @@ pub fn draw(f: &mut Frame, app: &App) {
                     let r = &c.projects[pi].repos[ri];
                     let agents: Vec<&Agent> = r.agents.iter().collect();
                     let run = running(app, &agents);
-                    Row::new(vec![
-                        group_mark(r.error.is_some(), &agents),
-                        Span::raw(format!("  {}{}", arrow(&r.id), r.name)),
-                        Span::raw(
-                            r.path
-                                .file_name()
-                                .map_or_else(String::new, |f| f.to_string_lossy().into_owned()),
-                        )
-                        .dark_gray(),
-                        Span::raw(""),
-                        Span::raw(""),
-                        Span::raw(""),
-                        Span::raw(format!("{run} running")),
+                    let dir = Span::raw(
+                        r.path
+                            .file_name()
+                            .map_or_else(String::new, |f| f.to_string_lossy().into_owned()),
+                    )
+                    .dark_gray();
+                    Row::new::<Vec<Cell>>(vec![
+                        group_mark(r.error.is_some(), &agents).into(),
+                        Span::raw(format!("  {}{}", arrow(&r.id), r.name)).into(),
+                        with_git(dir, app.git_stat(&r.path)).into(),
+                        "".into(),
+                        "".into(),
+                        "".into(),
+                        format!("{run} running").into(),
                     ])
                 }
                 Node::TasksHeader(pi) => {
@@ -1184,6 +1186,7 @@ pub fn tmux_help(mode: prefs::OpenMode) -> &'static str {
         prefs::OpenMode::Popup => "prefix d closes the popup (back to the TUI)",
         prefs::OpenMode::Window => "prefix n/p/w switch windows (back to the TUI)",
         prefs::OpenMode::Pane => "prefix ↑/↓ moves focus between the TUI and the agent pane",
+        prefs::OpenMode::Side => "prefix ←/→ moves focus between the TUI and the agent pane",
     }
 }
 
@@ -1504,6 +1507,24 @@ fn agent_row<'a>(app: &App, a: &Agent, n: u32, indent: &str) -> Row<'a> {
         skills,
         state_cell(st, is_resumable(a, n, st), app.frame()),
     ])
+}
+
+/// `label` followed by the git badges: `●N` uncommitted, `↑N` to push, `↓N` to pull (zeros hidden).
+fn with_git(label: Span<'static>, st: Option<worktree::GitStat>) -> Line<'static> {
+    let mut spans = vec![label];
+    let p = theme::pal();
+    if let Some(st) = st {
+        for (n, icon, color) in [
+            (st.dirty, "●", p.doing),
+            (st.ahead, "↑", p.ok),
+            (st.behind, "↓", p.error),
+        ] {
+            if n > 0 {
+                spans.push(Span::styled(format!(" {icon}{n}"), Style::new().fg(color)));
+            }
+        }
+    }
+    Line::from(spans)
 }
 
 /// Whether the stopped instance has a saved session to resume (false for running ones).
@@ -1827,6 +1848,7 @@ mod tests {
         assert!(tmux_help(Popup).contains("closes the popup"));
         assert!(tmux_help(Window).contains("switch windows"));
         assert!(tmux_help(Pane).contains("moves focus"));
+        assert!(tmux_help(Side).contains("←/→"));
     }
 
     fn has(keys: &[(&str, &str)], k: &str) -> bool {

@@ -17,16 +17,24 @@ pub enum OpenMode {
     Window,
     /// A pane below the TUI.
     Pane,
+    /// A pane right of the TUI (side by side).
+    Side,
 }
 
 impl OpenMode {
-    /// The next mode in the settings cycle: popup, window, pane, popup.
+    /// The next mode in the settings cycle: popup, window, pane, side, popup.
     pub fn next(self) -> Self {
         match self {
             Self::Popup => Self::Window,
             Self::Window => Self::Pane,
-            Self::Pane => Self::Popup,
+            Self::Pane => Self::Side,
+            Self::Side => Self::Popup,
         }
+    }
+
+    /// A split next to the TUI (pane or side), managed by the app.
+    pub fn is_split(self) -> bool {
+        matches!(self, Self::Pane | Self::Side)
     }
 
     pub fn name(self) -> &'static str {
@@ -34,6 +42,7 @@ impl OpenMode {
             Self::Popup => "popup",
             Self::Window => "window",
             Self::Pane => "pane",
+            Self::Side => "side",
         }
     }
 
@@ -42,6 +51,7 @@ impl OpenMode {
             Self::Popup => "floating window, close with <prefix> d",
             Self::Window => "own tmux window",
             Self::Pane => "bottom split",
+            Self::Side => "right split",
         }
     }
 }
@@ -266,7 +276,12 @@ mod tests {
         let m = OpenMode::Popup;
         assert_eq!(m.next(), OpenMode::Window);
         assert_eq!(m.next().next(), OpenMode::Pane);
-        assert_eq!(m.next().next().next(), m);
+        assert_eq!(m.next().next().next(), OpenMode::Side);
+        assert_eq!(m.next().next().next().next(), m);
+        assert_eq!(
+            get(r#"{"open_mode":"side"}"#).unwrap(),
+            Some(OpenMode::Side)
+        );
     }
 
     #[test]

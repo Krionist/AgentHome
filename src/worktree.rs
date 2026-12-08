@@ -36,6 +36,40 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Working-tree summary of a git repo, shown on the project/repo rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GitStat {
+    /// Uncommitted changes (changed, staged or untracked paths).
+    pub dirty: u32,
+    /// Commits to push (ahead of upstream).
+    pub ahead: u32,
+    /// Commits to pull (behind upstream, as of the last fetch).
+    pub behind: u32,
+}
+
+/// `git status` of `dir`; `None` when it is not a git repo (or git fails).
+// ponytail: never fetches, so `behind` is only as fresh as the last fetch/pull.
+pub fn git_stat(dir: &Path) -> Option<GitStat> {
+    git(dir, &["status", "--porcelain=v2", "--branch"])
+        .ok()
+        .map(|s| parse_status(&s))
+}
+
+fn parse_status(text: &str) -> GitStat {
+    let mut st = GitStat::default();
+    for line in text.lines() {
+        if let Some(ab) = line.strip_prefix("# branch.ab ") {
+            let mut it = ab.split(' ');
+            let num = |s: Option<&str>| s.and_then(|s| s[1..].parse().ok()).unwrap_or(0);
+            st.ahead = num(it.next());
+            st.behind = num(it.next());
+        } else if !line.starts_with('#') && !line.is_empty() {
+            st.dirty += 1;
+        }
+    }
+    st
+}
+
 /// The repo's main branch: `main`, else `master`.
 fn main_branch(repo: &Path) -> Result<String> {
     ["main", "master"]
@@ -142,5 +176,19 @@ mod tests {
         let e = create(&dir, 1).unwrap_err().to_string();
         assert!(e.contains("not a git repository"), "{e}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn status_counts() {
+        let out = "# branch.oid abc\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +2 -3\n1 .M N... a\n? new.txt\n";
+        assert_eq!(
+            parse_status(out),
+            GitStat {
+                dirty: 2,
+                ahead: 2,
+                behind: 3
+            }
+        );
+        assert_eq!(parse_status("# branch.head main\n"), GitStat::default());
     }
 }
