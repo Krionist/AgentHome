@@ -96,7 +96,7 @@ Your only job is to delegate to AgentHome agents with the agenthome MCP tools:
 5. Then report back: per task the agent id, final state and result, plus what is left.
 Stop agents you no longer need with stop_agent. Never delete agents unless the user asks.
 """
-model = "opus"
+model = "sonnet"
 mcp = ["agenthome"]
 permission_mode = "auto"
 extra_args = ["--disallowedTools=Edit,Write,NotebookEdit,Agent"]
