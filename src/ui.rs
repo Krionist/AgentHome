@@ -974,7 +974,8 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
 
     if let Some(pf) = &app.project_form {
-        let r = centered(f.area(), 80, if app.path_hints.is_empty() { 7 } else { 10 });
+        let drop = hint_lines(app);
+        let r = centered(f.area(), 80, 7 + drop.len() as u16);
         f.render_widget(Clear, r);
         let title = match pf
             .project
@@ -995,19 +996,19 @@ pub fn draw(f: &mut Frame, app: &App) {
         let help = if pf.naming {
             "Enter: add, Tab/Shift+Tab: field, Esc: back to the directory"
         } else if pf.project.is_some() {
-            "The repo's directory (~ allowed). Tab: complete (then name), Enter: next, Esc: cancel"
+            "The repo's directory (~ allowed). Tab: complete (several: pick, Enter), Enter: next, Esc: cancel"
         } else {
-            "Working directory of the project agents (~ allowed). Tab: complete (then name), Enter: next, Esc: cancel"
+            "Working directory of the project agents (~ allowed). Tab: complete (several: pick, Enter), Enter: next, Esc: cancel"
         };
+        let mut lines = vec![field("Directory: ".into(), &pf.dir, !pf.naming)];
+        lines.extend(drop);
+        lines.push(field(format!("{what} name: "), &pf.name, pf.naming));
+        lines.push(Line::from(""));
+        lines.push(Line::from(help.dark_gray()));
         f.render_widget(
-            Paragraph::new(vec![
-                field("Directory: ".into(), &pf.dir, !pf.naming),
-                field(format!("{what} name: "), &pf.name, pf.naming),
-                path_hints(app),
-                Line::from(help.dark_gray()),
-            ])
-            .wrap(Wrap { trim: false })
-            .block(theme::block().borders(Borders::ALL).title(title)),
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(theme::block().borders(Borders::ALL).title(title)),
             r,
         );
     }
@@ -1077,7 +1078,8 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Some(m) = &app.settings {
         let area = f.area();
         let w = 100.min(area.width);
-        let h = if app.path_hints.is_empty() { 16 } else { 18 }.min(area.height);
+        let drop = hint_lines(app);
+        let h = (16 + drop.len() as u16).min(area.height);
         let r = Rect::new(
             area.x + (area.width - w) / 2,
             area.y + (area.height - h) / 2,
@@ -1152,8 +1154,8 @@ pub fn draw(f: &mut Frame, app: &App) {
             )),
         ];
         lines[m.sel] = std::mem::take(&mut lines[m.sel]).patch_style(hl);
-        if m.sel == 0 && !app.path_hints.is_empty() {
-            lines.insert(1, path_hints(app));
+        if m.sel == 0 {
+            lines.splice(1..1, drop);
         }
         lines.push(Line::from(""));
         lines.push(Line::from(
@@ -1192,15 +1194,20 @@ pub fn tmux_help(mode: prefs::OpenMode) -> &'static str {
 }
 
 /// A `w`x`h` rectangle in the middle of `area` (clamped to it).
-/// Candidates of an ambiguous path completion on one (wrapped) line; empty line when none.
-fn path_hints(app: &App) -> Line<'static> {
-    const MAX: usize = 30;
-    let h = &app.path_hints;
-    let mut s = h.iter().take(MAX).cloned().collect::<Vec<_>>().join("  ");
-    if h.len() > MAX {
-        s.push_str(&format!("  … +{}", h.len() - MAX));
-    }
-    Line::from(s.cyan())
+/// The path completion dropdown: up to 8 candidates around the selected one (highlighted).
+fn hint_lines(app: &App) -> Vec<Line<'static>> {
+    const MAX: usize = 8;
+    let (h, sel) = (&app.path_hints, app.hint_sel);
+    let start = sel.saturating_sub(MAX - 1).min(h.len().saturating_sub(MAX));
+    h.iter()
+        .enumerate()
+        .skip(start)
+        .take(MAX)
+        .map(|(i, n)| {
+            let l = Line::from(format!("  {n}").cyan());
+            if i == sel { l.reversed() } else { l }
+        })
+        .collect()
 }
 
 /// The channel popup: members (with state) on the left, the newest messages on the right, input below.

@@ -243,6 +243,8 @@ pub struct App {
     pub project_form: Option<ProjectForm>,
     /// Candidates of the last ambiguous path completion (Tab), shown under the path field.
     pub path_hints: Vec<String>,
+    /// Selected entry of the path completion dropdown.
+    pub hint_sel: usize,
     pub selected: usize,
     pub running: HashSet<String>,
     /// RSS (KiB) per tmux session, from the last refresh.
@@ -306,6 +308,28 @@ pub struct App {
     state_mtime: Option<SystemTime>,
     /// mtimes of the config files at the last load; a change (editor saved) reloads on refresh.
     files_stamp: Option<Vec<Option<SystemTime>>>,
+}
+
+/// Path completion dropdown: Tab/↓ and Shift+Tab/↑ move, Enter puts the entry into `text`, Esc closes;
+/// any other key closes it and is handled as usual (false).
+fn hint_key(hints: &mut Vec<String>, sel: &mut usize, text: &mut String, code: KeyCode) -> bool {
+    let n = hints.len();
+    match code {
+        KeyCode::Tab | KeyCode::Down => *sel = (*sel + 1) % n,
+        KeyCode::BackTab | KeyCode::Up => *sel = (*sel + n - 1) % n,
+        KeyCode::Enter => {
+            let head = text.rfind('/').map_or(0, |i| i + 1);
+            text.truncate(head);
+            text.push_str(&hints[*sel]);
+            hints.clear();
+        }
+        KeyCode::Esc => hints.clear(),
+        _ => {
+            hints.clear();
+            return false;
+        }
+    }
+    true
 }
 
 fn mtime(path: &std::path::Path) -> Option<SystemTime> {
@@ -395,6 +419,7 @@ impl App {
             project_menu: None,
             project_form: None,
             path_hints: Vec::new(),
+            hint_sel: 0,
             selected: 0,
             running: HashSet::new(),
             mem: HashMap::new(),
@@ -2009,14 +2034,13 @@ impl App {
         }
     }
 
-    /// Tab completion of a path field; false when there was nothing (more) to complete.
-    fn complete(&mut self, text: &mut String, dirs_only: bool) -> bool {
+    /// Shell-like Tab completion of a path field: the common prefix, several matches open the
+    /// dropdown, no match does nothing.
+    fn complete(&mut self, text: &mut String, dirs_only: bool) {
         let (new, hints) = config::complete_path(text, dirs_only);
-        // Several matches: stay on the field (type more); Shift+Tab / Enter move on.
-        let changed = new != *text || !hints.is_empty();
         *text = new;
         self.path_hints = hints;
-        changed
+        self.hint_sel = 0;
     }
 
     /// The add project / add repo popup: directory, then name (default: the folder name).
@@ -2031,7 +2055,7 @@ impl App {
             if f.naming { &mut f.name } else { &mut f.dir }
         }
         match k.code {
-            KeyCode::Tab if !f.naming && self.complete(&mut f.dir, true) => {}
+            KeyCode::Tab if !f.naming => self.complete(&mut f.dir, true),
             KeyCode::Tab | KeyCode::BackTab => {
                 self.path_hints.clear();
                 f.naming = !f.naming;
@@ -2364,8 +2388,20 @@ impl App {
     }
 
     fn on_key(&mut self, k: KeyEvent) {
-        if k.code != KeyCode::Tab {
-            self.path_hints.clear();
+        if !self.path_hints.is_empty() {
+            let field = match (&mut self.project_form, &mut self.settings) {
+                (Some(f), _) if !f.naming => Some(&mut f.dir),
+                (_, Some(s)) if s.sel == 0 => s.editing.as_mut(),
+                _ => None,
+            };
+            match field {
+                Some(text) => {
+                    if hint_key(&mut self.path_hints, &mut self.hint_sel, text, k.code) {
+                        return;
+                    }
+                }
+                None => self.path_hints.clear(),
+            }
         }
         if let Some(s) = self.settings.take() {
             self.on_settings_key(s, k);
@@ -3079,7 +3115,7 @@ mod task_tests {
         press(&mut app, KeyCode::Char('R'));
         assert!(app.project_form.as_ref().unwrap().dir.ends_with("code/"));
         type_str(&mut app, "web");
-        press(&mut app, KeyCode::Tab); // to the name, defaulting to the folder
+        press(&mut app, KeyCode::Enter); // to the name, defaulting to the folder
         assert_eq!(app.project_form.as_ref().unwrap().name, "web");
         press(&mut app, KeyCode::BackTab); // back to the directory
         assert!(!app.project_form.as_ref().unwrap().naming);
@@ -3088,6 +3124,22 @@ mod task_tests {
         press(&mut app, KeyCode::Tab);
         let pf = app.project_form.as_ref().unwrap();
         assert!(!pf.naming && pf.dir == format!("{dir}/api/"));
+        // No match: Tab stays on the directory.
+        app.project_form.as_mut().unwrap().dir = format!("{dir}/zz");
+        press(&mut app, KeyCode::Tab);
+        let pf = app.project_form.as_ref().unwrap();
+        assert!(!pf.naming && pf.dir == format!("{dir}/zz") && app.path_hints.is_empty());
+        // Several matches: a dropdown; Tab moves, Enter picks, the form stays on the directory.
+        std::fs::create_dir_all(base.join("code/app")).unwrap();
+        app.project_form.as_mut().unwrap().dir = format!("{dir}/a");
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.path_hints, ["api/", "app/"]);
+        assert_eq!(app.project_form.as_ref().unwrap().dir, format!("{dir}/ap"));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Enter);
+        let pf = app.project_form.as_ref().unwrap();
+        assert!(!pf.naming && pf.dir == format!("{dir}/app/") && app.path_hints.is_empty());
+        app.project_form.as_mut().unwrap().dir = format!("{dir}/api/");
         press(&mut app, KeyCode::Esc);
         assert!(app.project_form.is_none() && app.project_menu.is_none());
         let p = &app.config.as_ref().unwrap().projects[1];
