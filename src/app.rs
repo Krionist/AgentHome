@@ -873,6 +873,40 @@ impl App {
         }
     }
 
+    /// RAM guard (settings): above the threshold, stops the waiting (idle/done), unattached
+    /// instance that has waited longest. One per refresh, so the freed memory shows before the next.
+    fn stop_for_memory(&mut self) {
+        if !self.prefs.mem_stop {
+            return;
+        }
+        let Some(used) = tmux::ram_used_percent() else {
+            return;
+        };
+        if used < self.prefs.mem_percent() {
+            return;
+        }
+        let Some(cfg) = &self.config else { return };
+        let oldest = cfg
+            .agents()
+            .flat_map(|a| {
+                let extra = launch::extra_instances(cfg, a, &self.running);
+                std::iter::once(1).chain(extra).map(move |n| (a, n))
+            })
+            .filter(|&(a, n)| {
+                self.running.contains(&cfg.instance_session(a, n))
+                    && launch::State::of(cfg, a, n, &self.running).should_wake()
+            })
+            .map(|(a, n)| (mtime(&launch::status_file(a, n)), a, n))
+            .filter(|(_, a, n)| !tmux::is_attached(&cfg.instance_session(a, *n)))
+            .min_by_key(|(t, _, _)| *t);
+        let Some((_, a, n)) = oldest else { return };
+        if launch::stop(cfg, a, n).is_ok() {
+            let (session, id) = (cfg.instance_session(a, n), a.instance_id(n));
+            self.running.remove(&session);
+            self.info(format!("RAM {used}%: stopped {id}"));
+        }
+    }
+
     pub fn refresh(&mut self) {
         // agents.json changed outside (CLI, MCP): reload quietly, keeping tab and selection valid.
         if state_mtime() != self.state_mtime {
@@ -905,6 +939,7 @@ impl App {
         self.mem = tmux::session_mem();
         launch::clear_interrupts();
         self.stop_idle();
+        self.stop_for_memory();
         self.refresh_git();
         self.last_refresh = Instant::now();
         // The bottom pane may have been closed (e.g. the agent stopped); forget it.
@@ -2256,6 +2291,7 @@ impl App {
                         3 => self.set_viewer(text.trim()),
                         5 => self.set_diff(text.trim()),
                         8 => self.set_idle_minutes(text.trim()),
+                        10 => self.set_mem_percent(text.trim()),
                         _ => self.set_config_path(text.trim()),
                     };
                     if let Err(e) = r {
@@ -2272,9 +2308,9 @@ impl App {
             KeyCode::Esc => return,
             KeyCode::Char('j' | 'k') | KeyCode::Down | KeyCode::Up => {
                 s.sel = if matches!(k.code, KeyCode::Char('j') | KeyCode::Down) {
-                    (s.sel + 1) % 9
+                    (s.sel + 1) % 11
                 } else {
-                    (s.sel + 8) % 9
+                    (s.sel + 10) % 11
                 }
             }
             KeyCode::Enter | KeyCode::Char(' ') if s.sel == 4 => self.cycle_open_mode(),
@@ -2304,6 +2340,19 @@ impl App {
                     }
                 }
             }
+            KeyCode::Enter | KeyCode::Char(' ') if s.sel == 9 => {
+                self.prefs.mem_stop = !self.prefs.mem_stop;
+                match self.prefs.save() {
+                    Ok(()) => self.info(format!(
+                        "RAM auto-stop {}",
+                        if self.prefs.mem_stop { "on" } else { "off" }
+                    )),
+                    Err(e) => {
+                        self.prefs.mem_stop = !self.prefs.mem_stop;
+                        self.message = Some((format!("{e:#}"), true));
+                    }
+                }
+            }
             KeyCode::Enter | KeyCode::Char(' ') if s.sel != 1 => {
                 if k.code == KeyCode::Enter {
                     s.editing = Some(match s.sel {
@@ -2311,6 +2360,7 @@ impl App {
                         3 => self.prefs.viewer.clone().unwrap_or_default(),
                         5 => self.prefs.diff.clone().unwrap_or_default(),
                         8 => self.prefs.idle_minutes().to_string(),
+                        10 => self.prefs.mem_percent().to_string(),
                         _ => self
                             .prefs
                             .config_path
@@ -2357,6 +2407,24 @@ impl App {
             return Err(e);
         }
         self.info(format!("Idle limit: {} min", self.prefs.idle_minutes()));
+        Ok(())
+    }
+
+    /// Saves the RAM auto-stop threshold in percent (empty = default). Nothing changes on error.
+    fn set_mem_percent(&mut self, input: &str) -> Result<()> {
+        let new = match input {
+            "" => None,
+            t => match t.parse::<u8>() {
+                Ok(p @ 1..=99) => Some(p),
+                _ => anyhow::bail!("RAM threshold: a whole number from 1 to 99"),
+            },
+        };
+        let old = std::mem::replace(&mut self.prefs.mem_percent, new);
+        if let Err(e) = self.prefs.save() {
+            self.prefs.mem_percent = old;
+            return Err(e);
+        }
+        self.info(format!("RAM threshold: {}%", self.prefs.mem_percent()));
         Ok(())
     }
 
@@ -3950,7 +4018,7 @@ mod task_tests {
         assert!(app.message.as_ref().unwrap().0.contains("off"));
         app.select(Node::Repo(0, 0));
         press(&mut app, KeyCode::Char('S'));
-        for _ in 0..3 {
+        for _ in 0..5 {
             press(&mut app, KeyCode::Char('k')); // wraps to the last row, then up to lazygit
         }
         assert_eq!(app.settings.as_ref().unwrap().sel, 6);
@@ -3969,7 +4037,7 @@ mod task_tests {
         config::STATE_DIR_OVERRIDE.with(|o| *o.borrow_mut() = Some(base.join("state")));
         assert_eq!(app.open_mode(), OpenMode::Popup, "default");
         press(&mut app, KeyCode::Char('S'));
-        for _ in 0..5 {
+        for _ in 0..7 {
             press(&mut app, KeyCode::Char('k')); // wraps to the last row, then up to open mode
         }
         assert_eq!(app.settings.as_ref().unwrap().sel, 4);
@@ -4037,11 +4105,11 @@ mod task_tests {
             press(&mut app, KeyCode::Char('j'));
         }
         assert_eq!(app.settings.as_ref().unwrap().sel, 3);
-        for _ in 0..6 {
-            press(&mut app, KeyCode::Char('j')); // 4..8, wraps to the first row
+        for _ in 0..8 {
+            press(&mut app, KeyCode::Char('j')); // 4..10, wraps to the first row
         }
         assert_eq!(app.settings.as_ref().unwrap().sel, 0);
-        for _ in 0..6 {
+        for _ in 0..8 {
             press(&mut app, KeyCode::Char('k')); // and back to the viewer
         }
         press(&mut app, KeyCode::Enter);
@@ -4426,7 +4494,7 @@ mod task_tests {
     fn settings_diff_row_validates() {
         let (mut app, base) = app("diff-setting");
         press(&mut app, KeyCode::Char('S'));
-        for _ in 0..4 {
+        for _ in 0..6 {
             press(&mut app, KeyCode::Char('k')); // wraps to the last row, then up to the diff command
         }
         assert_eq!(app.settings.as_ref().unwrap().sel, 5);
@@ -4444,7 +4512,20 @@ mod task_tests {
         let (mut app, base) = app("idle-setting");
         config::STATE_DIR_OVERRIDE.with(|o| *o.borrow_mut() = Some(base.join("state")));
         press(&mut app, KeyCode::Char('S'));
-        press(&mut app, KeyCode::Char('k')); // wraps to the last row: idle minutes
+        press(&mut app, KeyCode::Char('k')); // wraps to the last row: RAM threshold
+        assert_eq!(app.settings.as_ref().unwrap().sel, 10);
+        press(&mut app, KeyCode::Enter);
+        type_str(&mut app, "0");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.message.clone().unwrap().1, "850 is rejected");
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(prefs::load().unwrap().mem_percent, Some(8), "saved");
+        press(&mut app, KeyCode::Char('k')); // RAM on/off
+        press(&mut app, KeyCode::Char(' '));
+        assert!(app.prefs.mem_stop && prefs::load().unwrap().mem_stop);
+        press(&mut app, KeyCode::Char('k')); // idle minutes
         assert_eq!(app.settings.as_ref().unwrap().sel, 8);
         press(&mut app, KeyCode::Enter);
         assert_eq!(

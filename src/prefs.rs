@@ -84,13 +84,24 @@ pub struct Prefs {
     /// Minutes before an idle agent is stopped; unset = `DEFAULT_IDLE_MINUTES`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idle_minutes: Option<u32>,
+    /// Above `mem_percent` system RAM use, stop the longest-waiting agent; off by default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mem_stop: bool,
+    /// RAM threshold in percent; unset = `DEFAULT_MEM_PERCENT`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_percent: Option<u8>,
 }
 
 pub const DEFAULT_IDLE_MINUTES: u32 = 30;
+pub const DEFAULT_MEM_PERCENT: u8 = 85;
 
 impl Prefs {
     pub fn idle_minutes(&self) -> u32 {
         self.idle_minutes.unwrap_or(DEFAULT_IDLE_MINUTES)
+    }
+
+    pub fn mem_percent(&self) -> u8 {
+        self.mem_percent.unwrap_or(DEFAULT_MEM_PERCENT)
     }
 }
 
@@ -240,6 +251,8 @@ mod tests {
             lazygit: true,
             idle_stop: true,
             idle_minutes: Some(45),
+            mem_stop: true,
+            mem_percent: Some(90),
         };
         p.save_to(&f).unwrap();
         assert_eq!(load_from(&f).unwrap(), p);

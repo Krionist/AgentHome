@@ -316,6 +316,24 @@ pub fn session_mem() -> HashMap<String, u64> {
     m
 }
 
+/// System RAM in use, percent (`MemTotal - MemAvailable` of `/proc/meminfo`).
+pub fn ram_used_percent() -> Option<u8> {
+    meminfo_used_percent(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+fn meminfo_used_percent(s: &str) -> Option<u8> {
+    let kib = |key: &str| -> Option<u64> {
+        s.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    };
+    let (total, avail) = (kib("MemTotal")?, kib("MemAvailable")?);
+    (total > 0).then(|| (total.saturating_sub(avail) * 100 / total) as u8)
+}
+
 /// pid -> (ppid, RSS KiB) of every process, from `/proc/<pid>/stat`.
 fn read_procs() -> HashMap<u32, (u32, u64)> {
     let Ok(dir) = std::fs::read_dir("/proc") else {
@@ -350,6 +368,13 @@ fn tree_rss(procs: &HashMap<u32, (u32, u64)>, root: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meminfo_percent() {
+        let m = "MemTotal:       1000 kB\nMemFree: 10 kB\nMemAvailable:    250 kB\n";
+        assert_eq!(meminfo_used_percent(m), Some(75));
+        assert_eq!(meminfo_used_percent("MemTotal: 1000 kB\n"), None);
+    }
 
     #[test]
     fn tree_rss_sums_descendants_only() {

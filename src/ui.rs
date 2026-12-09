@@ -1079,7 +1079,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         let area = f.area();
         let w = 100.min(area.width);
         let drop = hint_lines(app);
-        let h = (16 + drop.len() as u16).min(area.height);
+        let h = (18 + drop.len() as u16).min(area.height);
         let r = Rect::new(
             area.x + (area.width - w) / 2,
             area.y + (area.height - h) / 2,
@@ -1159,6 +1159,14 @@ pub fn draw(f: &mut Frame, app: &App) {
             Line::from(match (&m.editing, m.sel) {
                 (Some(t), 8) => format!("Idle minutes: {t}▏"),
                 _ => format!("Idle minutes: {}", app.prefs.idle_minutes()),
+            }),
+            Line::from(format!(
+                "{} Stop the longest-waiting agent when RAM use is high",
+                if app.prefs.mem_stop { "[x]" } else { "[ ]" }
+            )),
+            Line::from(match (&m.editing, m.sel) {
+                (Some(t), 10) => format!("RAM threshold %: {t}▏"),
+                _ => format!("RAM threshold %: {}", app.prefs.mem_percent()),
             }),
         ];
         lines[m.sel] = std::mem::take(&mut lines[m.sel]).patch_style(hl);

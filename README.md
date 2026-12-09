@@ -134,6 +134,10 @@ commits to pull. Zeros are hidden. AgentHome never fetches, so `↓` is only as 
 - **Stop idle agents**: off by default. When on, the TUI stops a running agent instance (its tmux session) that has
   been idle or done for longer than **Idle minutes** (default 30) and has no attached client; the next tag or task
   starts it again with `--resume`. Works only while the TUI runs. Stored as `idle_stop` / `idle_minutes` in `prefs.json`.
+- **Stop on high RAM**: off by default. When on and system RAM use (`MemTotal - MemAvailable` from `/proc/meminfo`)
+  reaches **RAM threshold %** (default 85), the TUI stops the idle/done, unattached instance that has waited longest,
+  one per refresh until use drops below the threshold. Working agents are never stopped. Works only while the TUI
+  runs. Stored as `mem_stop` / `mem_percent` in `prefs.json`.
 
 Headroom applies to agents started afterwards; running agents are not touched.
 
