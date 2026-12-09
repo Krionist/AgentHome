@@ -160,6 +160,82 @@ impl ChannelView {
     }
 }
 
+/// Vim-like `/` search of the list popups: `/` types a pattern (the selection follows the first
+/// match), Enter keeps it, Esc cancels, `n` / `N` jump to the next / previous match.
+#[derive(Default)]
+pub struct ListSearch {
+    /// The searched list (its labels joined): `n` / `N` only repeat on the same list.
+    sig: String,
+    pub query: String,
+    pub typing: bool,
+    /// Selection when `/` was pressed.
+    orig: usize,
+}
+
+/// Index of the first label containing `q` (case-insensitive), starting at `from` and stepping by `dir`, wrapping.
+fn find_match(labels: &[String], q: &str, from: usize, dir: isize) -> Option<usize> {
+    let (n, q) = (labels.len() as isize, q.to_lowercase());
+    (0..n)
+        .map(|i| (from as isize + dir * i).rem_euclid(n) as usize)
+        .find(|&i| labels[i].to_lowercase().contains(&q))
+}
+
+impl ListSearch {
+    /// Handles a key of a list popup showing `labels` with selection `sel`; `true`: the key was used.
+    fn key(&mut self, labels: &[String], sel: &mut usize, code: KeyCode) -> bool {
+        let n = labels.len();
+        if n == 0 {
+            return false;
+        }
+        if self.typing {
+            match code {
+                KeyCode::Char(c) => self.query.push(c),
+                KeyCode::Backspace if !self.query.is_empty() => {
+                    self.query.pop();
+                }
+                KeyCode::Enter => {
+                    self.typing = false;
+                    return true;
+                }
+                // Esc, or Backspace on an empty pattern: back to where it started.
+                KeyCode::Esc | KeyCode::Backspace => {
+                    self.typing = false;
+                    self.query.clear();
+                    *sel = self.orig;
+                    return true;
+                }
+                _ => return true,
+            }
+            *sel = find_match(labels, &self.query, self.orig, 1).unwrap_or(self.orig);
+            return true;
+        }
+        let sig = labels.join("\n");
+        match code {
+            KeyCode::Char('/') => {
+                *self = ListSearch {
+                    sig,
+                    query: String::new(),
+                    typing: true,
+                    orig: (*sel).min(n - 1),
+                };
+                true
+            }
+            KeyCode::Char(c @ ('n' | 'N')) if self.sig == sig && !self.query.is_empty() => {
+                let (from, dir) = if c == 'n' {
+                    ((*sel + 1) % n, 1)
+                } else {
+                    ((*sel + n - 1) % n, -1)
+                };
+                if let Some(i) = find_match(labels, &self.query, from, dir) {
+                    *sel = i;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 /// State of the one-line filter popup.
 pub struct FilterForm {
     pub input: String,
@@ -276,6 +352,8 @@ pub struct App {
     pub day_form: Option<DayForm>,
     /// The assign-task popup, if open.
     pub assigning: Option<Assign>,
+    /// `/` search state of the list popups.
+    pub search: ListSearch,
     /// The filter popup, if open.
     pub filter_form: Option<FilterForm>,
     /// The channel popup, if open.
@@ -442,6 +520,7 @@ impl App {
             task_form: None,
             day_form: None,
             assigning: None,
+            search: ListSearch::default(),
             filter_form: None,
             channel_view: None,
             deps_form: None,
@@ -826,6 +905,13 @@ impl App {
     }
 
     /// `p` on an agent row: the predefined prompts popup (prompts.toml).
+    /// The `/pattern▏` line shown in the help line of a list popup while typing a search.
+    pub fn search_line(&self) -> Option<String> {
+        self.search
+            .typing
+            .then(|| format!("/{}▏", self.search.query))
+    }
+
     fn open_prompts(&mut self) {
         match config::load_prompts(&prompts_path(&self.config_path)) {
             Ok(p) if p.is_empty() => {
@@ -1556,6 +1642,18 @@ impl App {
 
     fn on_deps_key(&mut self, mut f: DepsForm, k: KeyEvent) {
         let n = f.items.len();
+        let labels: Vec<String> = f
+            .items
+            .iter()
+            .map(|&id| {
+                let title = tasks::get(&self.tasks, id).map_or("", |t| t.title.as_str());
+                format!("#{id} {title}")
+            })
+            .collect();
+        if self.search.key(&labels, &mut f.sel, k.code) {
+            self.deps_form = Some(f);
+            return;
+        }
         match k.code {
             KeyCode::Esc => return,
             KeyCode::Char('j') | KeyCode::Down => f.sel = (f.sel + 1) % n,
@@ -1649,6 +1747,20 @@ impl App {
             AssignStep::Type => &mut a.type_sel,
             _ => &mut a.sel,
         };
+        if a.step != AssignStep::Name {
+            let mut labels = match a.step {
+                AssignStep::Scope => a.scopes.clone(),
+                AssignStep::Type => a.types.clone(),
+                _ => a.agents.clone(),
+            };
+            if a.step == AssignStep::Agent {
+                labels.push("+ New agent…".into());
+            }
+            if self.search.key(&labels, sel, k.code) {
+                self.assigning = Some(a);
+                return;
+            }
+        }
         match (a.step, k.code) {
             (_, KeyCode::Esc) => {
                 if a.fresh {
@@ -2106,6 +2218,14 @@ impl App {
             name: String::new(),
             from_menu: true,
         };
+        let names: Vec<String> = self.config.as_ref().map_or(Vec::new(), |c| {
+            c.projects.iter().map(|p| p.name.clone()).collect()
+        });
+        let mut s = sel;
+        if self.search.key(&names, &mut s, k.code) {
+            self.project_menu = Some(s);
+            return;
+        }
         match k.code {
             KeyCode::Char('a') => self.project_form = Some(form(None)),
             KeyCode::Char('r') if n > 0 => self.project_form = Some(form(Some(sel))),
@@ -2218,6 +2338,12 @@ impl App {
     fn on_config_menu_key(&mut self, sel: usize, k: KeyEvent) {
         let files = self.config_files();
         let n = files.len();
+        let labels: Vec<String> = files.iter().map(|(_, p)| config::pretty(p)).collect();
+        let mut s = sel;
+        if self.search.key(&labels, &mut s, k.code) {
+            self.config_menu = Some(s);
+            return;
+        }
         match k.code {
             KeyCode::Esc => {}
             KeyCode::Char('j') | KeyCode::Down => self.config_menu = Some((sel + 1) % n),
@@ -2245,6 +2371,15 @@ impl App {
     /// `P`: lists the predefined prompts; Enter types the selected one into the selected agent.
     fn on_prompt_menu_key(&mut self, (prompts, sel): (Vec<Prompt>, usize), k: KeyEvent) {
         let n = prompts.len();
+        let labels: Vec<String> = prompts
+            .iter()
+            .map(|p| format!("{}: {}", p.name, p.text.replace('\n', " ")))
+            .collect();
+        let mut sel = sel;
+        if self.search.key(&labels, &mut sel, k.code) {
+            self.prompt_menu = Some((prompts, sel));
+            return;
+        }
         match k.code {
             KeyCode::Esc => {}
             KeyCode::Char('j') | KeyCode::Down => self.prompt_menu = Some((prompts, (sel + 1) % n)),
@@ -3232,6 +3367,66 @@ mod task_tests {
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.project_menu, None);
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn list_search_like_vim() {
+        let l: Vec<String> = ["alpha", "Beta", "gamma", "beta2"]
+            .map(String::from)
+            .to_vec();
+        let (mut s, mut sel) = (ListSearch::default(), 0);
+        let k = |s: &mut ListSearch, sel: &mut usize, c| s.key(&l, sel, c);
+        assert!(
+            !k(&mut s, &mut sel, KeyCode::Char('n')),
+            "n without a search"
+        );
+        assert!(
+            !k(&mut s, &mut sel, KeyCode::Char('j')),
+            "other keys pass through"
+        );
+        // `/be` follows the first match (case-insensitive); Enter keeps it.
+        for c in ['/', 'b', 'e'] {
+            assert!(k(&mut s, &mut sel, KeyCode::Char(c)));
+        }
+        assert_eq!((sel, s.typing), (1, true));
+        assert!(
+            k(&mut s, &mut sel, KeyCode::Char('x')) && sel == 0,
+            "no match: stays at start"
+        );
+        k(&mut s, &mut sel, KeyCode::Backspace);
+        k(&mut s, &mut sel, KeyCode::Enter);
+        assert_eq!((sel, s.typing), (1, false));
+        // n / N wrap around.
+        k(&mut s, &mut sel, KeyCode::Char('n'));
+        assert_eq!(sel, 3);
+        k(&mut s, &mut sel, KeyCode::Char('n'));
+        assert_eq!(sel, 1);
+        k(&mut s, &mut sel, KeyCode::Char('N'));
+        assert_eq!(sel, 3);
+        // Esc while typing restores the selection and clears the pattern.
+        k(&mut s, &mut sel, KeyCode::Char('/'));
+        k(&mut s, &mut sel, KeyCode::Char('g'));
+        assert_eq!(sel, 2);
+        k(&mut s, &mut sel, KeyCode::Esc);
+        assert_eq!((sel, s.query.as_str()), (3, ""));
+        // A search of another list is not repeated by `n`.
+        let other = vec!["x".to_string()];
+        assert!(!s.key(&other, &mut sel, KeyCode::Char('n')));
+        assert!(!s.key(&[], &mut sel, KeyCode::Char('/')), "empty list");
+    }
+
+    #[test]
+    fn project_picker_search() {
+        let (mut app, base) = app("picksearch");
+        press(&mut app, KeyCode::Char('P'));
+        type_str(&mut app, "/sh");
+        assert_eq!(app.search_line().as_deref(), Some("/sh▏"));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.search_line().is_none() && app.project_menu == Some(0));
+        // `a` still adds a project once the search is done.
+        press(&mut app, KeyCode::Char('a'));
+        assert!(app.project_form.is_some());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

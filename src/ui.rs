@@ -586,7 +586,12 @@ pub fn draw(f: &mut Frame, app: &App) {
                 theme::block()
                     .borders(Borders::ALL)
                     .title(format!(" Task #{} depends on ", d.task))
-                    .title_bottom(" j/k: move, Space: toggle, Enter: save, Esc: cancel "),
+                    .title_bottom(format!(
+                        " {} ",
+                        app.search_line().unwrap_or(
+                            "/: search, j/k: move, Space: toggle, Enter: save, Esc: cancel".into()
+                        )
+                    )),
             )
             .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
             .highlight_symbol("› ");
@@ -723,13 +728,24 @@ pub fn draw(f: &mut Frame, app: &App) {
                     .collect();
                 items.push(ListItem::new("+ New agent…"));
                 let (l, mut st) = list(items, a.sel);
-                f.render_stateful_widget(l, r, &mut st);
+                f.render_stateful_widget(
+                    l.block(block.title_bottom(format!(
+                        " {} ",
+                        app.search_line().unwrap_or("/: search".into())
+                    ))),
+                    r,
+                    &mut st,
+                );
             }
             AssignStep::Scope => {
                 let items = a.scopes.iter().map(|s| ListItem::new(s.clone())).collect();
                 let (l, mut st) = list(items, a.scope_sel);
                 f.render_stateful_widget(
-                    l.block(block.title_bottom(" New agent: scope (Tab: next field) ")),
+                    l.block(block.title_bottom(format!(
+                        " {} ",
+                        app.search_line()
+                            .unwrap_or("New agent: scope (Tab: next field, /: search)".into())
+                    ))),
                     r,
                     &mut st,
                 );
@@ -738,7 +754,11 @@ pub fn draw(f: &mut Frame, app: &App) {
                 let items = a.types.iter().map(|s| ListItem::new(s.clone())).collect();
                 let (l, mut st) = list(items, a.type_sel);
                 f.render_stateful_widget(
-                    l.block(block.title_bottom(" New agent: type (Tab: next field) ")),
+                    l.block(block.title_bottom(format!(
+                        " {} ",
+                        app.search_line()
+                            .unwrap_or("New agent: type (Tab: next field, /: search)".into())
+                    ))),
                     r,
                     &mut st,
                 );
@@ -856,6 +876,10 @@ pub fn draw(f: &mut Frame, app: &App) {
                 "filter the tasks: words, @agent, !high|!med|!low, is:open|todo|doing|review|merge|done|blocked|unassigned",
             ),
             ("Esc", "clear the active filter (quits when there is none)"),
+            (
+                "/ (in popups)",
+                "search a list popup like in vim: type, Enter keeps the match, Esc cancels, n / N next / previous",
+            ),
             ("Other", ""),
             ("E", "edit agents.toml (then Ctrl+R)"),
             (
@@ -963,7 +987,12 @@ pub fn draw(f: &mut Frame, app: &App) {
         }
         lines.push(Line::from(""));
         lines.push(Line::from(
-            "j/k: move, Enter: open, a: add project, r: add repo, Esc: cancel".dark_gray(),
+            app.search_line()
+                .unwrap_or(
+                    "/: search, j/k: move, Enter: open, a: add project, r: add repo, Esc: cancel"
+                        .into(),
+                )
+                .dark_gray(),
         ));
         f.render_widget(
             Paragraph::new(lines)
@@ -1036,7 +1065,11 @@ pub fn draw(f: &mut Frame, app: &App) {
             .collect();
         lines.push(Line::from(""));
         lines.push(Line::from(
-            "j/k: move, Enter: edit (reloads when saved), Esc: cancel".dark_gray(),
+            app.search_line()
+                .unwrap_or(
+                    "/: search, j/k: move, Enter: edit (reloads when saved), Esc: cancel".into(),
+                )
+                .dark_gray(),
         ));
         f.render_widget(
             Paragraph::new(lines)
@@ -1067,7 +1100,11 @@ pub fn draw(f: &mut Frame, app: &App) {
             .collect();
         lines.push(Line::from(""));
         lines.push(Line::from(
-            "j/k: move, Enter: send to the selected agent, Esc: cancel".dark_gray(),
+            app.search_line()
+                .unwrap_or(
+                    "/: search, j/k: move, Enter: send to the selected agent, Esc: cancel".into(),
+                )
+                .dark_gray(),
         ));
         f.render_widget(
             Paragraph::new(lines).block(theme::block().borders(Borders::ALL).title(" Prompts ")),

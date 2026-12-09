@@ -75,6 +75,7 @@ Each tab starts with a `Project agents` section header (working directory folder
 followed by those agents, then a `Repos` header and the repos with their agents. The `Project agents` header cannot be
 collapsed; the `Repos` header is not selectable (navigation skips it).
 In popups with several fields (new agent, new/edit task, assign → new agent, new project/repo) `Tab` / `Shift+Tab` move between the fields. Path fields (project/repo directory, config file in `S`) complete on `Tab` like a shell: the common prefix is filled in, several matches are listed under the field, and `Tab` moves on only when there is nothing left to complete.
+In the list popups (project picker `P`, config files `C`, prompts `p`, task dependencies `D`, assign `@`) `/` searches like in vim: type a pattern (case-insensitive; the selection follows the first match), `Enter` keeps it, `Esc` cancels, `n` / `N` jump to the next / previous match. In the main view `/` is still the task filter.
 Agents keep running on quit; the TUI finds them again when restarted.
 
 Attaching (inside tmux, by the **Open mode** setting, `S`; default `popup`). The same mode applies to agents
