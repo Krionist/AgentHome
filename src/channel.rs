@@ -186,6 +186,11 @@ pub fn resolve_mentions(text: &str, members: &[&Agent], sender: &str) -> Result<
         if tag.is_empty() {
             continue;
         }
+        if members.is_empty() {
+            bail!(
+                "@{tag}: there are no agents on this channel to tag (add one in the TUI with `a`)"
+            );
+        }
         if tag == "all" {
             members.iter().for_each(|a| push(&a.id));
             continue;
@@ -528,6 +533,13 @@ mod tests {
             r("@shop/fe/dev hi", &all, "shop/pm").unwrap(),
             ["shop/fe/dev"]
         );
+        assert!(
+            r("@dev", &[], USER)
+                .unwrap_err()
+                .to_string()
+                .contains("no agents on this channel")
+        );
+        assert!(r("no tags here", &[], USER).unwrap().is_empty());
         assert!(
             r("@ghost", &be, USER)
                 .unwrap_err()
