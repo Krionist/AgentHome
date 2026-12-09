@@ -70,7 +70,7 @@ agenthome --config <projects.toml> ...  # another config
 
 TUI keys: `j`/`k` or arrows move, `P` picks the project (in the picker `a` adds a project, `r` a repo to the selected project: directory, then name, defaulting to the folder name; a new project gets its project file at `projects/<name>.toml` next to `projects.toml`, with `path` set to the directory; repos are written with absolute paths; `R` adds a repo to the current project directly, starting from the project's directory), `Tab`/`Shift+Tab` jump between the sections (Project agents, Repos, Tasks), `h`/`l` (←/→) collapse/expand (`Space` toggles), `Enter` on the
 `Project agents` header or a repo opens the editor (`[settings] editor` in `projects.toml`), on an agent attaches (starting it first if not running), `s` start, `x` stop (y/n), `n` new instance of the selected agent, `r` restart
-(re-reading the config; resumes the saved conversation), `F` fresh start (forget the saved conversation), `a` new agent for the project (on the `Project agents` header or a project-level agent) or the repo, `d` delete agent, or stop a running instance / forget a stopped one (y/n), `G` lazygit in the repo (opt-in, see Settings), `E` edit agents.toml, `C` config file menu, `p` (on an agent) predefined prompts popup (Enter types one into the selected running agent), `c` channel popup (see Channels), `Ctrl+R` reload config, `S` settings, `?` key help popup, `q` quit.
+(re-reading the config; resumes the saved conversation), `F` fresh start (forget the saved conversation), `a` new agent for the project (on the `Project agents` header or a project-level agent) or the repo, `d` delete agent, or stop a running instance / forget a stopped one (y/n), `G` lazygit in the repo, or on the `Project agents` header / a project-level agent in the project's working directory (opt-in, see Settings), `E` edit agents.toml, `C` config file menu, `p` (on an agent) predefined prompts popup (Enter types one into the selected running agent), `c` channel popup (see Channels), `Ctrl+R` reload config, `S` settings, `?` key help popup, `q` quit.
 Each tab starts with a `Project agents` section header (working directory folder, running count of the project-level agents),
 followed by those agents, then a `Repos` header and the repos with their agents. The `Project agents` header cannot be
 collapsed; the `Repos` header is not selectable (navigation skips it).
@@ -128,7 +128,8 @@ commits to pull. Zeros are hidden. AgentHome never fetches, so `↓` is only as 
   popup, window, pane, side; applies immediately; stored as `open_mode` in `prefs.json` (left out when unset).
   Changing the mode closes an open split pane.
 - **Lazygit**: off by default. When on, `G` on a repo opens `lazygit` in the repo's directory, in the open mode
-  (own tmux session `<prefix>-<project>-<repo>-git`, ends with lazygit). Off or `lazygit` not on `PATH`: a message
+  (own tmux session `<prefix>-<project>-<repo>-git`, ends with lazygit). On the `Project agents` header or a
+  project-level agent it opens in the project agents' working directory (session `<prefix>-<project>-git`). Off or `lazygit` not on `PATH`: a message
   explains it. Enter/Space toggles; stored as `lazygit` in `prefs.json` (left out when off).
 - **Stop idle agents**: off by default. When on, the TUI stops a running agent instance (its tmux session) that has
   been idle or done for longer than **Idle minutes** (default 30) and has no attached client; the next tag or task

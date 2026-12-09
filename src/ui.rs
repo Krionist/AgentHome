@@ -774,7 +774,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             ),
             (
                 "G",
-                "repo: open lazygit in its directory (off by default: enable in S)",
+                "repo: open lazygit in its directory; Project agents header / project agent: in the project's working directory (off by default: enable in S)",
             ),
             (
                 "R",

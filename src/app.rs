@@ -921,17 +921,26 @@ impl App {
     }
 
     /// Editor for the selected project or repo (global editor setting).
-    /// `G` on a repo: lazygit in its directory (opt-in setting), opened by the open mode.
+    /// `G` on a repo: lazygit in its directory; on the `Project agents` header or a project agent:
+    /// in the project agents' working directory (opt-in setting), opened by the open mode.
     fn open_lazygit(&mut self) {
-        let Some(Node::Repo(pi, ri)) = self.selected_node() else {
-            return;
+        let Some(c) = &self.config else { return };
+        let (dir, id) = match self.selected_node() {
+            Some(Node::Repo(pi, ri)) => {
+                let r = &c.projects[pi].repos[ri];
+                (r.path.clone(), r.id.clone())
+            }
+            Some(Node::Project(pi) | Node::ProjectAgent(pi, _) | Node::ProjectInstance(pi, ..)) => {
+                let p = &c.projects[pi];
+                (p.dir.clone(), p.name.clone())
+            }
+            _ => return,
         };
         if !self.prefs.lazygit {
             self.info("Lazygit integration is off: enable it in the settings (S)");
             return;
         }
-        let Some(c) = &self.config else { return };
-        match editor::open_lazygit(c, &c.projects[pi].repos[ri]) {
+        match editor::open_lazygit(c, &dir, &id) {
             Ok(s) => {
                 self.pending_attach = Some(s);
                 self.refresh();
@@ -2708,7 +2717,19 @@ impl App {
             KeyCode::Enter if matches!(node, Some(Node::Project(_) | Node::Repo(..))) => {
                 self.open_editor()
             }
-            KeyCode::Char('G') if matches!(node, Some(Node::Repo(..))) => self.open_lazygit(),
+            KeyCode::Char('G')
+                if matches!(
+                    node,
+                    Some(
+                        Node::Repo(..)
+                            | Node::Project(_)
+                            | Node::ProjectAgent(..)
+                            | Node::ProjectInstance(..)
+                    )
+                ) =>
+            {
+                self.open_lazygit()
+            }
             // New repo in the current project; the directory defaults to the project's.
             KeyCode::Char('R') => match self.config.as_ref().and_then(|c| c.projects.get(self.tab))
             {
@@ -3907,6 +3928,12 @@ mod task_tests {
         let (m, err) = app.message.clone().unwrap();
         assert!(!err && m.contains("off"), "{m}");
         assert!(app.pending_attach.is_none());
+        // The Project agents header too.
+        app.message = None;
+        app.select(Node::Project(0));
+        press(&mut app, KeyCode::Char('G'));
+        assert!(app.message.as_ref().unwrap().0.contains("off"));
+        app.select(Node::Repo(0, 0));
         press(&mut app, KeyCode::Char('S'));
         for _ in 0..3 {
             press(&mut app, KeyCode::Char('k')); // wraps to the last row, then up to lazygit
