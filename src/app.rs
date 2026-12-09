@@ -140,6 +140,16 @@ pub struct ChannelView {
 }
 
 impl ChannelView {
+    fn new(channel: String) -> Self {
+        Self {
+            messages: crate::channel::messages(&channel),
+            mtime: mtime(&crate::channel::file(&channel)),
+            channel,
+            input: String::new(),
+            scroll: 0,
+        }
+    }
+
     /// Re-reads the messages when the channel file changed.
     fn reload(&mut self) {
         let m = mtime(&crate::channel::file(&self.channel));
@@ -1380,18 +1390,23 @@ impl App {
         let Some(channel) = self.selected_channel() else {
             return self.info("No channel here: select a project, repo, agent or task");
         };
-        self.channel_view = Some(ChannelView {
-            messages: crate::channel::messages(&channel),
-            mtime: mtime(&crate::channel::file(&channel)),
-            channel,
-            input: String::new(),
-            scroll: 0,
-        });
+        self.channel_view = Some(ChannelView::new(channel));
     }
 
     fn on_channel_key(&mut self, mut c: ChannelView, k: KeyEvent) {
         match k.code {
             KeyCode::Esc => return,
+            // Switch between the selected row's channel and the global one.
+            KeyCode::Tab => {
+                let to = if c.channel == crate::channel::GLOBAL {
+                    self.selected_channel()
+                } else {
+                    Some(crate::channel::GLOBAL.to_string())
+                };
+                if let Some(to) = to {
+                    c = ChannelView::new(to);
+                }
+            }
             KeyCode::Char(ch) => c.input.push(ch),
             KeyCode::Backspace => {
                 c.input.pop();

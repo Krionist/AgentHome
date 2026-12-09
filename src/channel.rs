@@ -1,4 +1,5 @@
-//! Agent channels: chat rooms per project (`shop`), repo (`shop/be`) and task (`task-12`).
+//! Agent channels: chat rooms per project (`shop`), repo (`shop/be`) and task (`task-12`),
+//! plus the global one (`global`, every agent of every project).
 //! Membership is derived from the config and the tasks; messages are append-only JSONL files.
 
 use crate::config::{Agent, Config, state_dir};
@@ -26,15 +27,21 @@ pub struct Message {
     pub mentions: Vec<String>,
 }
 
+/// Name of the channel every agent is a member of.
+pub const GLOBAL: &str = "global";
+
 enum Kind<'a> {
+    Global,
     Project(&'a str),
     Repo(&'a str),
     Task(u32),
 }
 
-// ponytail: a project named `task-N` reads as a task channel; not guarded.
+// ponytail: a project named `task-N` or `global` reads as that channel instead; not guarded.
 fn kind(ch: &str) -> Kind<'_> {
-    if let Some(n) = ch.strip_prefix("task-").and_then(|n| n.parse().ok()) {
+    if ch == GLOBAL {
+        Kind::Global
+    } else if let Some(n) = ch.strip_prefix("task-").and_then(|n| n.parse().ok()) {
         Kind::Task(n)
     } else if ch.contains('/') {
         Kind::Repo(ch)
@@ -95,11 +102,14 @@ pub fn home(agent_id: &str) -> String {
     }
 }
 
-/// Channels of an agent (instance suffix ignored): project, repo (repo-level agents) and the
+/// Channels of an agent (instance suffix ignored): global, project, repo (repo-level agents) and the
 /// channels of its open tasks. Needs no config, so the hook can use it.
 pub fn channels_of(agent_id: &str, tasks: &[Task]) -> Vec<String> {
     let base = agent_id.split('~').next().unwrap_or(agent_id);
-    let mut v = vec![base.split('/').next().unwrap_or(base).to_string()];
+    let mut v = vec![
+        GLOBAL.to_string(),
+        base.split('/').next().unwrap_or(base).to_string(),
+    ];
     let h = home(base);
     if !v.contains(&h) {
         v.push(h);
@@ -118,6 +128,7 @@ pub fn channels_of(agent_id: &str, tasks: &[Task]) -> Vec<String> {
 /// The members (1st instances) of a channel; an unknown channel is an error.
 pub fn members<'a>(cfg: &'a Config, tasks: &[Task], ch: &str) -> Result<Vec<&'a Agent>> {
     match kind(ch) {
+        Kind::Global => Ok(cfg.agents().collect()),
         Kind::Task(n) => {
             if tasks::get(tasks, n).is_none() {
                 bail!("no such channel: #{ch} (task #{n} does not exist)");
@@ -466,13 +477,17 @@ mod tests {
         ];
         assert_eq!(
             channels_of("shop/be/dev~2", &ts),
-            ["shop", "shop/be", "task-1"]
+            ["global", "shop", "shop/be", "task-1"]
         );
         assert_eq!(
             channels_of("shop/fe/dev", &ts),
-            ["shop", "shop/fe", "task-1"]
+            ["global", "shop", "shop/fe", "task-1"]
         );
-        assert_eq!(channels_of("shop/pm", &ts), ["shop"]);
+        assert_eq!(channels_of("shop/pm", &ts), ["global", "shop"]);
+        assert_eq!(
+            members(&cfg, &ts, GLOBAL).unwrap().len(),
+            cfg.agents().count()
+        );
         assert_eq!(home("shop/pm"), "shop");
         assert_eq!(ids(&members(&cfg, &ts, "shop").unwrap()).len(), 4);
         assert_eq!(

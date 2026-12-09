@@ -179,11 +179,11 @@ fn tools() -> Value {
 }
 
 fn channel_tools() -> Value {
-    let ch = json!({"type": "string", "description": "Channel: `project`, `project/repo` or `task-<id>` (default: your repo's channel, or your project's for a project-level agent). See channel_list."});
+    let ch = json!({"type": "string", "description": "Channel: `global`, `project`, `project/repo` or `task-<id>` (default: your repo's channel, or your project's for a project-level agent). See channel_list."});
     json!([
         tool(
             "channel_list",
-            "Your channels (your project, your repo, and one per open task assigned to you) with their unread message counts.",
+            "Your channels (global, your project, your repo, and one per open task assigned to you) with their unread message counts.",
             json!({}),
             &[]
         ),
@@ -816,7 +816,7 @@ mod tests {
         );
         assert_eq!(t, "posted to #shop");
         let (t, _) = call("shop/be/b", "channel_list", json!({}));
-        assert_eq!(t, "#shop  1 unread\n#shop/be  1 unread");
+        assert_eq!(t, "#global  0 unread\n#shop  1 unread\n#shop/be  1 unread");
         let (t, _) = call("shop/be/b", "channel_read", json!({}));
         assert!(t.ends_with("shop/be/a: done with X, @b review"), "{t}");
         let (t, _) = call("shop/be/b", "channel_members", json!({}));

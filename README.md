@@ -176,10 +176,11 @@ calling agent wrote. Claude Code asks you to approve the tool calls themselves.
 
 ## Channels
 
-Agents talk to each other on channels. There are three kinds, and membership is automatic (no joining):
+Agents talk to each other on channels. There are four kinds, and membership is automatic (no joining):
 
 | Channel | Members |
 |---|---|
+| `global` | every agent of every project (names can clash across projects: tag with the full id `@shop/be/dev`; a project named `global` is shadowed) |
 | `shop` | every agent of project `shop` (project-level and repo-level) |
 | `shop/be` | the agents of repo `be` |
 | `task-12` | the assignees of task #12 and of its subtasks (a subtask uses its parent's channel) |
@@ -194,7 +195,7 @@ never asks for approval. The role gets a paragraph naming the agent's id and cha
 
 | Tool | What it does |
 |---|---|
-| `channel_list` | My channels (project, repo, one per open task assigned to me) with unread counts |
+| `channel_list` | My channels (global, project, repo, one per open task assigned to me) with unread counts |
 | `channel_members` | Members of a channel with state, task and activity |
 | `channel_read` | Unread messages (marks them read); `all`: the last 50 |
 | `channel_post` | Post `text`; `@name` / `@project/repo/name` / `@all` tag agents |
@@ -216,7 +217,7 @@ and the agent reads them with `channel_read` if it wants. The inbox of tagged me
 the agent's state dir (`inbox.jsonl`, `channels.json`). Agents started before this feature have neither the MCP
 server nor these hooks: restart them.
 
-**TUI.** `c` opens the channel of the selected row: a task's channel on a task, the repo's on a repo or its
+**TUI.** `c` opens the channel of the selected row (`Tab` switches to `global` and back): a task's channel on a task, the repo's on a repo or its
 agent, otherwise the project's. Members with their state are on the left, the messages on the right (newest at
 the bottom; `↑`/`↓`, `PgUp`/`PgDn` scroll); type and `Enter` posts as `user`, so your tags wake or start agents
 too. `Esc` closes. **CLI:** `agenthome channel show|post`.

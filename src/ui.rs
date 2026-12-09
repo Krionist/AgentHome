@@ -1319,7 +1319,7 @@ fn draw_channel(f: &mut Frame, app: &App, c: &crate::app::ChannelView) {
     f.render_widget(Paragraph::new(format!("> {}▏", c.input)), input);
     f.render_widget(
         Paragraph::new(
-            "Enter: post as user (@name tags: wakes or starts the agent), ↑/↓ PgUp/PgDn: scroll, Esc: close"
+            "Enter: post as user (@name tags: wakes or starts the agent), Tab: global/this, ↑/↓ PgUp/PgDn: scroll, Esc: close"
                 .dark_gray(),
         ),
         help,

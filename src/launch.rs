@@ -916,7 +916,8 @@ fn channel_prompt(id: &str) -> String {
     let home = crate::channel::home(id);
     format!(
         "AgentHome: you are the agent `{id}`. You can talk to the other agents through channels (the \
-         agenthome-channel MCP tools): #{project} (the project), #{home} (your own; the default), and one \
+         agenthome-channel MCP tools): #{project} (the project), #{home} (your own; the default), #global (every agent of every project; use it \
+         only for things that concern other projects, and use full ids like `@project/repo/name` there), and one \
          `task-<id>` channel per task assigned to you. When you finish a task, post a short note to the \
          relevant channel with channel_post. `@name` tags an agent and notifies it (a stopped agent is \
          started), so tag only when you need its action. See channel_list and channel_members. \
