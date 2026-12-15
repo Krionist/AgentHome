@@ -90,6 +90,9 @@ pub struct Prefs {
     /// RAM threshold in percent; unset = `DEFAULT_MEM_PERCENT`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mem_percent: Option<u8>,
+    /// At or above `mem_percent` system RAM use, MCP calls (create_agent, agent tags) start no agent; off by default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mem_block: bool,
 }
 
 pub const DEFAULT_IDLE_MINUTES: u32 = 30;
@@ -103,6 +106,27 @@ impl Prefs {
     pub fn mem_percent(&self) -> u8 {
         self.mem_percent.unwrap_or(DEFAULT_MEM_PERCENT)
     }
+
+    /// Error when `mem_block` is on and RAM use (`used`, percent) is at or above the threshold.
+    pub fn check_mem_start(&self, used: Option<u8>) -> Result<()> {
+        if self.mem_block
+            && let Some(u) = used
+            && u >= self.mem_percent()
+        {
+            anyhow::bail!(
+                "RAM use is {u}% (limit {}%): AgentHome starts no new agent now; try again later",
+                self.mem_percent()
+            );
+        }
+        Ok(())
+    }
+}
+
+/// RAM guard for agent starts requested over MCP (see `Prefs::check_mem_start`).
+pub fn mem_start_guard() -> Result<()> {
+    load()
+        .unwrap_or_default()
+        .check_mem_start(crate::tmux::ram_used_percent())
 }
 
 pub const HEADROOM_MISSING: &str = "headroom not found, starting plain claude";
@@ -233,6 +257,18 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn mem_start_guard_blocks_at_threshold() {
+        let mut p = Prefs::default();
+        assert!(p.check_mem_start(Some(99)).is_ok(), "off by default");
+        p.mem_block = true;
+        assert!(p.check_mem_start(Some(84)).is_ok());
+        assert!(p.check_mem_start(Some(85)).is_err());
+        assert!(p.check_mem_start(None).is_ok(), "unknown RAM use never blocks");
+        p.mem_percent = Some(90);
+        assert!(p.check_mem_start(Some(89)).is_ok());
+    }
+
+    #[test]
     fn roundtrip_missing_and_invalid() {
         let dir = std::env::temp_dir().join(format!("agenthome-prefs-{}", std::process::id()));
         let f = dir.join("sub/prefs.json");
@@ -253,6 +289,7 @@ mod tests {
             idle_minutes: Some(45),
             mem_stop: true,
             mem_percent: Some(90),
+            mem_block: true,
         };
         p.save_to(&f).unwrap();
         assert_eq!(load_from(&f).unwrap(), p);

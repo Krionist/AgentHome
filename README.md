@@ -139,6 +139,10 @@ commits to pull. Zeros are hidden. AgentHome never fetches, so `↓` is only as 
   reaches **RAM threshold %** (default 85), the TUI stops the idle/done, unattached instance that has waited longest,
   one per refresh until use drops below the threshold. Working agents are never stopped. Works only while the TUI
   runs. Stored as `mem_stop` / `mem_percent` in `prefs.json`.
+- **Refuse MCP agent starts on high RAM**: off by default. When on and RAM use is at or above **RAM threshold %**,
+  the MCP `create_agent` tool creates the agent but does not start it, and an agent's channel tag does not start a
+  stopped agent (the post itself goes through). Starts from the TUI and the CLI are not blocked. Works without the
+  TUI. Stored as `mem_block` in `prefs.json`.
 
 Headroom applies to agents started afterwards; running agents are not touched.
 

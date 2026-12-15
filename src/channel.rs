@@ -309,6 +309,9 @@ fn notify(
     match State::of(cfg, a, 1, running) {
         State::Invalid => bail!("invalid agent"),
         State::Stopped => {
+            if m.from != USER {
+                crate::prefs::mem_start_guard()?; // agents' tags come over MCP
+            }
             let mut a = a.clone();
             a.prompt = Some(tag_text(m));
             a.prompt_is_task = true; // passed even when the saved session is resumed

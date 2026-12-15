@@ -2443,9 +2443,9 @@ impl App {
             KeyCode::Esc => return,
             KeyCode::Char('j' | 'k') | KeyCode::Down | KeyCode::Up => {
                 s.sel = if matches!(k.code, KeyCode::Char('j') | KeyCode::Down) {
-                    (s.sel + 1) % 11
+                    (s.sel + 1) % 12
                 } else {
-                    (s.sel + 10) % 11
+                    (s.sel + 11) % 12
                 }
             }
             KeyCode::Enter | KeyCode::Char(' ') if s.sel == 4 => self.cycle_open_mode(),
@@ -2471,6 +2471,19 @@ impl App {
                     )),
                     Err(e) => {
                         self.prefs.idle_stop = !self.prefs.idle_stop;
+                        self.message = Some((format!("{e:#}"), true));
+                    }
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') if s.sel == 11 => {
+                self.prefs.mem_block = !self.prefs.mem_block;
+                match self.prefs.save() {
+                    Ok(()) => self.info(format!(
+                        "RAM start guard {}",
+                        if self.prefs.mem_block { "on" } else { "off" }
+                    )),
+                    Err(e) => {
+                        self.prefs.mem_block = !self.prefs.mem_block;
                         self.message = Some((format!("{e:#}"), true));
                     }
                 }
@@ -4213,7 +4226,7 @@ mod task_tests {
         assert!(app.message.as_ref().unwrap().0.contains("off"));
         app.select(Node::Repo(0, 0));
         press(&mut app, KeyCode::Char('S'));
-        for _ in 0..5 {
+        for _ in 0..6 {
             press(&mut app, KeyCode::Char('k')); // wraps to the last row, then up to lazygit
         }
         assert_eq!(app.settings.as_ref().unwrap().sel, 6);
@@ -4232,7 +4245,7 @@ mod task_tests {
         config::STATE_DIR_OVERRIDE.with(|o| *o.borrow_mut() = Some(base.join("state")));
         assert_eq!(app.open_mode(), OpenMode::Popup, "default");
         press(&mut app, KeyCode::Char('S'));
-        for _ in 0..7 {
+        for _ in 0..8 {
             press(&mut app, KeyCode::Char('k')); // wraps to the last row, then up to open mode
         }
         assert_eq!(app.settings.as_ref().unwrap().sel, 4);
@@ -4300,11 +4313,11 @@ mod task_tests {
             press(&mut app, KeyCode::Char('j'));
         }
         assert_eq!(app.settings.as_ref().unwrap().sel, 3);
-        for _ in 0..8 {
-            press(&mut app, KeyCode::Char('j')); // 4..10, wraps to the first row
+        for _ in 0..9 {
+            press(&mut app, KeyCode::Char('j')); // 4..11, wraps to the first row
         }
         assert_eq!(app.settings.as_ref().unwrap().sel, 0);
-        for _ in 0..8 {
+        for _ in 0..9 {
             press(&mut app, KeyCode::Char('k')); // and back to the viewer
         }
         press(&mut app, KeyCode::Enter);
@@ -4689,7 +4702,7 @@ mod task_tests {
     fn settings_diff_row_validates() {
         let (mut app, base) = app("diff-setting");
         press(&mut app, KeyCode::Char('S'));
-        for _ in 0..6 {
+        for _ in 0..7 {
             press(&mut app, KeyCode::Char('k')); // wraps to the last row, then up to the diff command
         }
         assert_eq!(app.settings.as_ref().unwrap().sel, 5);
@@ -4707,7 +4720,11 @@ mod task_tests {
         let (mut app, base) = app("idle-setting");
         config::STATE_DIR_OVERRIDE.with(|o| *o.borrow_mut() = Some(base.join("state")));
         press(&mut app, KeyCode::Char('S'));
-        press(&mut app, KeyCode::Char('k')); // wraps to the last row: RAM threshold
+        press(&mut app, KeyCode::Char('k')); // wraps to the last row: RAM start guard
+        assert_eq!(app.settings.as_ref().unwrap().sel, 11);
+        press(&mut app, KeyCode::Char(' '));
+        assert!(app.prefs.mem_block && prefs::load().unwrap().mem_block);
+        press(&mut app, KeyCode::Char('k')); // RAM threshold
         assert_eq!(app.settings.as_ref().unwrap().sel, 10);
         press(&mut app, KeyCode::Enter);
         type_str(&mut app, "0");

@@ -477,6 +477,7 @@ fn create_agent(cfg: &Config, args: &Value, load: Loader) -> Result<String> {
         return Ok(format!("created '{id}' (not started)"));
     }
     let started = (|| {
+        crate::prefs::mem_start_guard()?;
         let cfg = load()?;
         let a = cfg.agent(&id)?;
         launch::start(&cfg, a, 1)
