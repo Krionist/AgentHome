@@ -806,6 +806,7 @@ pub fn draw(f: &mut Frame, app: &App) {
                 "r",
                 "restart (re-reads the config; resumes the saved conversation)",
             ),
+            ("c", "send /clear to the agent, then attach"),
             (
                 "F",
                 "fresh start: forget the saved conversation and start anew (y/n if running)",
@@ -883,8 +884,12 @@ pub fn draw(f: &mut Frame, app: &App) {
             ("Other", ""),
             ("E", "edit agents.toml (then Ctrl+R)"),
             (
-                "c",
+                "M",
                 "channel of the selected task, repo (or its agent) or project: members, messages; post as user, @name wakes or starts an agent",
+            ),
+            (
+                "H",
+                "history of opened windows (still running) of the project, Tab: all projects; Enter jumps back",
             ),
             (
                 "p",
@@ -1108,6 +1113,46 @@ pub fn draw(f: &mut Frame, app: &App) {
         ));
         f.render_widget(
             Paragraph::new(lines).block(theme::block().borders(Borders::ALL).title(" Prompts ")),
+            r,
+        );
+    }
+
+    if let Some(m) = &app.history_menu {
+        let (list, sel) = (m.shown(), &m.sel);
+        let area = f.area();
+        let w = 72.min(area.width);
+        let h = (list.len() as u16 + 4).min(area.height);
+        let r = Rect::new(
+            area.x + (area.width - w) / 2,
+            area.y + (area.height - h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, r);
+        let hl = Style::new().add_modifier(Modifier::REVERSED);
+        let mut lines: Vec<Line> = list
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let l = Line::from(s.as_str());
+                if i == *sel { l.patch_style(hl) } else { l }
+            })
+            .collect();
+        lines.push(Line::from(""));
+        lines.push(Line::from(
+            app.search_line()
+                .unwrap_or(
+                    "/: search, j/k: move, Tab: project/all, Enter: jump to the window, Esc: cancel"
+                        .into(),
+                )
+                .dark_gray(),
+        ));
+        f.render_widget(
+            Paragraph::new(lines).block(theme::block().borders(Borders::ALL).title(if m.all {
+                " Opened windows: all "
+            } else {
+                " Opened windows: project "
+            })),
             r,
         );
     }
@@ -1723,6 +1768,7 @@ fn footer_keys(node: Option<Node>, task: TaskInfo) -> Vec<(&'static str, &'stati
             ("s", "start"),
             ("x", "stop"),
             ("r", "restart"),
+            ("c", "/clear + attach"),
             ("F", "fresh start"),
             ("n", "new instance"),
             ("a", "new agent"),
@@ -1732,6 +1778,7 @@ fn footer_keys(node: Option<Node>, task: TaskInfo) -> Vec<(&'static str, &'stati
             ("⏎", "attach"),
             ("x", "stop"),
             ("r", "restart"),
+            ("c", "/clear + attach"),
             ("F", "fresh start"),
             (
                 "d",

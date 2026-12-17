@@ -69,8 +69,8 @@ agenthome --config <projects.toml> ...  # another config
 ```
 
 TUI keys: `j`/`k` or arrows move, `P` picks the project (in the picker `a` adds a project, `r` a repo to the selected project: directory, then name, defaulting to the folder name; a new project gets its project file at `projects/<name>.toml` next to `projects.toml`, with `path` set to the directory; repos are written with absolute paths; `R` adds a repo to the current project directly, starting from the project's directory), `Tab`/`Shift+Tab` jump between the sections (Project agents, Repos, Tasks), `h`/`l` (←/→) collapse/expand (`Space` toggles), `Enter` on the
-`Project agents` header or a repo opens the editor (`[settings] editor` in `projects.toml`), on an agent attaches (starting it first if not running), `s` start, `x` stop (y/n), `n` new instance of the selected agent, `r` restart
-(re-reading the config; resumes the saved conversation), `F` fresh start (forget the saved conversation), `a` new agent for the project (on the `Project agents` header or a project-level agent) or the repo, `d` delete agent, or stop a running instance / forget a stopped one (y/n), `G` lazygit in the repo, or on the `Project agents` header / a project-level agent in the project's working directory (opt-in, see Settings), `E` edit agents.toml, `C` config file menu, `p` (on an agent) predefined prompts popup (Enter types one into the selected running agent), `c` channel popup (see Channels), `Ctrl+R` reload config, `S` settings, `?` key help popup, `q` quit.
+`Project agents` header or a repo opens the editor (`[settings] editor` in `projects.toml`), on an agent attaches (starting it first if not running), `s` start, `x` stop (y/n), `c` type `/clear` into the agent (when idle) and attach, `n` new instance of the selected agent, `r` restart
+(re-reading the config; resumes the saved conversation), `F` fresh start (forget the saved conversation), `a` new agent for the project (on the `Project agents` header or a project-level agent) or the repo, `d` delete agent, or stop a running instance / forget a stopped one (y/n), `G` lazygit in the repo, or on the `Project agents` header / a project-level agent in the project's working directory (opt-in, see Settings), `E` edit agents.toml, `C` config file menu, `p` (on an agent) predefined prompts popup (Enter types one into the selected running agent), `M` channel popup (see Channels), `P` project picker: Enter also jumps to the project's last opened window (if still running), `H` history of the windows opened this run (of the current project, `Tab`: all projects; Enter jumps back), `Ctrl+R` reload config, `S` settings, `?` key help popup, `q` quit.
 Each tab starts with a `Project agents` section header (working directory folder, running count of the project-level agents),
 followed by those agents, then a `Repos` header and the repos with their agents. The `Project agents` header cannot be
 collapsed; the `Repos` header is not selectable (navigation skips it).
@@ -226,7 +226,7 @@ and the agent reads them with `channel_read` if it wants. The inbox of tagged me
 the agent's state dir (`inbox.jsonl`, `channels.json`). Agents started before this feature have neither the MCP
 server nor these hooks: restart them.
 
-**TUI.** `c` opens the channel of the selected row (`Tab` switches to `global` and back): a task's channel on a task, the repo's on a repo or its
+**TUI.** `M` opens the channel of the selected row (`Tab` switches to `global` and back): a task's channel on a task, the repo's on a repo or its
 agent, otherwise the project's. Members with their state are on the left, the messages on the right (newest at
 the bottom; `↑`/`↓`, `PgUp`/`PgDn` scroll); type and `Enter` posts as `user`, so your tags wake or start agents
 too. `Esc` closes. **CLI:** `agenthome channel show|post`.

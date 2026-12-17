@@ -263,7 +263,10 @@ mod tests {
         p.mem_block = true;
         assert!(p.check_mem_start(Some(84)).is_ok());
         assert!(p.check_mem_start(Some(85)).is_err());
-        assert!(p.check_mem_start(None).is_ok(), "unknown RAM use never blocks");
+        assert!(
+            p.check_mem_start(None).is_ok(),
+            "unknown RAM use never blocks"
+        );
         p.mem_percent = Some(90);
         assert!(p.check_mem_start(Some(89)).is_ok());
     }

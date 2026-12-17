@@ -4,7 +4,7 @@ use crate::config::{self, Agent, Config, Prompt, Settings, prompts_path, types_p
 use crate::prefs::{self, OpenMode, Prefs};
 use crate::tasks::{self, DayGroup, Priority, Status, Task};
 use crate::{editor, launch, tmux, worktree};
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use chrono::NaiveDate;
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
@@ -318,6 +318,10 @@ pub struct App {
     pub config_menu: Option<usize>,
     /// The predefined prompts popup (`P`): the prompts and the selected row.
     pub prompt_menu: Option<(Vec<Prompt>, usize)>,
+    /// Sessions opened this run, most recent last (`H` lists them newest first).
+    history: Vec<String>,
+    /// The history popup (`H`).
+    pub history_menu: Option<HistoryMenu>,
     pub config_path: PathBuf,
     pub config: Option<Config>,
     pub load_error: Option<String>,
@@ -396,6 +400,27 @@ pub struct App {
     state_mtime: Option<SystemTime>,
     /// mtimes of the config files at the last load; a change (editor saved) reloads on refresh.
     files_stamp: Option<Vec<Option<SystemTime>>>,
+}
+
+/// The `H` popup: the live opened sessions (newest first), whether it shows all projects
+/// (`Tab` toggles; otherwise only the current tab's project) and the selected row.
+pub struct HistoryMenu {
+    live: Vec<String>,
+    /// Session-name prefix of the current project's agents.
+    prefix: String,
+    pub all: bool,
+    pub sel: usize,
+}
+
+impl HistoryMenu {
+    /// The rows shown: all live sessions, or only those of the project.
+    pub fn shown(&self) -> Vec<String> {
+        self.live
+            .iter()
+            .filter(|s| self.all || s.starts_with(&self.prefix))
+            .cloned()
+            .collect()
+    }
 }
 
 /// Path completion dropdown: Tab/↓ and Shift+Tab/↑ move, Enter puts the entry into `text`, Esc closes;
@@ -500,6 +525,8 @@ impl App {
             help: false,
             config_menu: None,
             prompt_menu: None,
+            history: Vec::new(),
+            history_menu: None,
             config_path,
             config: None,
             load_error: None,
@@ -910,6 +937,80 @@ impl App {
         self.search
             .typing
             .then(|| format!("/{}▏", self.search.query))
+    }
+
+    /// Remembers a session the user opened, for the `H` popup.
+    pub fn remember_opened(&mut self, session: &str) {
+        self.history.retain(|s| s != session);
+        self.history.push(session.to_string());
+    }
+
+    /// The most recently opened still-running session of project `pi`.
+    fn last_window(&self, pi: usize) -> Option<String> {
+        let c = self.config.as_ref()?;
+        let prefix = format!("{}-{}-", c.settings.tmux_prefix, c.projects.get(pi)?.name);
+        let live = tmux::sessions();
+        let found = self
+            .history
+            .iter()
+            .rev()
+            .find(|s| s.starts_with(&prefix) && live.contains(*s));
+        found.cloned()
+    }
+
+    /// `H`: the sessions opened before that are still running, newest first.
+    fn open_history(&mut self) {
+        let live = tmux::sessions();
+        let live: Vec<String> = self
+            .history
+            .iter()
+            .rev()
+            .filter(|s| live.contains(*s))
+            .cloned()
+            .collect();
+        if live.is_empty() {
+            return self.info("No opened windows yet");
+        }
+        let Some((cfg, p)) = self
+            .config
+            .as_ref()
+            .and_then(|c| Some((c, c.projects.get(self.tab)?)))
+        else {
+            return self.info("No project yet: P, then a");
+        };
+        let prefix = format!("{}-{}-", cfg.settings.tmux_prefix, p.name);
+        let mut m = HistoryMenu {
+            live,
+            prefix,
+            all: false,
+            sel: 0,
+        };
+        m.all = m.shown().is_empty(); // nothing of this project: start with all
+        self.history_menu = Some(m);
+    }
+
+    fn on_history_key(&mut self, mut m: HistoryMenu, k: KeyEvent) {
+        let list = m.shown();
+        let n = list.len();
+        if n > 0 && self.search.key(&list, &mut m.sel, k.code) {
+            self.history_menu = Some(m);
+            return;
+        }
+        match k.code {
+            KeyCode::Esc => return,
+            KeyCode::Tab => {
+                m.all = !m.all;
+                m.sel = 0;
+            }
+            KeyCode::Char('j') | KeyCode::Down if n > 0 => m.sel = (m.sel + 1) % n,
+            KeyCode::Char('k') | KeyCode::Up if n > 0 => m.sel = (m.sel + n - 1) % n,
+            KeyCode::Enter if n > 0 => {
+                self.pending_attach = Some(list[m.sel].clone());
+                return;
+            }
+            _ => {}
+        }
+        self.history_menu = Some(m);
     }
 
     fn open_prompts(&mut self) {
@@ -2164,6 +2265,7 @@ impl App {
             || self.project_menu.is_some()
             || self.project_form.is_some()
             || self.prompt_menu.is_some()
+            || self.history_menu.is_some()
             || self.help
             || self.creating.is_some()
             || self.task_form.is_some()
@@ -2240,6 +2342,8 @@ impl App {
                     self.clamp_selected();
                     self.follow();
                 }
+                // Jump to the project's most recently opened window that still runs.
+                self.pending_attach = self.last_window(sel);
             }
             KeyCode::Esc => {}
             _ => self.project_menu = Some(sel),
@@ -2729,6 +2833,10 @@ impl App {
             self.on_prompt_menu_key(m, k);
             return;
         }
+        if let Some(m) = self.history_menu.take() {
+            self.on_history_key(m, k);
+            return;
+        }
         if self.help {
             // Any key closes the help.
             self.help = false;
@@ -3019,6 +3127,24 @@ impl App {
                     }
                 }
             }
+            // Types /clear into the running agent (only when it waits for input), then attaches.
+            KeyCode::Char('c') => {
+                let r = self.with_selected(|c, a, n| {
+                    let s = c.instance_session(a, n);
+                    if !tmux::has_session(&s) {
+                        launch::start(c, a, n)?;
+                    } else if launch::State::of(c, a, n, &self.running).should_wake() {
+                        tmux::send_line(&s, "/clear")?;
+                    } else {
+                        bail!("'{}' is busy; wait until it is idle", a.instance_id(n));
+                    }
+                    Ok(s)
+                });
+                match r {
+                    Ok(s) => self.pending_attach = Some(s),
+                    Err(e) => self.message = Some((format!("{e:#}"), true)),
+                }
+            }
             KeyCode::Char('F') => {
                 let Some((a, n)) = self.selected_instance() else {
                     self.message = Some(("Select an agent or an instance".into(), true));
@@ -3225,7 +3351,8 @@ impl App {
                 });
             }
             KeyCode::Char('C') => self.config_menu = Some(0),
-            KeyCode::Char('c') => self.open_channel(),
+            KeyCode::Char('M') => self.open_channel(),
+            KeyCode::Char('H') => self.open_history(),
             KeyCode::Char('E') => {
                 let settings = self
                     .config
@@ -4161,6 +4288,30 @@ mod task_tests {
     }
 
     #[test]
+    fn history_menu_filters_by_project_until_tab_shows_all() {
+        let mut m = HistoryMenu {
+            live: vec!["ah-shop-be".into(), "ah-web-fe".into(), "ah-shop-fe".into()],
+            prefix: "ah-shop-".into(),
+            all: false,
+            sel: 0,
+        };
+        assert_eq!(m.shown(), ["ah-shop-be", "ah-shop-fe"]);
+        m.all = true;
+        assert_eq!(m.shown().len(), 3);
+    }
+
+    #[test]
+    fn history_popup_is_empty_until_a_window_was_opened() {
+        let (mut app, _base) = app("hist");
+        press(&mut app, KeyCode::Char('H'));
+        assert!(app.history_menu.is_none());
+        app.remember_opened("a");
+        app.remember_opened("b");
+        app.remember_opened("a");
+        assert_eq!(app.history, ["b", "a"], "re-opening moves to the end");
+    }
+
+    #[test]
     fn prompt_menu_opens_from_prompts_toml_and_needs_a_running_agent() {
         let (mut app, base) = app("prompts");
         press(&mut app, KeyCode::Char('p'));
@@ -4182,11 +4333,11 @@ mod task_tests {
     fn channel_popup_follows_the_selection_and_posts_as_user() {
         let (mut app, base) = app("chanview");
         config::STATE_DIR_OVERRIDE.with(|o| *o.borrow_mut() = Some(base.join("state")));
-        press(&mut app, KeyCode::Char('c'));
+        press(&mut app, KeyCode::Char('M'));
         assert_eq!(app.channel_view.as_ref().unwrap().channel, "shop");
         press(&mut app, KeyCode::Esc);
         app.select(Node::Repo(0, 0));
-        press(&mut app, KeyCode::Char('c'));
+        press(&mut app, KeyCode::Char('M'));
         assert_eq!(app.channel_view.as_ref().unwrap().channel, "shop/be");
         press(&mut app, KeyCode::Enter); // empty: nothing
         for ch in "hi @x".chars() {

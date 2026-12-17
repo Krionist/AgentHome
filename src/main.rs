@@ -536,6 +536,7 @@ fn run_tui(
                 terminal.clear().context("cannot restore the terminal")?;
             }
             if let Some(session) = app.pending_attach.take() {
+                app.remember_opened(&session);
                 if tmux::inside_tmux() {
                     // Inside tmux: popup, window or bottom pane, by the open mode (a popup blocks here).
                     if let Err(e) = app.show(&session, true) {
